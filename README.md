@@ -117,8 +117,9 @@ cargo run -- verify --since-secs 3600 # fetch own events from relays, verify lik
 
 - An event counts as published once `min_relay_acks` relays accepted it; until
   then it is retried every tick. Events maturing within ±2 days are re-sent to
-  all relays every `rebroadcast_secs`. When a relay is added to the config, all
-  announcements that have not matured yet are sent once more, so it gets those too.
+  all relays every `rebroadcast_secs`. A relay that lacks an announcement
+  that has not matured yet (it was added later, or refused it) is sent just that
+  one; after a refusal it is left alone for 5 minutes, and that event for 6 hours.
 - When fewer than `min_working_relays` (5) relays accept the oracle's events, it
   also publishes to relays from the fixed `backup_relays` list, in order, and
   updates its kind 10002 list. A backup that fails 3 sends in a row is dropped
