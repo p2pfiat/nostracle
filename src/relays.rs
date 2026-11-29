@@ -1,12 +1,18 @@
 //! Relay top-up: when too few configured relays accept our events, publish to relays from a
 //! fixed backup list as well. Relays learned from other people are never used.
-use nostr_sdk::RelayUrl;
+use nostr_sdk::{EventId, RelayUrl};
 use std::collections::{HashMap, HashSet};
 
 /// A relay that refused or missed this many sends in a row does not work.
 pub const MAX_FAILS: u32 = 3;
 /// A backup that stopped working is not tried again for this long.
 pub const BACKUP_RETRY_SECS: u64 = 3600;
+/// After a relay refused an announcement, catch-up sends to it stop for this long: it may
+/// be limiting our rate.
+pub const BACKFILL_PAUSE_SECS: u64 = 300;
+/// A refused announcement is not offered to that relay again for this long. It may never
+/// take it (e.g. too old), and must not hold up the next ones.
+pub const BACKFILL_RETRY_SECS: u64 = 6 * 3600;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
@@ -60,7 +66,7 @@ impl TopUp {
     }
 
     /// A relay works until it has failed `MAX_FAILS` times in a row.
-    fn works(&self, r: &str) -> bool {
+    pub fn works(&self, r: &str) -> bool {
         RelayUrl::parse(r).is_ok_and(|u| self.fails.get(&u).is_none_or(|n| *n < MAX_FAILS))
     }
 
@@ -105,6 +111,48 @@ impl TopUp {
             changes.push(Change::Add(r.clone()));
         }
         changes
+    }
+}
+
+/// Which relays still lack an announcement, and when to offer it to them. The pauses are in
+/// memory only; what was accepted is stored with the event.
+#[derive(Default)]
+pub struct Backfill {
+    paused: HashMap<RelayUrl, u64>,
+    refused: HashMap<(RelayUrl, EventId), u64>,
+}
+
+impl Backfill {
+    /// Of the `working` relays, those that have not accepted `event` and may be tried now.
+    pub fn targets(
+        &self,
+        working: &[String],
+        accepted: &[String],
+        event: EventId,
+        t: u64,
+    ) -> Vec<RelayUrl> {
+        let accepted: HashSet<RelayUrl> = accepted
+            .iter()
+            .filter_map(|r| RelayUrl::parse(r).ok())
+            .collect();
+        working
+            .iter()
+            .filter_map(|r| RelayUrl::parse(r).ok())
+            .filter(|u| !accepted.contains(u))
+            .filter(|u| self.paused.get(u).is_none_or(|at| *at <= t))
+            .filter(|u| {
+                self.refused
+                    .get(&(u.clone(), event))
+                    .is_none_or(|at| *at <= t)
+            })
+            .collect()
+    }
+
+    pub fn failed(&mut self, relay: &RelayUrl, event: EventId, t: u64) {
+        self.refused.retain(|_, at| *at > t);
+        self.paused.insert(relay.clone(), t + BACKFILL_PAUSE_SECS);
+        self.refused
+            .insert((relay.clone(), event), t + BACKFILL_RETRY_SECS);
     }
 }
 
@@ -187,6 +235,46 @@ mod tests {
         ];
         let mut p = TopUp::new(&l(&["a"]), &backups, 5);
         assert_eq!(p.plan(0), [add("x")]);
+    }
+
+    #[test]
+    fn backfill_goes_only_to_relays_that_lack_the_event() {
+        let b = Backfill::default();
+        let ev = EventId::all_zeros();
+        let accepted = [
+            "wss://a.example/".to_string(),
+            "wss://gone.example".to_string(),
+        ];
+        assert_eq!(b.targets(&l(&["a", "x"]), &accepted, ev, 0), [url("x")]);
+        assert!(b.targets(&l(&["a"]), &accepted, ev, 0).is_empty());
+    }
+
+    #[test]
+    fn refusal_pauses_the_relay_briefly_and_the_event_for_longer() {
+        let mut b = Backfill::default();
+        let (one, two) = (EventId::all_zeros(), EventId::from_byte_array([1; 32]));
+        let both = l(&["a", "x"]);
+        b.failed(&url("x"), one, 0);
+        assert_eq!(
+            b.targets(&both, &[], two, 1),
+            [url("a")],
+            "x is paused, a is not"
+        );
+        let t = BACKFILL_PAUSE_SECS;
+        assert_eq!(
+            b.targets(&both, &[], one, t),
+            [url("a")],
+            "x refused this one"
+        );
+        assert_eq!(
+            b.targets(&both, &[], two, t),
+            [url("a"), url("x")],
+            "not held up by it"
+        );
+        assert_eq!(
+            b.targets(&both, &[], one, BACKFILL_RETRY_SECS),
+            [url("a"), url("x")]
+        );
     }
 
     #[test]

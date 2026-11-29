@@ -34,9 +34,9 @@ pub struct NostrRecord {
     #[serde(default)]
     pub social_note_acks: usize,
     pub last_broadcast: u64,
-    /// Configured relays when the announcement was last sent and accepted somewhere.
+    /// Relays that accepted the announcement.
     #[serde(default)]
-    pub announcement_relays: Vec<String>,
+    pub announcement_accepted: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
