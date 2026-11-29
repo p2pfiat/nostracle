@@ -2,8 +2,10 @@
 //! - **Delphi** estimates BTC/USD from on-chain transactions.
 //! - **PriceStr** is a signed multi-source median.
 //!
-//! Both quote USD. For EUR they are converted with PriceStr's published rate, or
-//! with the rate implied by the exchanges if PriceStr is unavailable.
+//! Both quote USD, as does DIA. For EUR those USD-only quotes are converted with the
+//! median EUR-per-USD rate of the direct FX feeds (exchanges' EUR/USD pairs, inverted
+//! at parse time, plus PriceStr's published rate), but only when at least 3 FX feeds
+//! agree within 1% and the rate matches the exchanges' implied BTC-EUR/BTC-USD rate.
 
 use crate::config::NostrFeeds;
 use crate::price::{self, Fiat, Quote};
@@ -329,13 +331,13 @@ pub fn read_orderbook(
     read_orderbook_with_pof(events, now, max_age, min_lps, max_abs_funding_bps, 0.02, None)
 }
 
-/// The nostr feeds as quotes in `fiat`. `exchange_rate` is EUR per USD implied by
-/// the exchanges, used when PriceStr publishes no rate.
-pub fn nostr_quotes(fiat: Fiat, feeds: &Feeds, exchange_rate: Option<f64>) -> Vec<Quote> {
-    let published = feeds.pricestr.as_ref().ok().and_then(|r| r.eur_per_usd);
+/// The nostr feeds as quotes in `fiat`. `eur_per_usd` is the checked cross rate (see
+/// `collect_quotes`). PriceStr's own published rate is only one vote in that rate: it is never
+/// used on its own, since it would set the price of all these feeds at once.
+pub fn nostr_quotes(fiat: Fiat, feeds: &Feeds, eur_per_usd: Option<f64>) -> Vec<Quote> {
     let rate = match fiat {
         Fiat::Usd => Some(1.0),
-        Fiat::Eur => published.or(exchange_rate),
+        Fiat::Eur => eur_per_usd,
     };
     let Some(rate) = rate else { return vec![] };
     let mut out = vec![];
@@ -351,23 +353,70 @@ pub fn nostr_quotes(fiat: Fiat, feeds: &Feeds, exchange_rate: Option<f64>) -> Ve
     out
 }
 
-/// All quotes for one currency: exchanges plus nostr feeds.
+/// Median EUR-per-USD cross rate from the direct FX feeds (already inverted to
+/// EUR per USD in `fetch_fx_quotes`) plus PriceStr's published rate, if any.
+/// Needs at least `min_fx` feeds agreeing within 1%; otherwise `None` and
+/// USD-only sources are not converted.
+pub fn eur_usd_rate(fx: &[Quote], published: Option<f64>, min_fx: usize) -> Option<f64> {
+    let mut quotes = fx.to_vec();
+    if let Some(r) = published {
+        quotes.push(Quote { source: "pricestr-fx", price: r });
+    }
+    price::aggregate(&quotes, min_fx, min_fx, 0.01).ok()
+}
+
+/// Median EUR-per-USD rate implied by the exchanges that answered both BTC-EUR
+/// and BTC-USD (eur / usd per common source). Used to cross-check the direct FX
+/// rate: one wrong direction or factor must not feed up to four converted quotes.
+fn implied_eur_per_usd(eur: &[Quote], usd: &[Quote]) -> Option<f64> {
+    let usd_map: HashMap<&str, f64> = usd.iter().map(|q| (q.source, q.price)).collect();
+    let mut implied: Vec<f64> = eur
+        .iter()
+        .filter_map(|q| usd_map.get(q.source).map(|u| q.price / u))
+        .collect();
+    if implied.is_empty() {
+        return None;
+    }
+    implied.sort_by(|a, b| a.total_cmp(b));
+    Some(price::median(&implied))
+}
+
+/// All quotes for one currency: exchanges plus nostr feeds. For EUR, USD-only
+/// sources (DIA and the nostr feeds) are cross-converted (usd × eur-per-usd) —
+/// but only when at least 3 EUR/USD feeds agree within 1% AND the rate matches
+/// the exchanges' own implied BTC-EUR/BTC-USD rate within 1%; otherwise they are
+/// left out and the attestation fails safe downstream if too few quotes remain.
 pub async fn collect_quotes(http: &reqwest::Client, fiat: Fiat, feeds: &Feeds) -> Vec<Quote> {
     let mut quotes = price::fetch_quotes(http, fiat).await;
-    let has_rate = feeds.pricestr.as_ref().is_ok_and(|r| r.eur_per_usd.is_some());
-    let exchange_rate = if fiat == Fiat::Eur && !has_rate && feeds.delphi.is_ok() {
-        let usd = price::fetch_quotes(http, Fiat::Usd).await;
-        match (
-            price::aggregate(&quotes, 3, 3, 0.01),
-            price::aggregate(&usd, 3, 3, 0.01),
-        ) {
-            (Ok(e), Ok(u)) => Some(e / u),
-            _ => None,
+    match fiat {
+        Fiat::Usd => {
+            quotes.extend(nostr_quotes(Fiat::Usd, feeds, None));
         }
-    } else {
-        None
-    };
-    quotes.extend(nostr_quotes(fiat, feeds, exchange_rate));
+        Fiat::Eur => {
+            let published = feeds.pricestr.as_ref().ok().and_then(|r| r.eur_per_usd);
+            let (fx, usd_quotes) = tokio::join!(
+                price::fetch_fx_quotes(http),
+                price::fetch_quotes(http, Fiat::Usd)
+            );
+            let implied = implied_eur_per_usd(&quotes, &usd_quotes);
+            let rate = eur_usd_rate(&fx, published, 3).filter(|r| match implied {
+                Some(i) => ((r - i) / i).abs() <= 0.01,
+                None => true,
+            });
+            let Some(rate) = rate else {
+                log::warn!(
+                    "EUR: no reliable EUR/USD cross rate ({} fx feeds, implied {:?}), skipping USD-only sources",
+                    fx.len(),
+                    implied
+                );
+                return quotes;
+            };
+            if let Some(dia) = usd_quotes.iter().find(|q| q.source == "dia") {
+                quotes.push(Quote { source: "dia", price: dia.price * rate });
+            }
+            quotes.extend(nostr_quotes(Fiat::Eur, feeds, Some(rate)));
+        }
+    }
     quotes
 }
 
@@ -484,17 +533,49 @@ mod tests {
     }
 
     #[test]
-    fn eur_prefers_the_published_rate() {
-        let q = nostr_quotes(Fiat::Eur, &feeds(Some(0.9)), Some(0.5));
-        assert_eq!(q[0].price, 54_000.0);
-        let q = nostr_quotes(Fiat::Eur, &feeds(None), Some(0.5));
-        assert_eq!(q[0].price, 30_000.0);
+    fn eur_uses_only_the_checked_rate() {
+        // a wrong published rate (USD per EUR instead of EUR per USD) changes nothing
+        let q = nostr_quotes(Fiat::Eur, &feeds(Some(1.093)), Some(0.9));
+        assert_eq!((q[0].price, q[1].price), (54_000.0, 54_900.0));
         assert!(nostr_quotes(Fiat::Eur, &feeds(None), None).is_empty());
+        assert!(nostr_quotes(Fiat::Eur, &feeds(Some(0.9)), None).is_empty(), "not without a checked rate");
     }
 
     #[test]
     fn unavailable_feeds_add_no_quotes() {
         assert!(nostr_quotes(Fiat::Usd, &Feeds::disabled(), None).is_empty());
+    }
+
+    fn fx(p: f64) -> Quote {
+        Quote { source: "fx", price: p }
+    }
+
+    #[test]
+    fn eur_usd_rate_needs_three_fx_feeds() {
+        // rates are EUR per USD (~0.91); feeds must agree within 1%
+        assert_eq!(eur_usd_rate(&[fx(0.905), fx(0.915)], None, 3), None, "two FX feeds are not enough");
+        assert_eq!(eur_usd_rate(&[fx(0.905), fx(0.91), fx(0.915)], None, 3), Some(0.91));
+        // PriceStr's published rate counts as one FX feed
+        assert_eq!(eur_usd_rate(&[fx(0.905), fx(0.915)], Some(0.91), 3), Some(0.91));
+        // an outlier FX feed is dropped, the agreeing majority sets the rate
+        assert_eq!(
+            eur_usd_rate(&[fx(0.905), fx(0.91), fx(0.915), fx(2.0)], None, 3),
+            Some(0.91)
+        );
+        assert_eq!(eur_usd_rate(&[], None, 3), None);
+        // a published rate in the wrong direction is dropped
+        assert_eq!(eur_usd_rate(&[fx(0.914), fx(0.915), fx(0.916)], Some(1.093), 3), Some(0.915));
+    }
+
+    #[test]
+    fn implied_rate_matches_btc_pairs() {
+        let eur = [Quote { source: "kraken", price: 54_849.0 }, Quote { source: "coinbase", price: 54_900.0 }];
+        let usd = [Quote { source: "kraken", price: 60_000.0 }, Quote { source: "coinbase", price: 60_100.0 }, Quote { source: "dia", price: 60_050.0 }];
+        // kraken 0.91415, coinbase 0.91348 -> median 0.91381; dia has no EUR quote and is ignored
+        let i = implied_eur_per_usd(&eur, &usd).unwrap();
+        assert!((i - (54_849.0 / 60_000.0 + 54_900.0 / 60_100.0) / 2.0).abs() < 1e-9);
+        // a source without a USD quote gives no rate
+        assert!(implied_eur_per_usd(&[Quote { source: "bitfinex", price: 54_900.0 }], &usd).is_none());
     }
 
     #[test]
