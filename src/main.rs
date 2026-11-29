@@ -213,7 +213,7 @@ async fn main() -> Result<()> {
             let quotes = feeds::collect_quotes(&http, fiat, &nostr_feeds).await;
             let live_spot = price::aggregate(&quotes, cfg.min_sources, cfg.min_agreeing, cfg.max_deviation)?;
             let sk = oracle::load_key(&cfg.key_file)?;
-            let resp = dispute::evaluate_and_sign_dispute(&sk, &req, live_spot, min_fee_sats)?;
+            let resp = dispute::evaluate_and_sign_dispute(&sk, &req, live_spot, min_fee_sats, oracle::now())?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Cmd::BumpNonces { by } => {

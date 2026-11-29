@@ -818,6 +818,7 @@ impl Service {
                                 &rpc,
                                 *live_spot,
                                 min_fee_sats,
+                                now(),
                                 &self.oracle.storage,
                             )
                         }
