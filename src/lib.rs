@@ -5,6 +5,7 @@ pub mod feeds;
 pub mod nip88;
 pub mod oracle;
 pub mod price;
+pub mod relays;
 pub mod social;
 pub mod storage;
 pub mod zaps;

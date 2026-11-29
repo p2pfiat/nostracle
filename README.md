@@ -115,6 +115,10 @@ cargo run -- verify --since-secs 3600 # fetch own events from relays, verify lik
   then it is retried every tick. Events maturing within ±2 days are re-sent to
   all relays every `rebroadcast_secs`. When a relay is added to the config, all
   announcements that have not matured yet are sent once more, so it gets those too.
+- When fewer than `min_working_relays` (5) relays accept the oracle's events, it
+  also publishes to relays from the fixed `backup_relays` list, in order, and
+  updates its kind 10002 list. A backup that fails 3 sends in a row is dropped
+  and may be tried again after an hour. Other people's relay lists are never used.
 - Sends are paced (1 per second, 20 per tick): relay.damus.io bans clients that
   burst. A fresh start (~280 announcements) is fully published after ~7 minutes.
 
