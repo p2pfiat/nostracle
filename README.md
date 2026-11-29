@@ -76,7 +76,7 @@ Then perform these exact steps automatically:
 2. Create `~/nostracle/data` and copy `config.example.toml` to `~/nostracle/config.toml`.
 3. Configure `~/nostracle/config.toml`:
    - Set `[profile]` `name` (and `lud16` if provided).
-   - Keep `pairs = ["USD", "EUR"]`, `min_sources = 5`, `min_agreeing = 3`, `max_deviation = 0.01`, and relays including `wss://relay.primal.net`, `wss://relay.damus.io`, `wss://nos.lol`, `wss://nostr.bitcoiner.social`, and `wss://nostr.oxtr.dev`.
+   - Keep `pairs = ["USD", "EUR"]`, `min_sources = 5`, `min_agreeing = 3`, `max_deviation = 0.01`, and the `relays` list of `config.example.toml` unchanged (wallets only read the p2pFiat web app's relays, so a list that misses them hides the oracle).
    - Ensure `[nostr_feeds]` `enabled = true`.
 4. Create `~/nostracle/docker-compose.yml` building from the local `Dockerfile` with:
    - `restart: unless-stopped`
@@ -113,7 +113,8 @@ cargo run -- verify --since-secs 3600 # fetch own events from relays, verify lik
 
 - An event counts as published once `min_relay_acks` relays accepted it; until
   then it is retried every tick. Events maturing within ±2 days are re-sent to
-  all relays every `rebroadcast_secs`.
+  all relays every `rebroadcast_secs`. When a relay is added to the config, all
+  announcements that have not matured yet are sent once more, so it gets those too.
 - Sends are paced (1 per second, 20 per tick): relay.damus.io bans clients that
   burst. A fresh start (~280 announcements) is fully published after ~7 minutes.
 

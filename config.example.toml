@@ -2,13 +2,17 @@
 key_file = "data/oracle.key"
 db_file  = "data/events.json"   # BACK UP together with the key (see README)
 
+# Wallets look for announcements, attestations and dispute answers on the p2pFiat
+# web app's own relays, so keep those here (marked "app").
 relays = [
-  "wss://relay.primal.net",
+  "wss://relay.primal.net",        # app
+  "wss://relay.satlantis.io",      # app
+  "wss://relay.nostr.net",         # app
+  "wss://relay.snort.social",      # app
+  "wss://relay.ditto.pub",         # app backup
+  "wss://nostr.bitcoiner.social",
   "wss://relay.damus.io",
   "wss://nos.lol",
-  "wss://relay.snort.social",
-  "wss://nostr.bitcoiner.social",
-  "wss://relay.nostr.band",
 ]
 min_relay_acks   = 3            # published = accepted by at least this many relays
 rebroadcast_secs = 21600        # re-send recent events every 6h
