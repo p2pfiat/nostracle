@@ -40,19 +40,22 @@ impl Fiat {
 }
 
 /// Exchanges with public, unauthenticated ticker endpoints.
+/// `Dia` is USD-only (DIA has no public BTC/EUR feed) and is skipped for EUR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Kraken,
     Bitstamp,
     Coinbase,
     Bitfinex,
+    Dia,
 }
 
-pub const ALL_SOURCES: [Source; 4] = [
+pub const ALL_SOURCES: [Source; 5] = [
     Source::Kraken,
     Source::Bitstamp,
     Source::Coinbase,
     Source::Bitfinex,
+    Source::Dia,
 ];
 
 impl Source {
@@ -62,7 +65,13 @@ impl Source {
             Source::Bitstamp => "bitstamp",
             Source::Coinbase => "coinbase",
             Source::Bitfinex => "bitfinex",
+            Source::Dia => "dia",
         }
+    }
+
+    /// DIA quotes BTC in USD only; it never serves EUR, so callers skip it there.
+    fn supports(self, fiat: Fiat) -> bool {
+        !matches!(self, Source::Dia) || matches!(fiat, Fiat::Usd)
     }
 
     fn url(self, fiat: Fiat) -> String {
@@ -74,6 +83,7 @@ impl Source {
             }
             Source::Coinbase => format!("https://api.coinbase.com/v2/prices/BTC-{c}/spot"),
             Source::Bitfinex => format!("https://api-pub.bitfinex.com/v2/ticker/tBTC{c}"),
+            Source::Dia => "https://api.diadata.org/v1/assetQuotation/Bitcoin/0x0000000000000000000000000000000000000000".to_string(),
         }
     }
 
@@ -101,6 +111,8 @@ impl Source {
             Source::Coinbase => num(&v["data"]["amount"])?,
             // [BID, BID_SIZE, ASK, ASK_SIZE, DAILY_CHANGE, DAILY_CHANGE_REL, LAST_PRICE, ...]
             Source::Bitfinex => num(&v[6])?,
+            // {"Symbol": "BTC", "Price": 97000.5, "Time": ..., "Signature": ...}
+            Source::Dia => num(&v["Price"])?,
         };
         if !(price.is_finite() && price > 0.0) {
             bail!("non-positive price {price}");
@@ -117,7 +129,10 @@ pub struct Quote {
 
 /// Fetch quotes from all sources concurrently. Failures are logged and skipped.
 pub async fn fetch_quotes(http: &reqwest::Client, fiat: Fiat) -> Vec<Quote> {
-    let futs = ALL_SOURCES.iter().map(|&s| async move {
+    let futs = ALL_SOURCES
+        .iter()
+        .filter(|&&s| s.supports(fiat))
+        .map(|&s| async move {
         let res: Result<f64> = async {
             let v: Value = http
                 .get(s.url(fiat))
@@ -248,6 +263,17 @@ mod tests {
         );
         let bfx = json!([1, 2, 3, 4, 5, 6, 97001.0, 8, 9, 10]);
         assert_eq!(Source::Bitfinex.parse(&bfx).unwrap(), 97001.0);
+        let dia = json!({"Symbol": "BTC", "Name": "Bitcoin", "Price": 97002.5, "Time": "2026-11-29T00:00:00.000Z", "Source": "diadata.org"});
+        assert_eq!(Source::Dia.parse(&dia).unwrap(), 97002.5);
+        assert!(Source::Dia.parse(&json!({"Symbol": "BTC"})).is_err());
         assert!(Source::Bitstamp.parse(&json!({"last": "-1"})).is_err());
+    }
+
+    #[test]
+    fn dia_is_usd_only() {
+        assert!(Source::Dia.supports(Fiat::Usd));
+        assert!(!Source::Dia.supports(Fiat::Eur));
+        assert!(Source::Kraken.supports(Fiat::Eur));
+        assert_eq!(ALL_SOURCES.len(), 5);
     }
 }
