@@ -271,17 +271,22 @@ impl Config {
             self.min_agreeing <= self.min_sources,
             "min_agreeing cannot exceed min_sources"
         );
-        let available = crate::price::ALL_SOURCES.len()
-            + if self.nostr_feeds.enabled {
-                2 + if self.nostr_feeds.orderbook_enabled { 1 } else { 0 }
-            } else {
-                0
-            };
-        anyhow::ensure!(
-            self.min_sources <= available,
-            "min_sources ({}) exceeds the {available} available feeds",
-            self.min_sources
-        );
+        // Per currency: a USD-only source must not make a EUR pair look attestable.
+        let nostr = match (self.nostr_feeds.enabled, self.nostr_feeds.orderbook_enabled) {
+            (true, true) => 3,
+            (true, false) => 2,
+            _ => 0,
+        };
+        for &fiat in &self.pairs {
+            let sources = crate::price::ALL_SOURCES.iter().filter(|s| s.supports(fiat)).count();
+            let available = sources + nostr;
+            anyhow::ensure!(
+                self.min_sources <= available,
+                "min_sources ({}) exceeds the {available} available {} feeds",
+                self.min_sources,
+                fiat.code()
+            );
+        }
         if self.nostr_feeds.enabled && self.nostr_feeds.orderbook_enabled {
             anyhow::ensure!(
                 self.nostr_feeds.orderbook_min_lps >= 1,

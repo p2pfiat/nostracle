@@ -22,7 +22,7 @@ rebroadcast_secs = 21600        # re-send recent events every 6h
 pairs = ["USD", "EUR"]
 
 num_digits    = 20              # max attestable price 1_048_575
-min_sources   = 5               # quotes needed: 4 exchanges + Delphi + PriceStr = 6
+min_sources   = 5               # quotes needed, of: 4 exchanges + Delphi + PriceStr, for USD also DIA
 min_agreeing  = 3               # of those, within max_deviation of the median
 max_deviation = 0.01            # 1%
 max_attest_delay_secs = 3600    # later than this: event is MISSED, contracts refund
