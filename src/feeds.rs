@@ -2,8 +2,9 @@
 //! - **Delphi** estimates BTC/USD from on-chain transactions.
 //! - **PriceStr** is a signed multi-source median.
 //!
-//! Both quote USD. For EUR they are converted with PriceStr's published rate, or
-//! with the rate implied by the exchanges if PriceStr is unavailable.
+//! Both quote USD, as does DIA. For EUR those USD-only quotes are converted with the
+//! median EUR/USD rate of the direct FX feeds (exchanges' EUR/USD pairs plus
+//! PriceStr's published rate), but only when at least 3 FX feeds agree within 1%.
 
 use crate::config::NostrFeeds;
 use crate::price::{self, Fiat, Quote};
@@ -329,8 +330,8 @@ pub fn read_orderbook(
     read_orderbook_with_pof(events, now, max_age, min_lps, max_abs_funding_bps, 0.02, None)
 }
 
-/// The nostr feeds as quotes in `fiat`. `exchange_rate` is EUR per USD implied by
-/// the exchanges, used when PriceStr publishes no rate.
+/// The nostr feeds as quotes in `fiat`. `exchange_rate` is the median EUR per USD
+/// cross rate, used when PriceStr publishes no rate of its own.
 pub fn nostr_quotes(fiat: Fiat, feeds: &Feeds, exchange_rate: Option<f64>) -> Vec<Quote> {
     let published = feeds.pricestr.as_ref().ok().and_then(|r| r.eur_per_usd);
     let rate = match fiat {
@@ -351,23 +352,40 @@ pub fn nostr_quotes(fiat: Fiat, feeds: &Feeds, exchange_rate: Option<f64>) -> Ve
     out
 }
 
-/// All quotes for one currency: exchanges plus nostr feeds.
+/// Median EUR-per-USD cross rate from the direct FX feeds (the exchanges' EUR/USD
+/// pairs) plus PriceStr's published rate, if any. Needs at least `min_fx` feeds
+/// agreeing within 1%; otherwise `None` and USD-only sources are not converted.
+pub fn eur_usd_rate(fx: &[Quote], published: Option<f64>, min_fx: usize) -> Option<f64> {
+    let mut quotes = fx.to_vec();
+    if let Some(r) = published {
+        quotes.push(Quote { source: "pricestr-fx", price: r });
+    }
+    price::aggregate(&quotes, min_fx, min_fx, 0.01).ok()
+}
+
+/// All quotes for one currency: exchanges plus nostr feeds. For EUR, USD-only
+/// sources (DIA and the nostr feeds) are cross-converted with the median EUR/USD
+/// rate — but only when at least 3 EUR/USD feeds agree, otherwise they are left
+/// out and the attestation fails safe downstream if too few quotes remain.
 pub async fn collect_quotes(http: &reqwest::Client, fiat: Fiat, feeds: &Feeds) -> Vec<Quote> {
     let mut quotes = price::fetch_quotes(http, fiat).await;
-    let has_rate = feeds.pricestr.as_ref().is_ok_and(|r| r.eur_per_usd.is_some());
-    let exchange_rate = if fiat == Fiat::Eur && !has_rate && feeds.delphi.is_ok() {
-        let usd = price::fetch_quotes(http, Fiat::Usd).await;
-        match (
-            price::aggregate(&quotes, 3, 3, 0.01),
-            price::aggregate(&usd, 3, 3, 0.01),
-        ) {
-            (Ok(e), Ok(u)) => Some(e / u),
-            _ => None,
+    match fiat {
+        Fiat::Usd => {
+            quotes.extend(nostr_quotes(Fiat::Usd, feeds, None));
         }
-    } else {
-        None
-    };
-    quotes.extend(nostr_quotes(fiat, feeds, exchange_rate));
+        Fiat::Eur => {
+            let published = feeds.pricestr.as_ref().ok().and_then(|r| r.eur_per_usd);
+            let fx = price::fetch_fx_quotes(http).await;
+            let Some(rate) = eur_usd_rate(&fx, published, 3) else {
+                log::warn!("EUR: fewer than 3 agreeing EUR/USD feeds ({} fx), skipping USD-only sources", fx.len());
+                return quotes;
+            };
+            if let Some(dia) = price::fetch_one(http, price::Source::Dia, Fiat::Usd).await {
+                quotes.push(Quote { source: "dia", price: dia.price * rate });
+            }
+            quotes.extend(nostr_quotes(Fiat::Eur, feeds, Some(rate)));
+        }
+    }
     quotes
 }
 
@@ -495,6 +513,24 @@ mod tests {
     #[test]
     fn unavailable_feeds_add_no_quotes() {
         assert!(nostr_quotes(Fiat::Usd, &Feeds::disabled(), None).is_empty());
+    }
+
+    fn fx(p: f64) -> Quote {
+        Quote { source: "fx", price: p }
+    }
+
+    #[test]
+    fn eur_usd_rate_needs_three_fx_feeds() {
+        assert_eq!(eur_usd_rate(&[fx(0.90), fx(0.91)], None, 3), None, "two FX feeds are not enough");
+        assert_eq!(eur_usd_rate(&[fx(0.90), fx(0.91), fx(0.92)], None, 3), Some(0.91));
+        // PriceStr's published rate counts as one FX feed
+        assert_eq!(eur_usd_rate(&[fx(0.90), fx(0.92)], Some(0.91), 3), Some(0.91));
+        // an outlier FX feed is dropped, the agreeing majority sets the rate
+        assert_eq!(
+            eur_usd_rate(&[fx(0.90), fx(0.91), fx(0.92), fx(2.0)], None, 3),
+            Some(0.91)
+        );
+        assert_eq!(eur_usd_rate(&[], None, 3), None);
     }
 
     #[test]

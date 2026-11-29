@@ -74,6 +74,22 @@ impl Source {
         !matches!(self, Source::Dia) || matches!(fiat, Fiat::Usd)
     }
 
+    /// Whether the source lists a direct EUR/USD fiat pair (DIA has no fiat FX feed).
+    pub fn supports_fx(self) -> bool {
+        !matches!(self, Source::Dia)
+    }
+
+    /// Direct EUR/USD ticker URL, if the source has one.
+    fn fx_url(self) -> Option<String> {
+        match self {
+            Source::Kraken => Some("https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD".into()),
+            Source::Bitstamp => Some("https://www.bitstamp.net/api/v2/ticker/eurusd/".into()),
+            Source::Coinbase => Some("https://api.coinbase.com/v2/prices/EUR-USD/spot".into()),
+            Source::Bitfinex => Some("https://api-pub.bitfinex.com/v2/ticker/tEURUSD".into()),
+            Source::Dia => None,
+        }
+    }
+
     fn url(self, fiat: Fiat) -> String {
         let c = fiat.code();
         match self {
@@ -127,32 +143,62 @@ pub struct Quote {
     pub price: f64,
 }
 
+/// Fetch one source's quote. Failures are logged and skipped.
+async fn fetch_source(http: &reqwest::Client, s: Source, url: String, label: &str) -> Option<Quote> {
+    let res: Result<f64> = async {
+        let v: Value = http
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        s.parse(&v)
+    }
+    .await;
+    match res {
+        Ok(price) => Some(Quote { source: s.name(), price }),
+        Err(e) => {
+            log::warn!("{} {label}: {e:#}", s.name());
+            None
+        }
+    }
+}
+
 /// Fetch quotes from all sources concurrently. Failures are logged and skipped.
 pub async fn fetch_quotes(http: &reqwest::Client, fiat: Fiat) -> Vec<Quote> {
     let futs = ALL_SOURCES
         .iter()
         .filter(|&&s| s.supports(fiat))
-        .map(|&s| async move {
-        let res: Result<f64> = async {
-            let v: Value = http
-                .get(s.url(fiat))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            s.parse(&v)
+        .map(|&s| {
+            let url = s.url(fiat);
+            let label = fiat.code().to_string();
+            async move { fetch_source(http, s, url, &label).await }
+        });
+    let mut out = Vec::new();
+    for f in futs {
+        if let Some(q) = f.await {
+            out.push(q);
         }
-        .await;
-        match res {
-            Ok(price) => Some(Quote { source: s.name(), price }),
-            Err(e) => {
-                log::warn!("{} {}: {e:#}", s.name(), fiat.code());
-                None
-            }
-        }
-    });
+    }
+    out
+}
+
+/// Fetch a single source's quote (used to cross-convert USD-only feeds on the EUR path).
+pub async fn fetch_one(http: &reqwest::Client, s: Source, fiat: Fiat) -> Option<Quote> {
+    fetch_source(http, s, s.url(fiat), fiat.code()).await
+}
+
+/// Fetch EUR/USD (EUR per USD) quotes from every source with a direct fiat pair.
+pub async fn fetch_fx_quotes(http: &reqwest::Client) -> Vec<Quote> {
+    let futs = ALL_SOURCES
+        .iter()
+        .filter(|&&s| s.supports_fx())
+        .map(|&s| {
+            let url = s.fx_url().unwrap_or_default();
+            async move { fetch_source(http, s, url, "EUR/USD").await }
+        });
     let mut out = Vec::new();
     for f in futs {
         if let Some(q) = f.await {
@@ -275,5 +321,18 @@ mod tests {
         assert!(!Source::Dia.supports(Fiat::Eur));
         assert!(Source::Kraken.supports(Fiat::Eur));
         assert_eq!(ALL_SOURCES.len(), 5);
+    }
+
+    #[test]
+    fn fx_sources() {
+        for s in [Source::Kraken, Source::Bitstamp, Source::Coinbase, Source::Bitfinex] {
+            assert!(s.supports_fx() && s.fx_url().is_some());
+        }
+        assert!(!Source::Dia.supports_fx() && Source::Dia.fx_url().is_none());
+        // Kraken's EUR/USD response parses like any ticker (first result entry)
+        let eur = json!({"error": [], "result": {"ZEURZUSD": {"c": ["1.08", "0.001"]}}});
+        assert_eq!(Source::Kraken.parse(&eur).unwrap(), 1.08);
+        let bfx = json!([1, 2, 3, 4, 5, 6, 1.09, 8, 9, 10]);
+        assert_eq!(Source::Bitfinex.parse(&bfx).unwrap(), 1.09);
     }
 }
