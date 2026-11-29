@@ -47,9 +47,10 @@ use it.
 - at least `min_sources` (5) feeds must answer and `min_agreeing` (3) must agree, so two
   wrong feeds cannot set the price. If fewer answer, the event is not attested.
 - Delphi, PriceStr and DIA quote USD only. For EUR they are cross-converted
-  (`usd × eur/usd`) with the median EUR/USD rate of the direct FX feeds (the exchanges'
+  (`usd × eur-per-usd`) with the median EUR/USD rate of the direct FX feeds (the exchanges'
   EUR/USD pairs plus PriceStr's published rate) — but only when at least 3 FX feeds
-  agree within 1%, otherwise the USD-only sources are skipped for EUR
+  agree within 1% and their rate is within 1% of the exchanges' own BTC/EUR ÷ BTC/USD;
+  otherwise the USD-only sources are skipped for EUR
 - if no reliable price is available within `max_attest_delay_secs` after
   maturity, the event is **not** attested and contracts take their refund path
 

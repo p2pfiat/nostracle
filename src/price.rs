@@ -185,11 +185,6 @@ pub async fn fetch_quotes(http: &reqwest::Client, fiat: Fiat) -> Vec<Quote> {
     out
 }
 
-/// Fetch a single source's quote (used to cross-convert USD-only feeds on the EUR path).
-pub async fn fetch_one(http: &reqwest::Client, s: Source, fiat: Fiat) -> Option<Quote> {
-    fetch_source(http, s, s.url(fiat), fiat.code()).await
-}
-
 /// Fetch EUR-per-USD rates from every source with a direct EUR/USD fiat pair.
 /// The pairs quote USD per EUR (~1.09), so each quote is inverted here and all
 /// rates share one direction with PriceStr's published EUR-per-USD rate.
@@ -218,7 +213,7 @@ pub async fn fetch_fx_quotes(http: &reqwest::Client) -> Vec<Quote> {
     out
 }
 
-fn median(sorted: &[f64]) -> f64 {
+pub(crate) fn median(sorted: &[f64]) -> f64 {
     let n = sorted.len();
     if n % 2 == 1 {
         sorted[n / 2]
