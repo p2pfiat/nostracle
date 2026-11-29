@@ -178,7 +178,7 @@ cargo run -- sign-dispute --request dispute-request.json
 ```
 
 Each Nostracle independently (`src/dispute.rs`):
-1. Verifies the dispute fee (`fee_paid_sats >= min_fee_sats`).
+1. Verifies the dispute fee (`fee_paid_sats >= min_fee_sats`), that `dispute_timestamp` is about now (at most 5 minutes ahead and 24 hours back, since it sets the accrued funding), and that the watchtower bounty is at most 1,000 sats.
 2. Verifies **both** User and LP BIP-340 Schnorr signatures over the canonical 2-party **Contract Manifest** tagged hash (`p2pfiat/dispute-manifest/v1`), preventing address spoofing or contract terms forgery.
 3. Deserializes the full unsigned Bitcoin transaction (`raw_tx_hex`) and enforces the exact spent VTXO outpoint and contract-bound User/LP payout `scriptPubKey`s (plus optional Watchtower bounty in `output[2]` and bounded L1 `miner_fee_sats` up to 5,000 sats).
 4. Fetches the live median spot price (`BTC/USD` or `BTC/EUR`) and verifies that outputs match the fair pro-rata payout within a **±1% volatility band** with exact collateral conservation.
