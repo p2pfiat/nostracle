@@ -6,6 +6,7 @@ use crate::dispute;
 use crate::feeds::{self, Feeds};
 use crate::nip88;
 use crate::price::{self, Fiat};
+use crate::relays::{Change, TopUp};
 use crate::social;
 use crate::storage::{maturity, FileStorage, Payment, PaymentStatus};
 use crate::zaps::{self, BuyerMessage, VerifiedZap, ZapTarget};
@@ -86,6 +87,7 @@ pub struct Service {
     zapper: Option<PublicKey>,
     last_zap_scan: Cell<u64>,
     seen_dispute_wraps: RefCell<HashSet<EventId>>,
+    topup: RefCell<TopUp>,
 }
 
 /// May this event's attestation be published for everyone at time `t`?
@@ -104,6 +106,12 @@ pub fn relay_list_event(keys: &Keys, relays: &[String]) -> Result<Event> {
         }
     }
     Ok(EventBuilder::relay_list(list).sign_with_keys(keys)?)
+}
+
+/// True if a relay was added to the config since the announcement was last sent. Only for
+/// events that have not matured: nobody needs the nonces of older ones.
+fn needs_relay_backfill(configured: &[String], sent_to: &[String], maturity: u64, t: u64) -> bool {
+    maturity > t && configured.iter().any(|r| !sent_to.contains(r))
 }
 
 impl Service {
@@ -145,7 +153,9 @@ impl Service {
             }),
             _ => None,
         };
+        let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
         Ok(Self {
+            topup: RefCell::new(topup),
             cfg,
             oracle,
             oracle_sk: key,
@@ -216,6 +226,7 @@ impl Service {
             log::warn!("dispute scan: {e:#}");
         }
         self.attest(t).await?;
+        self.top_up_relays(t).await;
         self.publish(t).await?;
         self.deliver().await?;
         self.oracle.storage.archive_payments_before(t.saturating_sub(PAYMENT_RETENTION))?;
@@ -309,6 +320,42 @@ impl Service {
         Ok(())
     }
 
+    /// Add or drop backup relays; see `relays::TopUp`. Never fails: it must not hold up a tick.
+    async fn top_up_relays(&self, t: u64) {
+        let Some(client) = &self.nostr else { return };
+        let changes = self.topup.borrow_mut().plan(t);
+        if changes.is_empty() {
+            return;
+        }
+        for c in &changes {
+            let res = match c {
+                Change::Add(r) => {
+                    log::warn!("too few working relays: adding backup {r}");
+                    match client.add_relay(r.as_str()).await {
+                        Ok(_) => client.try_connect_relay(r.as_str(), Duration::from_secs(5)).await,
+                        Err(e) => Err(e),
+                    }
+                }
+                Change::Remove(r) => {
+                    log::warn!("dropping backup relay {r}: not accepting events");
+                    client.remove_relay(r.as_str()).await
+                }
+            };
+            if let Err(e) = res {
+                log::warn!("backup relay {c:?}: {e}");
+            }
+        }
+        let current = self.topup.borrow().current();
+        match relay_list_event(&self.oracle.nostr_keys(), &current) {
+            Ok(rl) => {
+                if let Err(e) = client.send_event(&rl).await {
+                    log::warn!("relay list: {e}");
+                }
+            }
+            Err(e) => log::warn!("relay list: {e:#}"),
+        }
+    }
+
     /// Send `ev` to all relays; returns how many accepted it.
     async fn send(&self, client: &Client, ev: &Event) -> usize {
         let res = client.send_event(ev).await;
@@ -317,6 +364,9 @@ impl Service {
             Ok(out) => {
                 for (relay, err) in &out.failed {
                     log::warn!("{relay} rejected {}: {err}", ev.id);
+                }
+                if ev.kind != Kind::TextNote {
+                    self.topup.borrow_mut().observe(&out.success, out.failed.keys());
                 }
                 out.success.len()
             }
@@ -331,6 +381,7 @@ impl Service {
         let Some(client) = &self.nostr else { return Ok(()) };
         let keys = self.oracle.nostr_keys();
         let need = self.cfg.min_relay_acks;
+        let relays = self.topup.borrow().current();
         let mut budget = PUBLISH_BATCH;
         let mut events = self.oracle.storage.list_events();
         // Most urgent first: nearest maturity.
@@ -347,7 +398,7 @@ impl Service {
                 Some(e) => e,
                 None => {
                     let fee = self.cfg.pricing.as_ref().map(|p| p.attestation_sats);
-                    let e = nip88::announcement_event(&keys, &ev.announcement, &self.cfg.relays, fee)?;
+                    let e = nip88::announcement_event(&keys, &ev.announcement, &relays, fee)?;
                     self.oracle.storage.update_nostr(&id, |r| r.announcement = Some(e.clone()))?;
                     e
                 }
@@ -366,7 +417,8 @@ impl Service {
             let rebroadcast = m + REBROADCAST_WINDOW >= t
                 && m <= t + REBROADCAST_WINDOW
                 && rec.last_broadcast + self.cfg.rebroadcast_secs <= t;
-            let send_ann = rec.announcement_acks < need || rebroadcast;
+            let backfill = needs_relay_backfill(&relays, &rec.announcement_relays, m, t);
+            let send_ann = rec.announcement_acks < need || rebroadcast || backfill;
             let public = attestation_is_public(&self.cfg, m, t);
             let send_att = public && att_ev.is_some() && (rec.attestation_acks < need || rebroadcast);
             let last_social = self.oracle.storage.last_social_post(&unit);
@@ -383,9 +435,12 @@ impl Service {
             let mut ann_acks = rec.announcement_acks;
             let mut att_acks = rec.attestation_acks;
             let mut social_acks = rec.social_note_acks;
+            let mut ann_sent = false;
             if send_ann {
                 budget -= 1;
-                ann_acks = ann_acks.max(self.send(client, &ann_ev).await);
+                let acks = self.send(client, &ann_ev).await;
+                ann_sent = acks > 0;
+                ann_acks = ann_acks.max(acks);
             }
             if let (true, Some(a)) = (send_att, &att_ev) {
                 budget = budget.saturating_sub(1);
@@ -437,6 +492,14 @@ impl Service {
                 r.announcement_acks = ann_acks;
                 r.attestation_acks = att_acks;
                 r.social_note_acks = social_acks;
+                if ann_sent {
+                    // Relays dropped since stay listed, so a backup that returns is not refilled.
+                    for x in &relays {
+                        if !r.announcement_relays.contains(x) {
+                            r.announcement_relays.push(x.clone());
+                        }
+                    }
+                }
                 r.last_broadcast = t;
             })?;
         }
@@ -902,6 +965,27 @@ mod tests {
         let ms = all_maturities(&cfg, t);
         assert_eq!(ms.len(), 24 + 2); // 24 hourly (incl. next midnight) + 2 more daily
         assert!(ms.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn added_relay_triggers_backfill_of_unmatured_announcements_only() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (t, m) = (1_000, 2_000);
+        assert!(needs_relay_backfill(&l(&["a", "b"]), &l(&["a"]), m, t), "added relay");
+        assert!(needs_relay_backfill(&l(&["a"]), &[], m, t), "record from before this field");
+        assert!(!needs_relay_backfill(&l(&["b", "a"]), &l(&["a", "b"]), m, t), "reordered");
+        assert!(!needs_relay_backfill(&l(&["a"]), &l(&["a", "b"]), m, t), "removed relay");
+        assert!(!needs_relay_backfill(&l(&["a", "b"]), &l(&["a"]), t, t), "matured");
+    }
+
+    #[test]
+    fn old_nostr_records_still_load() {
+        let r: crate::storage::NostrRecord = serde_json::from_str(
+            r#"{"announcement":null,"announcement_acks":3,"attestation":null,"attestation_acks":0,"last_broadcast":7}"#,
+        )
+        .unwrap();
+        assert_eq!((r.announcement_acks, r.last_broadcast), (3, 7));
+        assert!(r.announcement_relays.is_empty());
     }
 
     #[test]

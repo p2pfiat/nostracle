@@ -2,21 +2,27 @@
 key_file = "data/oracle.key"
 db_file  = "data/events.json"   # BACK UP together with the key (see README)
 
+# Wallets look for announcements, attestations and dispute answers on the p2pFiat
+# web app's own relays, so keep those here (marked "app").
 relays = [
-  "wss://relay.primal.net",
+  "wss://relay.primal.net",        # app
+  "wss://relay.satlantis.io",      # app
+  "wss://relay.nostr.net",         # app
+  "wss://relay.snort.social",      # app
+  "wss://relay.ditto.pub",         # app backup
+  "wss://nostr.bitcoiner.social",
   "wss://relay.damus.io",
   "wss://nos.lol",
-  "wss://relay.snort.social",
-  "wss://nostr.bitcoiner.social",
-  "wss://relay.nostr.band",
 ]
 min_relay_acks   = 3            # published = accepted by at least this many relays
+min_working_relays = 5          # fewer accept our events: also use backup_relays (0 = off)
+# backup_relays = ["wss://relay.ditto.pub"]   # tried in order; default list in src/config.rs
 rebroadcast_secs = 21600        # re-send recent events every 6h
 
 pairs = ["USD", "EUR"]
 
 num_digits    = 20              # max attestable price 1_048_575
-min_sources   = 5               # quotes needed: 4 exchanges + Delphi + PriceStr = 6
+min_sources   = 5               # quotes needed, of: 4 exchanges + Delphi + PriceStr, for USD also DIA
 min_agreeing  = 3               # of those, within max_deviation of the median
 max_deviation = 0.01            # 1%
 max_attest_delay_secs = 3600    # later than this: event is MISSED, contracts refund

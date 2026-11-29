@@ -16,6 +16,12 @@ pub struct Config {
     /// An event counts as published once this many relays accepted it.
     #[serde(default = "d_min_relay_acks")]
     pub min_relay_acks: usize,
+    /// When fewer relays than this accept our events, publish to `backup_relays` too. 0: off.
+    #[serde(default = "d_min_working_relays")]
+    pub min_working_relays: usize,
+    /// Tried in this order.
+    #[serde(default = "d_backup_relays")]
+    pub backup_relays: Vec<String>,
     /// Re-send recent events to all relays this often, for relays that missed them.
     #[serde(default = "d_rebroadcast")]
     pub rebroadcast_secs: u64,
@@ -187,6 +193,22 @@ fn d_db_file() -> PathBuf {
 fn d_min_relay_acks() -> usize {
     2
 }
+fn d_min_working_relays() -> usize {
+    5
+}
+fn d_backup_relays() -> Vec<String> {
+    // Same list and order as the p2pFiat web app and LP.
+    [
+        "wss://relay.ditto.pub",
+        "wss://purplerelay.com",
+        "wss://nostr.bitcoiner.social",
+        "wss://nostr.data.haus",
+        "wss://nostr-01.yakihonne.com",
+        "wss://relay.nos.social",
+    ]
+    .map(String::from)
+    .into()
+}
 fn d_rebroadcast() -> u64 {
     6 * 3600
 }
@@ -249,17 +271,22 @@ impl Config {
             self.min_agreeing <= self.min_sources,
             "min_agreeing cannot exceed min_sources"
         );
-        let available = crate::price::ALL_SOURCES.len()
-            + if self.nostr_feeds.enabled {
-                2 + if self.nostr_feeds.orderbook_enabled { 1 } else { 0 }
-            } else {
-                0
-            };
-        anyhow::ensure!(
-            self.min_sources <= available,
-            "min_sources ({}) exceeds the {available} available feeds",
-            self.min_sources
-        );
+        // Per currency: a USD-only source must not make a EUR pair look attestable.
+        let nostr = match (self.nostr_feeds.enabled, self.nostr_feeds.orderbook_enabled) {
+            (true, true) => 3,
+            (true, false) => 2,
+            _ => 0,
+        };
+        for &fiat in &self.pairs {
+            let sources = crate::price::ALL_SOURCES.iter().filter(|s| s.supports(fiat)).count();
+            let available = sources + nostr;
+            anyhow::ensure!(
+                self.min_sources <= available,
+                "min_sources ({}) exceeds the {available} available {} feeds",
+                self.min_sources,
+                fiat.code()
+            );
+        }
         if self.nostr_feeds.enabled && self.nostr_feeds.orderbook_enabled {
             anyhow::ensure!(
                 self.nostr_feeds.orderbook_min_lps >= 1,
