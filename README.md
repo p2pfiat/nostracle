@@ -39,10 +39,11 @@ use it.
   A maturity shared by both is one event.
 - numeric, base 2, `num_digits` digits (default 20, max 1 048 575), unsigned
 - unit `USD` / `EUR`, precision 0 (whole fiat units)
-- price = median of up to six feeds: Kraken, Bitstamp, Coinbase, Bitfinex, plus
-  [Delphi](https://github.com/illuminodes/delphi) (on-chain estimate) and
-  [PriceStr](https://github.com/hexquarter/pricestr) (signed median), both read from nostr.
-  Quotes more than `max_deviation` from the median are dropped.
+- price = median of up to eight feeds: Kraken, Bitstamp, Coinbase, Bitfinex and
+  [DIA](https://www.diadata.org/) (BTC/USD only — DIA has no EUR feed, so it is skipped
+  for EUR), plus [Delphi](https://github.com/illuminodes/delphi) (on-chain estimate),
+  [PriceStr](https://github.com/hexquarter/pricestr) (signed median) and the p2pFiat
+  order book, read from nostr. Quotes more than `max_deviation` from the median are dropped.
 - at least `min_sources` (5) feeds must answer and `min_agreeing` (3) must agree, so two
   wrong feeds cannot set the price. If fewer answer, the event is not attested.
 - Delphi and PriceStr quote USD. For EUR they are converted with PriceStr's published
