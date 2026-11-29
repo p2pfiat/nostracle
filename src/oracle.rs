@@ -180,7 +180,7 @@ impl Service {
             format!(
                 "DLC price oracle (draft DLC oracle NIP, kinds 88/89). Pairs: {}. Series: {}. Event id \
                  <pair>-<unix maturity>, {} binary digits, unit = whole fiat units. Median of \
-                 Kraken, Bitstamp, Coinbase, Bitfinex, DIA, Delphi, PriceStr (USD-only feeds are\n                 cross-converted for EUR via the median EUR/USD rate). {pricing}",
+                 Kraken, Bitstamp, Coinbase, Bitfinex, DIA, Delphi, PriceStr (USD-only feeds are cross-converted for EUR via the median EUR/USD rate). {pricing}",
                 pairs.join(", "),
                 series.join("; "),
                 self.cfg.num_digits

@@ -74,9 +74,10 @@ impl Source {
         !matches!(self, Source::Dia) || matches!(fiat, Fiat::Usd)
     }
 
-    /// Whether the source lists a direct EUR/USD fiat pair (DIA has no fiat FX feed).
+    /// Whether the source lists a direct EUR/USD fiat pair. DIA has no fiat FX feed;
+    /// Bitfinex has no tEURUSD pair (API answers "symbol: invalid"), so both are out.
     pub fn supports_fx(self) -> bool {
-        !matches!(self, Source::Dia)
+        matches!(self, Source::Kraken | Source::Bitstamp | Source::Coinbase)
     }
 
     /// Direct EUR/USD ticker URL, if the source has one.
@@ -85,8 +86,7 @@ impl Source {
             Source::Kraken => Some("https://api.kraken.com/0/public/Ticker?pair=ZEURZUSD".into()),
             Source::Bitstamp => Some("https://www.bitstamp.net/api/v2/ticker/eurusd/".into()),
             Source::Coinbase => Some("https://api.coinbase.com/v2/prices/EUR-USD/spot".into()),
-            Source::Bitfinex => Some("https://api-pub.bitfinex.com/v2/ticker/tEURUSD".into()),
-            Source::Dia => None,
+            Source::Bitfinex | Source::Dia => None,
         }
     }
 
@@ -190,14 +190,24 @@ pub async fn fetch_one(http: &reqwest::Client, s: Source, fiat: Fiat) -> Option<
     fetch_source(http, s, s.url(fiat), fiat.code()).await
 }
 
-/// Fetch EUR/USD (EUR per USD) quotes from every source with a direct fiat pair.
+/// Fetch EUR-per-USD rates from every source with a direct EUR/USD fiat pair.
+/// The pairs quote USD per EUR (~1.09), so each quote is inverted here and all
+/// rates share one direction with PriceStr's published EUR-per-USD rate.
 pub async fn fetch_fx_quotes(http: &reqwest::Client) -> Vec<Quote> {
     let futs = ALL_SOURCES
         .iter()
         .filter(|&&s| s.supports_fx())
         .map(|&s| {
             let url = s.fx_url().unwrap_or_default();
-            async move { fetch_source(http, s, url, "EUR/USD").await }
+            async move {
+                fetch_source(http, s, url, "EUR/USD").await.and_then(|q| {
+                    if q.price > 0.5 && q.price < 5.0 {
+                        Some(Quote { source: q.source, price: 1.0 / q.price })
+                    } else {
+                        None
+                    }
+                })
+            }
         });
     let mut out = Vec::new();
     for f in futs {
@@ -325,14 +335,15 @@ mod tests {
 
     #[test]
     fn fx_sources() {
-        for s in [Source::Kraken, Source::Bitstamp, Source::Coinbase, Source::Bitfinex] {
+        for s in [Source::Kraken, Source::Bitstamp, Source::Coinbase] {
             assert!(s.supports_fx() && s.fx_url().is_some());
         }
-        assert!(!Source::Dia.supports_fx() && Source::Dia.fx_url().is_none());
+        // Bitfinex has no tEURUSD pair (API: "symbol: invalid"); DIA has no fiat feed.
+        for s in [Source::Bitfinex, Source::Dia] {
+            assert!(!s.supports_fx() && s.fx_url().is_none());
+        }
         // Kraken's EUR/USD response parses like any ticker (first result entry)
         let eur = json!({"error": [], "result": {"ZEURZUSD": {"c": ["1.08", "0.001"]}}});
         assert_eq!(Source::Kraken.parse(&eur).unwrap(), 1.08);
-        let bfx = json!([1, 2, 3, 4, 5, 6, 1.09, 8, 9, 10]);
-        assert_eq!(Source::Bitfinex.parse(&bfx).unwrap(), 1.09);
     }
 }
