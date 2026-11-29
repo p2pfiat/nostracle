@@ -1,0 +1,198 @@
+//! Relay top-up: when too few configured relays accept our events, publish to relays from a
+//! fixed backup list as well. Relays learned from other people are never used.
+use nostr_sdk::RelayUrl;
+use std::collections::{HashMap, HashSet};
+
+/// A relay that refused or missed this many sends in a row does not work.
+pub const MAX_FAILS: u32 = 3;
+/// A backup that stopped working is not tried again for this long.
+pub const BACKUP_RETRY_SECS: u64 = 3600;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Add(String),
+    Remove(String),
+}
+
+pub struct TopUp {
+    configured: Vec<String>,
+    backups: Vec<String>,
+    target: usize,
+    fails: HashMap<RelayUrl, u32>,
+    retry_at: HashMap<String, u64>,
+    active: Vec<String>,
+}
+
+impl TopUp {
+    /// `target` 0 turns top-up off.
+    pub fn new(configured: &[String], backups: &[String], target: usize) -> Self {
+        let mut seen: HashSet<RelayUrl> = configured
+            .iter()
+            .filter_map(|r| RelayUrl::parse(r).ok())
+            .collect();
+        Self {
+            configured: configured.to_vec(),
+            backups: backups
+                .iter()
+                .filter(|r| RelayUrl::parse(r).is_ok_and(|u| seen.insert(u)))
+                .cloned()
+                .collect(),
+            target,
+            fails: HashMap::new(),
+            retry_at: HashMap::new(),
+            active: Vec::new(),
+        }
+    }
+
+    /// Record which relays accepted an event and which did not. Call it for oracle events
+    /// only: a relay that takes other kinds but refuses these is of no use here.
+    pub fn observe<'a>(
+        &mut self,
+        accepted: impl IntoIterator<Item = &'a RelayUrl>,
+        failed: impl IntoIterator<Item = &'a RelayUrl>,
+    ) {
+        for u in accepted {
+            self.fails.remove(u);
+        }
+        for u in failed {
+            *self.fails.entry(u.clone()).or_default() += 1;
+        }
+    }
+
+    /// A relay works until it has failed `MAX_FAILS` times in a row.
+    fn works(&self, r: &str) -> bool {
+        RelayUrl::parse(r).is_ok_and(|u| self.fails.get(&u).is_none_or(|n| *n < MAX_FAILS))
+    }
+
+    /// Relays to publish to now: the configured ones, always, and the active backups.
+    pub fn current(&self) -> Vec<String> {
+        self.configured
+            .iter()
+            .chain(&self.active)
+            .cloned()
+            .collect()
+    }
+
+    /// Drop active backups that stopped working, then activate the next backups in order until
+    /// `target` relays work. Backups stay active when configured relays recover, so that a
+    /// relay that comes and goes does not make the set flap.
+    pub fn plan(&mut self, t: u64) -> Vec<Change> {
+        let mut changes = Vec::new();
+        if self.target == 0 {
+            return changes;
+        }
+        let (keep, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut self.active)
+            .into_iter()
+            .partition(|r| self.works(r));
+        self.active = keep;
+        for r in dropped {
+            self.retry_at.insert(r.clone(), t + BACKUP_RETRY_SECS);
+            if let Ok(u) = RelayUrl::parse(&r) {
+                self.fails.remove(&u);
+            }
+            changes.push(Change::Remove(r));
+        }
+        let mut working = self.current().iter().filter(|r| self.works(r)).count();
+        for r in &self.backups {
+            if working >= self.target {
+                break;
+            }
+            if self.active.contains(r) || self.retry_at.get(r).is_some_and(|at| t < *at) {
+                continue;
+            }
+            self.active.push(r.clone());
+            working += 1;
+            changes.push(Change::Add(r.clone()));
+        }
+        changes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn l(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| format!("wss://{s}.example")).collect()
+    }
+
+    fn url(name: &str) -> RelayUrl {
+        RelayUrl::parse(&l(&[name])[0]).unwrap()
+    }
+
+    fn fail(p: &mut TopUp, name: &str, n: u32) {
+        for _ in 0..n {
+            p.observe([], [&url(name)]);
+        }
+    }
+
+    fn add(n: &str) -> Change {
+        Change::Add(l(&[n])[0].clone())
+    }
+
+    fn remove(n: &str) -> Change {
+        Change::Remove(l(&[n])[0].clone())
+    }
+
+    #[test]
+    fn enough_working_relays_need_no_backup() {
+        let mut p = TopUp::new(&l(&["a", "b"]), &l(&["x"]), 2);
+        assert!(p.plan(0).is_empty());
+        fail(&mut p, "a", MAX_FAILS - 1);
+        assert!(p.plan(0).is_empty(), "a short outage is not a failure");
+        p.observe([&url("a")], []);
+        fail(&mut p, "a", MAX_FAILS - 1);
+        assert!(p.plan(0).is_empty(), "failures must be in a row");
+    }
+
+    #[test]
+    fn short_config_is_topped_up_in_order() {
+        let mut p = TopUp::new(&l(&["a"]), &l(&["x", "y", "z"]), 3);
+        assert_eq!(p.plan(0), [add("x"), add("y")]);
+        assert_eq!(p.current(), l(&["a", "x", "y"]));
+        assert!(p.plan(0).is_empty());
+    }
+
+    #[test]
+    fn failing_configured_relay_is_kept_and_replaced_once() {
+        let mut p = TopUp::new(&l(&["a", "b"]), &l(&["x", "y"]), 2);
+        fail(&mut p, "a", MAX_FAILS);
+        assert_eq!(p.plan(0), [add("x")]);
+        assert_eq!(
+            p.current(),
+            l(&["a", "b", "x"]),
+            "configured relays are always tried"
+        );
+        p.observe([&url("a")], []);
+        assert!(p.plan(0).is_empty(), "no flapping when it recovers");
+    }
+
+    #[test]
+    fn failing_backup_is_dropped_and_retried_later() {
+        let mut p = TopUp::new(&l(&["a"]), &l(&["x", "y"]), 2);
+        assert_eq!(p.plan(0), [add("x")]);
+        fail(&mut p, "x", MAX_FAILS);
+        assert_eq!(p.plan(10), [remove("x"), add("y")]);
+        fail(&mut p, "y", MAX_FAILS);
+        assert_eq!(p.plan(20), [remove("y")], "x is still waiting");
+        assert_eq!(p.plan(10 + BACKUP_RETRY_SECS), [add("x")]);
+    }
+
+    #[test]
+    fn duplicates_and_bad_urls_are_ignored() {
+        let backups = [
+            "wss://a.example/".to_string(),
+            "nonsense".to_string(),
+            "wss://x.example".to_string(),
+        ];
+        let mut p = TopUp::new(&l(&["a"]), &backups, 5);
+        assert_eq!(p.plan(0), [add("x")]);
+    }
+
+    #[test]
+    fn zero_turns_it_off() {
+        let mut p = TopUp::new(&l(&["a"]), &l(&["x"]), 0);
+        fail(&mut p, "a", MAX_FAILS);
+        assert!(p.plan(0).is_empty());
+    }
+}
