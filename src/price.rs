@@ -70,7 +70,7 @@ impl Source {
     }
 
     /// DIA quotes BTC in USD only; it never serves EUR, so callers skip it there.
-    fn supports(self, fiat: Fiat) -> bool {
+    pub fn supports(self, fiat: Fiat) -> bool {
         !matches!(self, Source::Dia) || matches!(fiat, Fiat::Usd)
     }
 
