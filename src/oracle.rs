@@ -106,6 +106,12 @@ pub fn relay_list_event(keys: &Keys, relays: &[String]) -> Result<Event> {
     Ok(EventBuilder::relay_list(list).sign_with_keys(keys)?)
 }
 
+/// True if a relay was added to the config since the announcement was last sent. Only for
+/// events that have not matured: nobody needs the nonces of older ones.
+fn needs_relay_backfill(configured: &[String], sent_to: &[String], maturity: u64, t: u64) -> bool {
+    maturity > t && configured.iter().any(|r| !sent_to.contains(r))
+}
+
 impl Service {
     /// `publish = false` runs everything except talking to relays.
     pub async fn new(cfg: Config, publish: bool) -> Result<Self> {
@@ -366,7 +372,8 @@ impl Service {
             let rebroadcast = m + REBROADCAST_WINDOW >= t
                 && m <= t + REBROADCAST_WINDOW
                 && rec.last_broadcast + self.cfg.rebroadcast_secs <= t;
-            let send_ann = rec.announcement_acks < need || rebroadcast;
+            let backfill = needs_relay_backfill(&self.cfg.relays, &rec.announcement_relays, m, t);
+            let send_ann = rec.announcement_acks < need || rebroadcast || backfill;
             let public = attestation_is_public(&self.cfg, m, t);
             let send_att = public && att_ev.is_some() && (rec.attestation_acks < need || rebroadcast);
             let last_social = self.oracle.storage.last_social_post(&unit);
@@ -383,9 +390,12 @@ impl Service {
             let mut ann_acks = rec.announcement_acks;
             let mut att_acks = rec.attestation_acks;
             let mut social_acks = rec.social_note_acks;
+            let mut ann_sent = false;
             if send_ann {
                 budget -= 1;
-                ann_acks = ann_acks.max(self.send(client, &ann_ev).await);
+                let acks = self.send(client, &ann_ev).await;
+                ann_sent = acks > 0;
+                ann_acks = ann_acks.max(acks);
             }
             if let (true, Some(a)) = (send_att, &att_ev) {
                 budget = budget.saturating_sub(1);
@@ -437,6 +447,9 @@ impl Service {
                 r.announcement_acks = ann_acks;
                 r.attestation_acks = att_acks;
                 r.social_note_acks = social_acks;
+                if ann_sent {
+                    r.announcement_relays = self.cfg.relays.clone();
+                }
                 r.last_broadcast = t;
             })?;
         }
@@ -902,6 +915,27 @@ mod tests {
         let ms = all_maturities(&cfg, t);
         assert_eq!(ms.len(), 24 + 2); // 24 hourly (incl. next midnight) + 2 more daily
         assert!(ms.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn added_relay_triggers_backfill_of_unmatured_announcements_only() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (t, m) = (1_000, 2_000);
+        assert!(needs_relay_backfill(&l(&["a", "b"]), &l(&["a"]), m, t), "added relay");
+        assert!(needs_relay_backfill(&l(&["a"]), &[], m, t), "record from before this field");
+        assert!(!needs_relay_backfill(&l(&["b", "a"]), &l(&["a", "b"]), m, t), "reordered");
+        assert!(!needs_relay_backfill(&l(&["a"]), &l(&["a", "b"]), m, t), "removed relay");
+        assert!(!needs_relay_backfill(&l(&["a", "b"]), &l(&["a"]), t, t), "matured");
+    }
+
+    #[test]
+    fn old_nostr_records_still_load() {
+        let r: crate::storage::NostrRecord = serde_json::from_str(
+            r#"{"announcement":null,"announcement_acks":3,"attestation":null,"attestation_acks":0,"last_broadcast":7}"#,
+        )
+        .unwrap();
+        assert_eq!((r.announcement_acks, r.last_broadcast), (3, 7));
+        assert!(r.announcement_relays.is_empty());
     }
 
     #[test]
