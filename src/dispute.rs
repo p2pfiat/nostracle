@@ -27,6 +27,9 @@
 //!   k-of-n subset leaf (`dispute_leaf_hashes_hex`). The request's `dispute_script_hex` names the
 //!   leaf being spent; it must be one of the committed leaves and contain this oracle's key.
 //!   Any k online oracles can then settle a dispute, not only the first k.
+//! - **v3** (`p2pfiat/dispute-manifest/v3`) is v2 plus `ends_at`, the end of the term. Funding
+//!   accrues until then. Before it, only the user may force an exit: the request must carry the
+//!   user's `user_exit_sig_hex`. After it, either party (or a watchtower) may.
 //!
 //! The single-sign lock binds the unsigned dispute **transaction** (txid) per `vtxo_outpoint`:
 //! once a tx is approved, the oracle signs it for any committed leaf, and refuses every other tx.
@@ -62,6 +65,9 @@ const MAX_AGE_SECS: u64 = 86_400;
 const MAX_BOUNTY_SATS: u64 = 1_000;
 const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
+const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
+/// The user's consent to a forced exit before `ends_at`, over the manifest hash.
+const EXIT_CONSENT_TAG: &[u8] = b"p2pfiat/exit-consent/v1";
 /// Upper bound on committed dispute leaves (C(10,5) = 252), so a request cannot make the
 /// oracle hash an unbounded list.
 const MAX_DISPUTE_LEAVES: usize = 256;
@@ -110,14 +116,21 @@ pub struct DisputeRequest {
     /// match the oracle's independently computed sighash byte-for-byte.
     #[serde(default)]
     pub sighash_hex: Option<String>,
-    /// Contract Manifest version: `1` (default, commits to `dispute_script_hex`) or `2`
-    /// (commits to `dispute_leaf_hashes_hex`).
+    /// Contract Manifest version: `1` (default, commits to `dispute_script_hex`), `2` (commits to
+    /// `dispute_leaf_hashes_hex`) or `3` (v2 plus `ends_at`).
     #[serde(default = "default_manifest_version")]
     pub manifest_version: u8,
-    /// v2 only: BIP-341 leaf hashes (64 hex chars each, leaf version 0xc0) of every committed
+    /// v2 and v3: BIP-341 leaf hashes (64 hex chars each, leaf version 0xc0) of every committed
     /// dispute leaf. Order does not matter; the manifest hash sorts them.
     #[serde(default)]
     pub dispute_leaf_hashes_hex: Vec<String>,
+    /// v3 only: unix time at which the term ends.
+    #[serde(default)]
+    pub ends_at: u64,
+    /// v3, before `ends_at`: the user's BIP-340 signature over
+    /// `tagged_hash("p2pfiat/exit-consent/v1", manifest_hash)`.
+    #[serde(default)]
+    pub user_exit_sig_hex: Option<String>,
 }
 
 fn default_side() -> String {
@@ -150,7 +163,7 @@ pub struct DisputeResponse {
     pub leaf_hash_hex: String,
 }
 
-/// Canonical v2 dispute field: committed leaf hashes, lowercased, sorted, comma-joined.
+/// Canonical v2/v3 dispute field: committed leaf hashes, lowercased, sorted, comma-joined.
 fn canonical_leaf_hashes(req: &DisputeRequest) -> String {
     let mut hashes: Vec<String> = req
         .dispute_leaf_hashes_hex
@@ -165,14 +178,14 @@ fn canonical_leaf_hashes(req: &DisputeRequest) -> String {
 /// payout scripts so neither party can spoof outputs: `p2pfiat/dispute-manifest/v1` over the
 /// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2` over all committed leaf hashes.
 pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
-    let (tag, dispute_field) = if req.manifest_version == 2 {
-        (MANIFEST_TAG_V2, canonical_leaf_hashes(req))
-    } else {
-        (MANIFEST_TAG, req.dispute_script_hex.trim().to_lowercase())
+    let (tag, dispute_field) = match req.manifest_version {
+        3 => (MANIFEST_TAG_V3, canonical_leaf_hashes(req)),
+        2 => (MANIFEST_TAG_V2, canonical_leaf_hashes(req)),
+        _ => (MANIFEST_TAG, req.dispute_script_hex.trim().to_lowercase()),
     };
     let notional_cents = (req.notional_fiat * 100.0).round() as i64;
     let funding_bps_x100 = (req.funding_rate_bps_per_day * 100.0).round() as i64;
-    let canonical = format!(
+    let mut canonical = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         req.contract_id.trim(),
         req.vtxo_outpoint.trim().to_lowercase(),
@@ -189,17 +202,60 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
         req.user_payout_script_hex.trim().to_lowercase(),
         req.lp_payout_script_hex.trim().to_lowercase(),
     );
+    if req.manifest_version == 3 {
+        canonical.push_str(&format!("|{}", req.ends_at));
+    }
+    tagged_hash(tag, canonical.as_bytes())
+}
+
+fn tagged_hash(tag: &[u8], msg: &[u8]) -> [u8; 32] {
     let tag_hash = sha256::Hash::hash(tag);
-    let mut preimage = Vec::with_capacity(64 + canonical.len());
+    let mut preimage = Vec::with_capacity(64 + msg.len());
     preimage.extend_from_slice(tag_hash.as_byte_array());
     preimage.extend_from_slice(tag_hash.as_byte_array());
-    preimage.extend_from_slice(canonical.as_bytes());
+    preimage.extend_from_slice(msg);
     sha256::Hash::hash(&preimage).to_byte_array()
+}
+
+/// What the user signs to force an exit before the term ends.
+pub fn exit_consent_hash(req: &DisputeRequest) -> [u8; 32] {
+    tagged_hash(EXIT_CONSENT_TAG, &compute_manifest_hash(req))
+}
+
+/// v3: before `ends_at` only the user may force an exit. `now` is the oracle's own clock, so the
+/// date in the request does not matter here. Call after `verify_manifest_signatures`.
+fn check_exit_allowed(req: &DisputeRequest, now: u64) -> Result<()> {
+    if req.manifest_version != 3 {
+        return Ok(());
+    }
+    ensure!(
+        req.ends_at >= req.opened_at,
+        "ends_at {} precedes opened_at {}",
+        req.ends_at,
+        req.opened_at
+    );
+    if now >= req.ends_at {
+        return Ok(());
+    }
+    let sig_hex = req.user_exit_sig_hex.as_deref().unwrap_or("").trim();
+    ensure!(
+        !sig_hex.is_empty(),
+        "the term ends at {} (oracle time {now}); before that only the user may force an exit",
+        req.ends_at
+    );
+    let sig = SchnorrSig::from_slice(&hex::decode(sig_hex).context("invalid user_exit_sig_hex")?)
+        .context("invalid user exit sig")?;
+    let pk_bytes = hex::decode(req.user_pubkey_hex.trim()).context("invalid user_pubkey_hex")?;
+    let pk = XOnlyPublicKey::from_slice(&pk_bytes).context("invalid user x-only pubkey")?;
+    Secp256k1::verification_only()
+        .verify_schnorr(&sig, &Message::from_digest(exit_consent_hash(req)), &pk)
+        .context("user_exit_sig verification failed")?;
+    Ok(())
 }
 
 fn verify_manifest_signatures(req: &DisputeRequest) -> Result<()> {
     ensure!(
-        req.manifest_version == 1 || req.manifest_version == 2,
+        matches!(req.manifest_version, 1..=3),
         "unsupported manifest_version {}",
         req.manifest_version
     );
@@ -242,13 +298,13 @@ fn dispute_script(req: &DisputeRequest) -> Result<ScriptBuf> {
 fn check_dispute_leaf(req: &DisputeRequest, oracle_xonly: &XOnlyPublicKey) -> Result<TapLeafHash> {
     let script = dispute_script(req)?;
     let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
-    if req.manifest_version != 2 {
+    if req.manifest_version < 2 {
         return Ok(leaf_hash);
     }
     let n = req.dispute_leaf_hashes_hex.len();
     ensure!(
         (1..=MAX_DISPUTE_LEAVES).contains(&n),
-        "manifest v2 must commit to 1..={MAX_DISPUTE_LEAVES} dispute leaves (got {n})"
+        "manifest v2/v3 must commit to 1..={MAX_DISPUTE_LEAVES} dispute leaves (got {n})"
     );
     let mut committed = std::collections::BTreeSet::new();
     for h in &req.dispute_leaf_hashes_hex {
@@ -352,7 +408,13 @@ pub fn compute_dispute_payouts(req: &DisputeRequest, live_spot_price: f64) -> Re
         bail!("total_collateral_sats too small after watchtower bounty and miner fee");
     }
     let distributable = req.total_collateral_sats - req.bounty_sats - req.miner_fee_sats;
-    let elapsed_secs = (req.dispute_timestamp - req.opened_at) as f64;
+    // v3: funding stops at the end of the term
+    let until = if req.manifest_version == 3 {
+        req.dispute_timestamp.min(req.ends_at)
+    } else {
+        req.dispute_timestamp
+    };
+    let elapsed_secs = until.saturating_sub(req.opened_at) as f64;
     let accrued_fiat = req.notional_fiat * (req.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
 
     let (user_sats, lp_sats) = if req.side.eq_ignore_ascii_case("long") {
@@ -403,6 +465,7 @@ pub fn evaluate_and_sign_dispute(
     // 1. Cryptographically verify BOTH User and LP signed the exact contract manifest,
     //    and (v2) that the spent leaf is a committed leaf holding this oracle's key
     verify_manifest_signatures(req)?;
+    check_exit_allowed(req, now)?;
     let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
 
     let (expected_user, _expected_lp, accrued_fiat) =
@@ -554,6 +617,7 @@ pub fn evaluate_and_sign_dispute_locked(
 ) -> Result<DisputeResponse> {
     // 1. Always verify 2-party manifest first so forged requests cannot touch the lock table
     verify_manifest_signatures(req)?;
+    check_exit_allowed(req, now)?;
 
     // 2. Check existing single-sign lock for this vtxo_outpoint
     if let Some(existing) = storage.get_dispute_lock(&req.vtxo_outpoint) {
@@ -722,6 +786,8 @@ mod tests {
             sighash_hex: None,
             manifest_version: 1,
             dispute_leaf_hashes_hex: Vec::new(),
+            ends_at: 0,
+            user_exit_sig_hex: None,
         };
         sign_manifest(&mut req);
         let (u_sats, l_sats, _) = compute_dispute_payouts(&req, live_spot).unwrap();
@@ -993,7 +1059,7 @@ mod tests {
         assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
 
         let mut unknown = build_v2_req(72_000.0, &leaf_of([0, 2, 4]));
-        unknown.manifest_version = 3;
+        unknown.manifest_version = 4;
         let err = evaluate_and_sign_dispute(&oracle_sk(), &unknown, 72_000.0, 100, NOW).unwrap_err();
         assert!(err.to_string().contains("unsupported manifest_version"), "unexpected err: {err}");
     }
@@ -1207,5 +1273,121 @@ mod tests {
             assert!(res.is_err(), "signed a second tx for {spelling:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A v3 request whose term ends at `ends_at`, dated and paid out at `ts`.
+    fn build_v3_req(side: &str, funding: f64, ends_at: u64, ts: u64, spot: f64) -> DisputeRequest {
+        let mut req = build_valid_req(side, funding, spot, 0);
+        let script = kormir::bitcoin::script::Builder::new()
+            .push_x_only_key(&oracle_xonly(&oracle_sk()))
+            .push_opcode(kormir::bitcoin::opcodes::all::OP_CHECKSIG)
+            .into_script();
+        let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        req.dispute_script_hex = hex::encode(script.as_bytes());
+        req.manifest_version = 3;
+        req.dispute_leaf_hashes_hex = vec![leaf_hash.to_string()];
+        req.ends_at = ends_at;
+        sign_manifest(&mut req);
+        at_time(req, ts, spot)
+    }
+
+    fn consent(req: &DisputeRequest, sk: &SecretKey) -> Option<String> {
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, sk);
+        let msg = Message::from_digest(exit_consent_hash(req));
+        Some(hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &kp).as_ref()))
+    }
+
+    #[test]
+    fn v3_before_the_end_only_the_user_may_force_an_exit() {
+        let sk = oracle_sk();
+        let (dir, storage) = temp_storage("v3-end");
+        let end = NOW + 3_600;
+        let req = build_v3_req("short", 3.0, end, NOW, 60_000.0);
+        let err = evaluate_and_sign_dispute_locked(&sk, &req, 60_000.0, 0, NOW, &storage).unwrap_err();
+        assert!(err.to_string().contains("only the user may force an exit"), "unexpected err: {err}");
+        assert!(storage.get_dispute_lock(&req.vtxo_outpoint).is_none(), "a refusal locks nothing");
+
+        // the LP's signature is not the user's; consent for another coin is none for this one;
+        // and the user's manifest signature, which the LP has, is no consent either
+        let mut other = req.clone();
+        other.vtxo_outpoint = format!("{}:0", "ab".repeat(32));
+        for sig in [consent(&req, &lp_sk()), consent(&other, &user_sk()), Some(req.user_manifest_sig_hex.clone())] {
+            let mut forged = req.clone();
+            forged.user_exit_sig_hex = sig;
+            assert!(evaluate_and_sign_dispute(&sk, &forged, 60_000.0, 0, NOW).is_err());
+        }
+
+        let mut own = req.clone();
+        own.user_exit_sig_hex = consent(&req, &user_sk());
+        assert!(evaluate_and_sign_dispute(&sk, &own, 60_000.0, 0, NOW).is_ok());
+
+        // a request dated after the end does not help while the oracle's clock is before it
+        let early = build_v3_req("short", 3.0, NOW + 200, NOW + 250, 60_000.0);
+        assert!(evaluate_and_sign_dispute(&sk, &early, 60_000.0, 0, NOW).is_err());
+        // from the end on, anyone may
+        let late = build_v3_req("short", 3.0, end, end, 60_000.0);
+        assert!(evaluate_and_sign_dispute(&sk, &late, 60_000.0, 0, end).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_consent_is_also_needed_to_complete_a_locked_tx() {
+        let sk = oracle_sk();
+        let (dir, storage) = temp_storage("v3-lock");
+        let mut own = build_v3_req("short", 3.0, NOW + 3_600, NOW, 60_000.0);
+        own.user_exit_sig_hex = consent(&own, &user_sk());
+        assert!(evaluate_and_sign_dispute_locked(&sk, &own, 60_000.0, 0, NOW, &storage).is_ok());
+        own.user_exit_sig_hex = None;
+        assert!(evaluate_and_sign_dispute_locked(&sk, &own, 60_000.0, 0, NOW, &storage).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_funding_stops_at_the_end_of_the_term() {
+        for (side, funding) in [("short", 3.0), ("short", -3.0), ("long", -3.0)] {
+            let end = 1_795_000_000 + 86_400;
+            let at_end = build_v3_req(side, funding, end, end, 60_000.0);
+            let later = build_v3_req(side, funding, end, end + 30 * 86_400, 60_000.0);
+            let a = compute_dispute_payouts(&at_end, 60_000.0).unwrap();
+            let b = compute_dispute_payouts(&later, 60_000.0).unwrap();
+            assert_eq!(a, b, "{side} {funding}");
+            assert!((a.2 - 100.0 * funding / 10_000.0).abs() < 1e-9);
+            // v2 keeps accruing
+            let mut v2 = later.clone();
+            v2.manifest_version = 2;
+            assert_ne!(compute_dispute_payouts(&v2, 60_000.0).unwrap(), b);
+        }
+    }
+
+    #[test]
+    fn v3_end_is_covered_by_both_signatures() {
+        let sk = oracle_sk();
+        let mut req = build_v3_req("short", 3.0, NOW + 86_400, NOW, 60_000.0);
+        req.ends_at = NOW - 10;
+        let err = evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, NOW).unwrap_err();
+        assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
+        // nor can a v3 contract be passed off as v2
+        let mut req = build_v3_req("short", 3.0, NOW + 86_400, NOW, 60_000.0);
+        req.manifest_version = 2;
+        assert!(evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, NOW).is_err());
+    }
+
+    /// Cross-language vector shared with p2pFiat (`dispute-manifest-v3.test.mjs`, watchtower).
+    #[test]
+    fn manifest_v3_hash_matches_cross_language_vector() {
+        let mut req = build_valid_req("short", 3.0, 72_000.0, 0);
+        req.contract_id = "pos-vector-1".into();
+        req.vtxo_outpoint = format!("{}:0", "aa".repeat(32));
+        req.user_pubkey_hex = "11".repeat(32);
+        req.lp_pubkey_hex = "22".repeat(32);
+        req.vtxo_pk_script_hex = format!("5120{}", "33".repeat(32));
+        req.user_payout_script_hex = format!("5120{}", "44".repeat(32));
+        req.lp_payout_script_hex = format!("5120{}", "55".repeat(32));
+        req.manifest_version = 3;
+        req.dispute_leaf_hashes_hex = vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)];
+        req.ends_at = 1_795_086_400;
+        assert_eq!(hex::encode(compute_manifest_hash(&req)), "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281");
+        assert_eq!(hex::encode(exit_consent_hash(&req)), "587b9526d5c8b5642ea7784594565b74ce12a793747771d0e956c722af8941a9");
     }
 }
