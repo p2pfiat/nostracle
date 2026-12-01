@@ -178,12 +178,16 @@ cargo run -- sign-dispute --request dispute-request.json
 ```
 
 Each Nostracle independently (`src/dispute.rs`):
-1. Verifies the dispute fee (`fee_paid_sats >= min_fee_sats`), that `dispute_timestamp` is about now (at most 5 minutes ahead and 24 hours back, since it sets the accrued funding), and that the watchtower bounty is at most 1,000 sats.
+1. Verifies the dispute fee (`fee_paid_sats >= min_fee_sats`), that `dispute_timestamp` is about now (at most 5 minutes ahead and 24 hours back, since it sets the accrued funding), and that the watchtower bounty is at most 1% of the pool (at least 1,000, at most 20,000 sats).
 2. Verifies **both** User and LP BIP-340 Schnorr signatures over the canonical 2-party **Contract Manifest** tagged hash (`p2pfiat/dispute-manifest/v1`), preventing address spoofing or contract terms forgery.
 3. Deserializes the full unsigned Bitcoin transaction (`raw_tx_hex`) and enforces the exact spent VTXO outpoint and contract-bound User/LP payout `scriptPubKey`s (plus optional Watchtower bounty in `output[2]` and bounded L1 `miner_fee_sats` up to 5,000 sats).
 4. Fetches the live median spot price (`BTC/USD` or `BTC/EUR`) and verifies that outputs match the fair pro-rata payout within a **±1% volatility band** with exact collateral conservation.
 5. Independently recomputes the **BIP-342 Tapscript sighash** (`SIGHASH_DEFAULT`, leaf `0xc0`) and signs only that computed digest with its BIP-340 Schnorr key.
 6. Enforces a crash-safe **1-signature-per-`vtxo_outpoint` lock** in `FileStorage`: retries for the exact same `sighash_hex` return the cached signature idempotently, while any attempt to obtain a second signature at a different price/timestamp for the same VTXO is rejected (eliminating free-option cherry-picking).
+
+Before its **first** signature for a coin (`src/chain.rs`) an oracle also requires, over the Esplora servers in `chain_urls`, that the coin is confirmed onchain with the manifest's amount and script, unspent and past the contract's delay, and that the transaction can be broadcast as it is (version 2, no lock time, the leaf's sequence, a relayable fee, no dust). Otherwise somebody could keep a signed payout as an option, or have one signed that never confirms, and block every other exit of that coin. When no server answers, it refuses; with `chain_urls = []` only the transaction is checked.
+
+Every signature is also published as a Nostr event of kind 8881 (tag `x` = the outpoint; the content has the transaction, leaf and signature), so anyone can finish and broadcast the payout with k of them. `sign-dispute` on the command line does none of this: it signs what its operator gives it.
 
 ## Operating it
 

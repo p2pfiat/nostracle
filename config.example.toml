@@ -29,6 +29,10 @@ max_attest_delay_secs = 3600    # later than this: event is MISSED, contracts re
 archive_after_secs    = 604800  # move finished events to events.archive.jsonl after 7 days
 tick_secs = 30
 
+# Esplora servers of your network. A dispute is signed only for a coin that is onchain, unspent and
+# past the contract's delay. Default: Mutinynet. For mainnet: ["https://mempool.space/api"].
+# chain_urls = ["https://mutinynet.com/api"]
+
 # Event schedules. A maturity shared by two series is one event.
 [[series]]                      # short-term: hourly, 2 days ahead
 interval_secs = 3600

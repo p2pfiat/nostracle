@@ -10,7 +10,7 @@
 //!
 //! Each oracle in the `k-of-n` quorum independently:
 //! 1. Verifies the dispute fee (`fee_paid_sats >= min_fee_sats`), that `dispute_timestamp` is about
-//!    now (it sets the accrued funding) and that the watchtower bounty is at most 1,000 sats,
+//!    now (it sets the accrued funding) and that the watchtower bounty is at most 1% of the pool,
 //! 2. Verifies BOTH BIP-340 Schnorr signatures (`user_manifest_sig` & `lp_manifest_sig`) over
 //!    the canonical tagged hash `SHA256(tag||tag||canonical_manifest)`, preventing address spoofing
 //!    or terms forgery by either party or a Watchtower,
@@ -60,9 +60,10 @@ const MAX_SPOT_DRIFT_RATIO: f64 = 0.01;
 const MAX_FUTURE_SECS: u64 = 300;
 /// ...and at most this far back. Clients keep the date of their first attempt when they retry.
 const MAX_AGE_SECS: u64 = 86_400;
-/// Largest watchtower bounty. The manifest does not cover the bounty or its address, so this is
-/// what limits it; contracts reserve at most this much (`bountyForCollateral` in p2pFiat).
-const MAX_BOUNTY_SATS: u64 = 1_000;
+/// Largest watchtower bounty: 1% of the pool, between these. The manifest does not cover the bounty
+/// or its address, so this is what limits it (`bountyForCollateral` in p2pFiat).
+const MIN_BOUNTY_CAP_SATS: u64 = 1_000;
+const MAX_BOUNTY_CAP_SATS: u64 = 20_000;
 const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
 const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
@@ -71,6 +72,11 @@ const EXIT_CONSENT_TAG: &[u8] = b"p2pfiat/exit-consent/v1";
 /// Upper bound on committed dispute leaves (C(10,5) = 252), so a request cannot make the
 /// oracle hash an unbounded list.
 const MAX_DISPUTE_LEAVES: usize = 256;
+
+/// The largest bounty a dispute of a pool this size may pay.
+pub fn max_bounty_sats(total_collateral_sats: u64) -> u64 {
+    (total_collateral_sats / 100).clamp(MIN_BOUNTY_CAP_SATS, MAX_BOUNTY_CAP_SATS)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisputeRequest {
@@ -449,9 +455,10 @@ pub fn evaluate_and_sign_dispute(
         "dispute_timestamp {} is too old (oracle time {now}, at most {MAX_AGE_SECS} s)",
         req.dispute_timestamp
     );
+    let max_bounty = max_bounty_sats(req.total_collateral_sats);
     ensure!(
-        req.bounty_sats <= MAX_BOUNTY_SATS,
-        "bounty_sats {} exceeds maximum allowed {MAX_BOUNTY_SATS}",
+        req.bounty_sats <= max_bounty,
+        "bounty_sats {} exceeds maximum allowed {max_bounty}",
         req.bounty_sats
     );
     if req.fee_paid_sats < min_fee_sats {
@@ -659,6 +666,43 @@ pub fn evaluate_and_sign_dispute_locked(
     storage.record_dispute_lock(&req.vtxo_outpoint, resp)
 }
 
+/// Whether signing this request would be the first signature for its coin. Requests that will be
+/// refused anyway are an error, so they cost no lookups.
+pub fn is_first_signature(
+    oracle_sk: &SecretKey,
+    req: &DisputeRequest,
+    now: u64,
+    storage: &crate::storage::FileStorage,
+) -> Result<bool> {
+    verify_manifest_signatures(req)?;
+    check_exit_allowed(req, now)?;
+    check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
+    Ok(storage.get_dispute_lock(&req.vtxo_outpoint).is_none())
+}
+
+/// Kind of the public record of a dispute signature.
+pub const KIND_DISPUTE_SIGNATURE: u16 = 8881;
+
+/// The public record of a signature, as (outpoint, content). With k of them anyone can finish and
+/// broadcast the payout, so whoever asked for the signatures cannot keep them to themselves.
+pub fn signature_record(req: &DisputeRequest, res: &DisputeResponse) -> (String, String) {
+    let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+    let content = serde_json::json!({
+        "type": "p2pfiat-dispute-signature",
+        "vtxo_outpoint": outpoint,
+        "contract_id": req.contract_id,
+        "oracle_pubkey_hex": res.oracle_pubkey_hex,
+        "txid_hex": res.txid_hex,
+        "raw_tx_hex": req.raw_tx_hex.trim().to_lowercase(),
+        "dispute_timestamp": req.dispute_timestamp,
+        "dispute_script_hex": req.dispute_script_hex.trim().to_lowercase(),
+        "leaf_hash_hex": res.leaf_hash_hex,
+        "sighash_hex": res.sighash_hex,
+        "signature_hex": res.signature_hex,
+    });
+    (outpoint, content.to_string())
+}
+
 /// Build a JSON `p2pfiat-rpc-res` reply for a parsed `DisputeRpcRequest` (stateless helper).
 pub fn build_dispute_rpc_reply(
     oracle_sk: &SecretKey,
@@ -686,16 +730,16 @@ pub fn build_dispute_rpc_reply(
     serde_json::to_string(&reply).unwrap_or_default()
 }
 
-/// Build a JSON `p2pfiat-rpc-res` reply enforced by the persistent single-sign-per-VTXO lock.
-pub fn build_dispute_rpc_reply_locked(
+/// The `p2pfiat-rpc-res` reply enforced by the persistent single-sign-per-VTXO lock.
+pub fn dispute_rpc_reply_locked(
     oracle_sk: &SecretKey,
     rpc: &DisputeRpcRequest,
     live_spot_price: f64,
     min_fee_sats: u64,
     now: u64,
     storage: &crate::storage::FileStorage,
-) -> String {
-    let reply = match evaluate_and_sign_dispute_locked(
+) -> DisputeRpcResponse {
+    match evaluate_and_sign_dispute_locked(
         oracle_sk,
         &rpc.params,
         live_spot_price,
@@ -717,7 +761,19 @@ pub fn build_dispute_rpc_reply_locked(
             result: None,
             error: Some(format!("{e:#}")),
         },
-    };
+    }
+}
+
+/// The same as JSON.
+pub fn build_dispute_rpc_reply_locked(
+    oracle_sk: &SecretKey,
+    rpc: &DisputeRpcRequest,
+    live_spot_price: f64,
+    min_fee_sats: u64,
+    now: u64,
+    storage: &crate::storage::FileStorage,
+) -> String {
+    let reply = dispute_rpc_reply_locked(oracle_sk, rpc, live_spot_price, min_fee_sats, now, storage);
     serde_json::to_string(&reply).unwrap_or_default()
 }
 
@@ -1239,15 +1295,49 @@ mod tests {
     }
 
     #[test]
+    fn the_bounty_cap_follows_the_pool() {
+        assert_eq!(max_bounty_sats(4_000), 1_000);
+        assert_eq!(max_bounty_sats(100_000), 1_000);
+        assert_eq!(max_bounty_sats(333_334), 3_333);
+        assert_eq!(max_bounty_sats(50_000_000), 20_000);
+    }
+
+    #[test]
+    fn only_valid_requests_for_an_unsigned_coin_need_a_lookup() {
+        let (path, storage) = temp_storage("first-signature");
+        let spot = 70_000.0;
+        let req = build_valid_req("short", 3.0, spot, 600);
+        assert!(is_first_signature(&oracle_sk(), &req, NOW, &storage).unwrap());
+        let mut forged = req.clone();
+        forged.notional_fiat += 1.0;
+        assert!(is_first_signature(&oracle_sk(), &forged, NOW, &storage).is_err());
+        let res = evaluate_and_sign_dispute_locked(&oracle_sk(), &req, spot, 100, NOW, &storage).unwrap();
+        assert!(!is_first_signature(&oracle_sk(), &req, NOW, &storage).unwrap());
+
+        // the record alone is enough to check the signature
+        let (outpoint, content) = signature_record(&req, &res);
+        assert_eq!(outpoint, req.vtxo_outpoint);
+        let v: serde_json::Value = serde_json::from_str(&content).unwrap();
+        let tx: Transaction = deserialize(&hex::decode(v["raw_tx_hex"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(v["txid_hex"], tx.compute_txid().to_string());
+        let sig = SchnorrSig::from_slice(&hex::decode(v["signature_hex"].as_str().unwrap()).unwrap()).unwrap();
+        let script = ScriptBuf::from_bytes(hex::decode(v["dispute_script_hex"].as_str().unwrap()).unwrap());
+        let leaf = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        let msg = Message::from_digest(dispute_sighash(&req, &tx, leaf).unwrap());
+        Secp256k1::verification_only().verify_schnorr(&sig, &msg, &oracle_xonly(&oracle_sk())).unwrap();
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn rejects_excessive_bounty() {
         let sk = oracle_sk();
         // nothing in the signed manifest limits the bounty or where it goes
         let req = build_valid_req("short", 3.0, 72_000.0, 332_000);
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
         assert!(err.to_string().contains("bounty_sats"), "unexpected err: {err}");
-        let req = build_valid_req("short", 3.0, 72_000.0, MAX_BOUNTY_SATS + 1);
+        let req = build_valid_req("short", 3.0, 72_000.0, max_bounty_sats(333_334) + 1);
         assert!(evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).is_err());
-        let req = build_valid_req("short", 3.0, 72_000.0, MAX_BOUNTY_SATS);
+        let req = build_valid_req("short", 3.0, 72_000.0, max_bounty_sats(333_334));
         assert!(evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).is_ok());
     }
 

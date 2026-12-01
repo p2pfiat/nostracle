@@ -59,6 +59,10 @@ pub struct Config {
     /// Price feeds read from nostr, used as extra quotes in the median.
     #[serde(default)]
     pub nostr_feeds: NostrFeeds,
+    /// Esplora servers (the first that answers is used). A dispute is signed only for a coin that
+    /// is onchain and spendable. Set these for your network; an empty list turns that check off.
+    #[serde(default = "d_chain_urls")]
+    pub chain_urls: Vec<String>,
     /// Optional kind-1 social feed posts of attested prices (BTC/USD, USD/BTC, ...).
     #[serde(default)]
     pub social_feed: SocialFeed,
@@ -184,6 +188,9 @@ pub struct Profile {
     pub website: Option<String>,
 }
 
+fn d_chain_urls() -> Vec<String> {
+    vec!["https://mutinynet.com/api".into()]
+}
 fn d_key_file() -> PathBuf {
     "data/oracle.key".into()
 }

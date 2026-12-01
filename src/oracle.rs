@@ -1,6 +1,7 @@
 //! The oracle service: announce upcoming price events, attest at maturity,
 //! publish both to nostr (draft DLC oracle NIP, kinds 88 / 89), rebroadcast, archive.
 
+use crate::chain::Chain;
 use crate::config::Config;
 use crate::dispute;
 use crate::feeds::{self, Feeds};
@@ -82,11 +83,14 @@ pub struct Service {
     pub oracle: Oracle<FileStorage>,
     oracle_sk: kormir::bitcoin::secp256k1::SecretKey,
     http: reqwest::Client,
+    chain: Chain,
     nostr: Option<Client>,
     /// Key of our Lightning address provider, which signs zap receipts.
     zapper: Option<PublicKey>,
     last_zap_scan: Cell<u64>,
     seen_dispute_wraps: RefCell<HashSet<EventId>>,
+    /// Dispute signatures already made public, as `outpoint|leaf`.
+    published_sigs: RefCell<HashSet<String>>,
     topup: RefCell<TopUp>,
     backfill: RefCell<Backfill>,
 }
@@ -148,6 +152,7 @@ impl Service {
             }),
             _ => None,
         };
+        let chain = Chain::new(http.clone(), &cfg.chain_urls);
         let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
         Ok(Self {
             topup: RefCell::new(topup),
@@ -155,7 +160,9 @@ impl Service {
             cfg,
             oracle,
             oracle_sk: key,
+            chain,
             http,
+            published_sigs: RefCell::default(),
             nostr,
             zapper,
             last_zap_scan: Cell::new(0),
@@ -778,15 +785,15 @@ impl Service {
                 .iter()
                 .copied()
                 .find(|p| p.code().eq_ignore_ascii_case(&cur_code));
-            let reply_json = match fiat_opt {
-                None => serde_json::to_string(&dispute::DisputeRpcResponse {
-                    msg_type: "p2pfiat-rpc-res".into(),
-                    req_id: rpc.req_id.clone(),
-                    ok: false,
-                    result: None,
-                    error: Some(format!("unsupported currency {cur_code}")),
-                })
-                .unwrap_or_default(),
+            let refuse = |error: String| dispute::DisputeRpcResponse {
+                msg_type: "p2pfiat-rpc-res".into(),
+                req_id: rpc.req_id.clone(),
+                ok: false,
+                result: None,
+                error: Some(error),
+            };
+            let reply = match fiat_opt {
+                None => refuse(format!("unsupported currency {cur_code}")),
                 Some(fiat) => {
                     if !cached_spots.contains_key(&cur_code) {
                         if cached_feeds.is_none() {
@@ -808,37 +815,74 @@ impl Service {
                         cached_spots.insert(cur_code.clone(), agg);
                     }
                     match cached_spots.get(&cur_code) {
-                        Some(Ok(live_spot)) => {
-                            log::info!(
-                                "signing on-demand dispute {} ({cur_code} @ {live_spot:.2})",
-                                rpc.params.contract_id
-                            );
-                            dispute::build_dispute_rpc_reply_locked(
-                                &self.oracle_sk,
-                                &rpc,
-                                *live_spot,
-                                min_fee_sats,
-                                now(),
-                                &self.oracle.storage,
-                            )
-                        }
-                        Some(Err(err)) => serde_json::to_string(&dispute::DisputeRpcResponse {
-                            msg_type: "p2pfiat-rpc-res".into(),
-                            req_id: rpc.req_id.clone(),
-                            ok: false,
-                            result: None,
-                            error: Some(format!("price unavailable: {err}")),
-                        })
-                        .unwrap_or_default(),
+                        Some(Ok(live_spot)) => match self.check_onchain(&rpc.params).await {
+                            Ok(()) => {
+                                log::info!(
+                                    "signing on-demand dispute {} ({cur_code} @ {live_spot:.2})",
+                                    rpc.params.contract_id
+                                );
+                                dispute::dispute_rpc_reply_locked(
+                                    &self.oracle_sk,
+                                    &rpc,
+                                    *live_spot,
+                                    min_fee_sats,
+                                    now(),
+                                    &self.oracle.storage,
+                                )
+                            }
+                            Err(e) => {
+                                log::info!("not signing {}: {e:#}", rpc.params.contract_id);
+                                refuse(format!("{e:#}"))
+                            }
+                        },
+                        Some(Err(err)) => refuse(format!("price unavailable: {err}")),
                         None => continue,
                     }
                 }
             };
+            let reply_json = serde_json::to_string(&reply).unwrap_or_default();
             if let Err(e) = client.send_private_msg(unwrapped.sender, reply_json, []).await {
                 log::warn!("dispute reply to {}: {e:#}", unwrapped.sender);
             }
+            if let Some(res) = &reply.result {
+                self.publish_signature(client, &rpc.params, res).await;
+            }
         }
         Ok(())
+    }
+
+    /// Before the first signature for a coin: it must be onchain, see `chain`. Later requests are
+    /// for the same transaction and only complete it.
+    async fn check_onchain(&self, req: &dispute::DisputeRequest) -> Result<()> {
+        if dispute::is_first_signature(&self.oracle_sk, req, now(), &self.oracle.storage)? {
+            self.chain.check(req).await?;
+        }
+        Ok(())
+    }
+
+    /// Make a dispute signature public, see `dispute::signature_record`.
+    async fn publish_signature(
+        &self,
+        client: &Client,
+        req: &dispute::DisputeRequest,
+        res: &dispute::DisputeResponse,
+    ) {
+        let (outpoint, content) = dispute::signature_record(req, res);
+        let key = format!("{outpoint}|{}", res.leaf_hash_hex);
+        if self.published_sigs.borrow().contains(&key) {
+            return;
+        }
+        let ev = EventBuilder::new(Kind::Custom(dispute::KIND_DISPUTE_SIGNATURE), content)
+            .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
+            .sign_with_keys(&self.oracle.nostr_keys());
+        match ev {
+            Ok(ev) => {
+                if !self.send(client, &ev).await.is_empty() {
+                    self.published_sigs.borrow_mut().insert(key);
+                }
+            }
+            Err(e) => log::warn!("dispute signature record: {e}"),
+        }
     }
 
     /// Send a NIP-17 private message; succeeds once a relay accepted it.

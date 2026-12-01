@@ -1,4 +1,5 @@
 //! nostracle: a DLC price oracle that publishes on nostr.
+pub mod chain;
 pub mod config;
 pub mod dispute;
 pub mod feeds;
