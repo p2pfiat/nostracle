@@ -34,7 +34,10 @@ const ZAP_SCAN_WINDOW: u64 = 7 * 86400;
 const PAYMENT_RETENTION: u64 = 30 * 86400;
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 /// Event id for a pair and maturity, e.g. `btcusd-1763650800`.
@@ -99,7 +102,9 @@ pub struct Service {
 pub fn attestation_is_public(cfg: &Config, maturity: u64, t: u64) -> bool {
     match &cfg.pricing {
         None => true,
-        Some(p) => p.public_attestation_delay_secs.is_some_and(|d| t >= maturity + d),
+        Some(p) => p
+            .public_attestation_delay_secs
+            .is_some_and(|d| t >= maturity + d),
     }
 }
 
@@ -152,7 +157,7 @@ impl Service {
             }),
             _ => None,
         };
-        let chain = Chain::new(http.clone(), &cfg.chain_urls);
+        let chain = Chain::new(http.clone(), &cfg.chain_urls, &cfg.ark_urls);
         let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
         Ok(Self {
             topup: RefCell::new(topup),
@@ -171,9 +176,16 @@ impl Service {
     }
 
     pub async fn publish_profile(&self) -> Result<()> {
-        let Some(client) = &self.nostr else { return Ok(()) };
+        let Some(client) = &self.nostr else {
+            return Ok(());
+        };
         let p = &self.cfg.profile;
-        let pairs: Vec<_> = self.cfg.pairs.iter().map(|f| format!("BTC/{}", f.code())).collect();
+        let pairs: Vec<_> = self
+            .cfg
+            .pairs
+            .iter()
+            .map(|f| format!("BTC/{}", f.code()))
+            .collect();
         let series: Vec<_> = self
             .cfg
             .series
@@ -232,7 +244,9 @@ impl Service {
         self.top_up_relays(t).await;
         self.publish(t).await?;
         self.deliver().await?;
-        self.oracle.storage.archive_payments_before(t.saturating_sub(PAYMENT_RETENTION))?;
+        self.oracle
+            .storage
+            .archive_payments_before(t.saturating_sub(PAYMENT_RETENTION))?;
         let n = self
             .oracle
             .storage
@@ -248,7 +262,14 @@ impl Service {
         for &fiat in &self.cfg.pairs {
             for m in all_maturities(&self.cfg, t) {
                 let id = event_id(fiat, m);
-                if self.oracle.storage.get_event(id.clone()).await.map_err(|e| anyhow!("{e}"))?.is_some() {
+                if self
+                    .oracle
+                    .storage
+                    .get_event(id.clone())
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?
+                    .is_some()
+                {
                     continue;
                 }
                 self.oracle
@@ -313,7 +334,9 @@ impl Service {
                 };
                 prices.insert(fiat.code().to_string(), p);
             }
-            let Some(p) = prices[fiat.code()] else { continue };
+            let Some(p) = prices[fiat.code()] else {
+                continue;
+            };
             self.oracle
                 .sign_numeric_event(ev.event_id.clone(), p)
                 .await
@@ -335,7 +358,11 @@ impl Service {
                 Change::Add(r) => {
                     log::warn!("too few working relays: adding backup {r}");
                     match client.add_relay(r.as_str()).await {
-                        Ok(_) => client.try_connect_relay(r.as_str(), Duration::from_secs(5)).await,
+                        Ok(_) => {
+                            client
+                                .try_connect_relay(r.as_str(), Duration::from_secs(5))
+                                .await
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -369,7 +396,9 @@ impl Service {
                     log::warn!("{relay} rejected {}: {err}", ev.id);
                 }
                 if ev.kind != Kind::TextNote {
-                    self.topup.borrow_mut().observe(&out.success, out.failed.keys());
+                    self.topup
+                        .borrow_mut()
+                        .observe(&out.success, out.failed.keys());
                 }
                 if ev.kind == Kind::Custom(nip88::KIND_ANNOUNCEMENT) {
                     for relay in out.failed.keys() {
@@ -415,7 +444,9 @@ impl Service {
     }
 
     async fn publish(&self, t: u64) -> Result<()> {
-        let Some(client) = &self.nostr else { return Ok(()) };
+        let Some(client) = &self.nostr else {
+            return Ok(());
+        };
         let keys = self.oracle.nostr_keys();
         let need = self.cfg.min_relay_acks;
         let relays = self.topup.borrow().current();
@@ -436,7 +467,9 @@ impl Service {
                 None => {
                     let fee = self.cfg.pricing.as_ref().map(|p| p.attestation_sats);
                     let e = nip88::announcement_event(&keys, &ev.announcement, &relays, fee)?;
-                    self.oracle.storage.update_nostr(&id, |r| r.announcement = Some(e.clone()))?;
+                    self.oracle
+                        .storage
+                        .update_nostr(&id, |r| r.announcement = Some(e.clone()))?;
                     e
                 }
             };
@@ -444,7 +477,9 @@ impl Service {
                 (Some(e), _) => Some(e.clone()),
                 (None, Some(att)) => {
                     let e = nip88::attestation_event(&keys, &att, &unit, ann_ev.id)?;
-                    self.oracle.storage.update_nostr(&id, |r| r.attestation = Some(e.clone()))?;
+                    self.oracle
+                        .storage
+                        .update_nostr(&id, |r| r.attestation = Some(e.clone()))?;
                     Some(e)
                 }
                 (None, None) => None,
@@ -457,14 +492,20 @@ impl Service {
             let send_ann = rec.announcement_acks < need || rebroadcast;
             // Relays added since, or that refused it. Nobody needs the nonces of matured events.
             let lacking = if m > t && !send_ann {
-                let working: Vec<String> =
-                    relays.iter().filter(|r| self.topup.borrow().works(r)).cloned().collect();
-                self.backfill.borrow().targets(&working, &rec.announcement_accepted, ann_ev.id, t)
+                let working: Vec<String> = relays
+                    .iter()
+                    .filter(|r| self.topup.borrow().works(r))
+                    .cloned()
+                    .collect();
+                self.backfill
+                    .borrow()
+                    .targets(&working, &rec.announcement_accepted, ann_ev.id, t)
             } else {
                 Vec::new()
             };
             let public = attestation_is_public(&self.cfg, m, t);
-            let send_att = public && att_ev.is_some() && (rec.attestation_acks < need || rebroadcast);
+            let send_att =
+                public && att_ev.is_some() && (rec.attestation_acks < need || rebroadcast);
             let last_social = self.oracle.storage.last_social_post(&unit);
             let can_social = self.cfg.social_feed.enabled
                 && public
@@ -556,11 +597,17 @@ impl Service {
 
     /// Read new zap receipts and record what they pay for.
     async fn process_zaps(&self, t: u64) -> Result<()> {
-        let (Some(client), Some(zapper)) = (&self.nostr, self.zapper) else { return Ok(()) };
+        let (Some(client), Some(zapper)) = (&self.nostr, self.zapper) else {
+            return Ok(());
+        };
         let oracle_pk = self.oracle.nostr_keys().public_key();
         let last = self.last_zap_scan.get();
         // Overlap scans: receipts can reach a relay late. Payment hashes dedup.
-        let since = if last == 0 { t.saturating_sub(ZAP_SCAN_WINDOW) } else { last.saturating_sub(3600) };
+        let since = if last == 0 {
+            t.saturating_sub(ZAP_SCAN_WINDOW)
+        } else {
+            last.saturating_sub(3600)
+        };
         let filter = Filter::new()
             .kind(Kind::ZapReceipt)
             .author(zapper)
@@ -579,7 +626,9 @@ impl Service {
     }
 
     async fn handle_zap(&self, zap: VerifiedZap, t: u64) -> Result<()> {
-        let Some(pricing) = self.cfg.pricing.clone() else { return Ok(()) };
+        let Some(pricing) = self.cfg.pricing.clone() else {
+            return Ok(());
+        };
         let st = &self.oracle.storage;
         let outcome: Result<String, String> = match zap.target {
             ZapTarget::Tip => {
@@ -589,7 +638,9 @@ impl Service {
             }
             ZapTarget::Announcement(id) => {
                 let found = st.list_events().into_iter().find(|e| {
-                    st.nostr_record(&e.event_id).announcement.is_some_and(|a| a.id == id)
+                    st.nostr_record(&e.event_id)
+                        .announcement
+                        .is_some_and(|a| a.id == id)
                 });
                 match found {
                     None => Err("zapped event is not a live announcement".to_string()),
@@ -642,9 +693,21 @@ impl Service {
                 }
             }
             Err(message) => {
-                log::warn!("rejected zap {} ({} sats): {message}", zap.payment_hash, zap.sats);
-                st.insert_payment(payment(&zap, None, t, PaymentStatus::Rejected(message.clone())))?;
-                BuyerMessage::Error { payment_hash: zap.payment_hash.clone(), message }
+                log::warn!(
+                    "rejected zap {} ({} sats): {message}",
+                    zap.payment_hash,
+                    zap.sats
+                );
+                st.insert_payment(payment(
+                    &zap,
+                    None,
+                    t,
+                    PaymentStatus::Rejected(message.clone()),
+                ))?;
+                BuyerMessage::Error {
+                    payment_hash: zap.payment_hash.clone(),
+                    message,
+                }
             }
         };
         // Best effort: the attestation itself is retried until delivered.
@@ -657,7 +720,10 @@ impl Service {
     /// Create (if needed) a custom event and publish its announcement now.
     async fn ensure_custom_event(&self, id: &str, fiat: Fiat, maturity: u32) -> Result<()> {
         let st = &self.oracle.storage;
-        let existing = st.get_event(id.to_string()).await.map_err(|e| anyhow!("{e}"))?;
+        let existing = st
+            .get_event(id.to_string())
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
         let data = match existing {
             Some(d) => d,
             None => {
@@ -702,26 +768,44 @@ impl Service {
         }
         let st = &self.oracle.storage;
         let keys = self.oracle.nostr_keys();
-        for p in st.payments().into_iter().filter(|p| p.status == PaymentStatus::Pending) {
+        for p in st
+            .payments()
+            .into_iter()
+            .filter(|p| p.status == PaymentStatus::Pending)
+        {
             let id = p.event_id.clone().unwrap_or_default();
             let ev = st.get_event(id.clone()).await.map_err(|e| anyhow!("{e}"))?;
             let buyer = PublicKey::parse(&p.buyer)?;
             let Some(ev) = ev else {
-                st.set_payment_status(&p.payment_hash, PaymentStatus::Failed("event not found".into()))?;
+                st.set_payment_status(
+                    &p.payment_hash,
+                    PaymentStatus::Failed("event not found".into()),
+                )?;
                 continue;
             };
             if st.is_missed(&id) {
                 let message = "this event was missed and will never be attested".to_string();
-                log::error!("REFUND DUE: {} sats, payment {}: {message}", p.sats, p.payment_hash);
-                let msg = BuyerMessage::Error { payment_hash: p.payment_hash.clone(), message: message.clone() };
+                log::error!(
+                    "REFUND DUE: {} sats, payment {}: {message}",
+                    p.sats,
+                    p.payment_hash
+                );
+                let msg = BuyerMessage::Error {
+                    payment_hash: p.payment_hash.clone(),
+                    message: message.clone(),
+                };
                 if self.send_dm(buyer, &msg).await.is_ok() {
                     st.set_payment_status(&p.payment_hash, PaymentStatus::Failed(message))?;
                 }
                 continue;
             }
-            let Some(att) = ev.attestation() else { continue };
+            let Some(att) = ev.attestation() else {
+                continue;
+            };
             let rec = st.nostr_record(&id);
-            let Some(ann) = rec.announcement else { continue };
+            let Some(ann) = rec.announcement else {
+                continue;
+            };
             let att_ev = match rec.attestation {
                 Some(e) => e,
                 None => {
@@ -750,7 +834,9 @@ impl Service {
     /// Listen for incoming NIP-17 `sign_dispute` RPC requests (BIP-342 Leaf 2 On-Demand Disputes)
     /// and reply with a verified BIP-340 Schnorr signature at the live aggregated spot price.
     async fn process_disputes(&self, t: u64) -> Result<()> {
-        let Some(client) = &self.nostr else { return Ok(()) };
+        let Some(client) = &self.nostr else {
+            return Ok(());
+        };
         let own_pk = self.oracle.nostr_keys().public_key();
         // NIP-59 randomizes outer kind:1059 `created_at` up to 48 hours into the past
         // (used by nostr-sdk clients such as ark-watchtower).
@@ -766,7 +852,12 @@ impl Service {
 
         let mut cached_feeds: Option<Feeds> = None;
         let mut cached_spots: HashMap<String, Result<f64, String>> = HashMap::new();
-        let min_fee_sats = self.cfg.pricing.as_ref().map(|p| p.attestation_sats).unwrap_or(0);
+        let min_fee_sats = self
+            .cfg
+            .pricing
+            .as_ref()
+            .map(|p| p.attestation_sats)
+            .unwrap_or(0);
 
         for ev in events.into_iter() {
             if !self.seen_dispute_wraps.borrow_mut().insert(ev.id) {
@@ -841,7 +932,10 @@ impl Service {
                 }
             };
             let reply_json = serde_json::to_string(&reply).unwrap_or_default();
-            if let Err(e) = client.send_private_msg(unwrapped.sender, reply_json, []).await {
+            if let Err(e) = client
+                .send_private_msg(unwrapped.sender, reply_json, [])
+                .await
+            {
                 log::warn!("dispute reply to {}: {e:#}", unwrapped.sender);
             }
             if let Some(res) = &reply.result {
@@ -855,7 +949,11 @@ impl Service {
     /// for the same transaction and only complete it.
     async fn check_onchain(&self, req: &dispute::DisputeRequest) -> Result<()> {
         if dispute::is_first_signature(&self.oracle_sk, req, now(), &self.oracle.storage)? {
-            self.chain.check(req).await?;
+            if crate::offchain::is_ark(req) {
+                self.chain.check_ark(req).await?;
+            } else {
+                self.chain.check(req).await?;
+            }
         }
         Ok(())
     }
@@ -954,14 +1052,17 @@ pub fn status(cfg: &Config) -> Result<Status> {
             PaymentStatus::Pending => {
                 s.payments_pending += 1;
                 let signed = p.event_id.as_ref().is_some_and(|id| {
-                    events.iter().any(|e| e.event_id == *id && !e.signatures.is_empty())
+                    events
+                        .iter()
+                        .any(|e| e.event_id == *id && !e.signatures.is_empty())
                 });
                 if signed {
                     s.deliveries_overdue.push(p.payment_hash.clone());
                 }
             }
             PaymentStatus::Rejected(why) | PaymentStatus::Failed(why) => {
-                s.refunds_to_review.push(format!("{} ({} sats): {why}", p.payment_hash, p.sats));
+                s.refunds_to_review
+                    .push(format!("{} ({} sats): {why}", p.payment_hash, p.sats));
             }
             _ => {}
         }
@@ -973,7 +1074,10 @@ pub fn status(cfg: &Config) -> Result<Status> {
         }
         let m = maturity(ev);
         // grace: one tick plus a minute for price fetching
-        if ev.signatures.is_empty() && t > m + cfg.tick_secs + 60 && !s.missed.contains(&ev.event_id) {
+        if ev.signatures.is_empty()
+            && t > m + cfg.tick_secs + 60
+            && !s.missed.contains(&ev.event_id)
+        {
             s.overdue_unattested.push(ev.event_id.clone());
         }
         if !ev.signatures.is_empty()
@@ -989,7 +1093,10 @@ pub fn status(cfg: &Config) -> Result<Status> {
         _ => {}
     }
     if !s.overdue_unattested.is_empty() {
-        s.problems.push(format!("{} events overdue for attestation", s.overdue_unattested.len()));
+        s.problems.push(format!(
+            "{} events overdue for attestation",
+            s.overdue_unattested.len()
+        ));
     }
     if !s.attested_not_published.is_empty() {
         s.problems.push(format!(
@@ -1010,14 +1117,26 @@ pub fn status(cfg: &Config) -> Result<Status> {
         ));
     }
     if !s.deliveries_overdue.is_empty() {
-        s.problems.push(format!("{} paid attestations not delivered", s.deliveries_overdue.len()));
+        s.problems.push(format!(
+            "{} paid attestations not delivered",
+            s.deliveries_overdue.len()
+        ));
     }
     if !s.missed.is_empty() {
-        s.problems.push(format!("{} missed events in the last {}s", s.missed.len(), cfg.archive_after_secs));
+        s.problems.push(format!(
+            "{} missed events in the last {}s",
+            s.missed.len(),
+            cfg.archive_after_secs
+        ));
     }
     let max_h = cfg.series.iter().map(|x| x.horizon_secs).max().unwrap_or(0);
     if let Some(latest) = s.latest_announced_maturity {
-        let min_i = cfg.series.iter().map(|x| x.interval_secs).max().unwrap_or(0);
+        let min_i = cfg
+            .series
+            .iter()
+            .map(|x| x.interval_secs)
+            .max()
+            .unwrap_or(0);
         if latest + min_i + 3600 < t + max_h {
             s.problems.push("announcement horizon not covered".into());
         }
@@ -1040,12 +1159,20 @@ mod tests {
 
     #[test]
     fn series_union_dedups_shared_maturities() {
-        let mut cfg: Config = toml::from_str(r#"relays = ["wss://a"]
-            min_relay_acks = 1"#)
+        let mut cfg: Config = toml::from_str(
+            r#"relays = ["wss://a"]
+            min_relay_acks = 1"#,
+        )
         .unwrap();
         cfg.series = vec![
-            crate::config::Series { interval_secs: 3600, horizon_secs: 86400 },
-            crate::config::Series { interval_secs: 86400, horizon_secs: 3 * 86400 },
+            crate::config::Series {
+                interval_secs: 3600,
+                horizon_secs: 86400,
+            },
+            crate::config::Series {
+                interval_secs: 86400,
+                horizon_secs: 3 * 86400,
+            },
         ];
         let t = 86400 * 100 + 10; // just after midnight
         let ms = all_maturities(&cfg, t);

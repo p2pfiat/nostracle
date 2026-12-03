@@ -37,30 +37,34 @@
 //!   transaction and leaf: `party_sig_hex`. The user's at any time, the LP's from `ends_at` on.
 //!   There is no bounty output.
 //!
+//! - **v5** (`p2pfiat/dispute-manifest/v5`) is v4 plus offchain dispute leaves, settled inside Arkade
+//!   (`dispute_mode: "ark"`, see `crate::offchain`). The manifest also commits to both parties' Ark
+//!   payout scripts and the Arkade server key. Its onchain leaves are signed as in v4.
+//!
 //! The single-sign lock binds the unsigned dispute **transaction** (txid) per `vtxo_outpoint`:
 //! once a tx is approved, the oracle signs it for any committed leaf, and refuses every other tx.
 
 use anyhow::{bail, ensure, Context, Result};
 use kormir::bitcoin::consensus::deserialize;
 use kormir::bitcoin::hashes::{sha256, Hash};
+use kormir::bitcoin::script::Instruction;
 use kormir::bitcoin::secp256k1::schnorr::Signature as SchnorrSig;
 use kormir::bitcoin::secp256k1::{Keypair, Message, Secp256k1, SecretKey, XOnlyPublicKey};
 use kormir::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use kormir::bitcoin::taproot::{LeafVersion, TapLeafHash};
-use kormir::bitcoin::script::Instruction;
 use kormir::bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 const DUST_SATS: u64 = 350;
-const PAYOUT_TOLERANCE_SATS: u64 = 1;
+pub(crate) const PAYOUT_TOLERANCE_SATS: u64 = 1;
 /// Maximum allowed L1 miner fee (5,000 sats) deducted from the contract pool for a Leaf 2
 /// dispute transaction so it passes Bitcoin L1 mempool relay without enabling fee-burn griefing.
 const MAX_MINER_FEE_SATS: u64 = 5_000;
 /// Maximum allowed spot price drift (±1%) between the client's tx build time and each
 /// oracle's live tick so a k-of-n quorum can still converge on one tx during volatile crashes
 /// while rejecting any meaningful theft attempt.
-const MAX_SPOT_DRIFT_RATIO: f64 = 0.01;
+pub(crate) const MAX_SPOT_DRIFT_RATIO: f64 = 0.01;
 /// A dispute may be dated at most this far ahead of the oracle's clock (clock skew). The date sets
 /// how much funding has accrued, so a future date would move collateral to one side.
 const MAX_FUTURE_SECS: u64 = 300;
@@ -74,6 +78,7 @@ const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
 const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
 const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
+const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
 /// The user's consent to a forced exit before `ends_at`, over the manifest hash.
 const EXIT_CONSENT_TAG: &[u8] = b"p2pfiat/exit-consent/v1";
 /// Upper bound on committed dispute leaves (C(10,5) = 252), so a request cannot make the
@@ -148,6 +153,34 @@ pub struct DisputeRequest {
     /// this transaction and leaf. It is the party's part of the witness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub party_sig_hex: Option<String>,
+    /// v5: the user's Ark payout script, committed by the manifest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub user_ark_script_hex: String,
+    /// v5: the LP's Ark payout script, committed by the manifest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lp_ark_script_hex: String,
+    /// v5: the Arkade server key in the offchain dispute leaves, committed by the manifest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ark_server_pubkey_hex: String,
+    /// `"ark"` for a dispute settled inside Arkade (v5 offchain leaf); empty for onchain.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dispute_mode: String,
+    /// Ark mode: the unsigned checkpoint transaction; `raw_tx_hex` is then the Ark transaction.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub raw_ck_tx_hex: String,
+    /// Ark mode: Arkade's checkpoint leaf (`<delay> CSV DROP <server> CHECKSIG`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkpoint_tapscript_hex: String,
+    /// Ark mode: the party's signatures on the Ark transaction and on the checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub party_ark_sig_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub party_ck_sig_hex: Option<String>,
+    /// Ark mode: optional client-computed sighashes, compared with the oracle's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ark_sighash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ck_sighash_hex: Option<String>,
 }
 
 fn default_side() -> String {
@@ -178,6 +211,14 @@ pub struct DisputeResponse {
     /// BIP-341 leaf hash of the dispute leaf this signature is for.
     #[serde(default)]
     pub leaf_hash_hex: String,
+    /// Ark mode: the signature on the Ark transaction (the same as `signature_hex`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ark_signature_hex: String,
+    /// Ark mode: the sighash of the checkpoint and the signature on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ck_sighash_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ck_signature_hex: String,
 }
 
 /// Canonical v2/v3 dispute field: committed leaf hashes, lowercased, sorted, comma-joined.
@@ -196,6 +237,7 @@ fn canonical_leaf_hashes(req: &DisputeRequest) -> String {
 /// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2` over all committed leaf hashes.
 pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     let (tag, dispute_field) = match req.manifest_version {
+        5 => (MANIFEST_TAG_V5, canonical_leaf_hashes(req)),
         4 => (MANIFEST_TAG_V4, canonical_leaf_hashes(req)),
         3 => (MANIFEST_TAG_V3, canonical_leaf_hashes(req)),
         2 => (MANIFEST_TAG_V2, canonical_leaf_hashes(req)),
@@ -222,6 +264,14 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     );
     if req.manifest_version >= 3 {
         canonical.push_str(&format!("|{}", req.ends_at));
+    }
+    if req.manifest_version >= 5 {
+        canonical.push_str(&format!(
+            "|{}|{}|{}",
+            req.user_ark_script_hex.trim().to_lowercase(),
+            req.lp_ark_script_hex.trim().to_lowercase(),
+            req.ark_server_pubkey_hex.trim().to_lowercase(),
+        ));
     }
     tagged_hash(tag, canonical.as_bytes())
 }
@@ -253,7 +303,7 @@ fn check_exit_allowed(req: &DisputeRequest, now: u64) -> Result<()> {
         req.ends_at,
         req.opened_at
     );
-    if req.manifest_version == 4 || now >= req.ends_at {
+    if req.manifest_version >= 4 || now >= req.ends_at {
         return Ok(());
     }
     let sig_hex = req.user_exit_sig_hex.as_deref().unwrap_or("").trim();
@@ -274,29 +324,45 @@ fn check_exit_allowed(req: &DisputeRequest, now: u64) -> Result<()> {
 
 fn verify_manifest_signatures(req: &DisputeRequest) -> Result<()> {
     ensure!(
-        matches!(req.manifest_version, 1..=4),
+        matches!(req.manifest_version, 1..=5),
         "unsupported manifest_version {}",
         req.manifest_version
+    );
+    if req.manifest_version >= 5 {
+        ensure!(
+            !req.user_ark_script_hex.trim().is_empty()
+                && !req.lp_ark_script_hex.trim().is_empty()
+                && req.ark_server_pubkey_hex.trim().len() == 64,
+            "a v5 manifest needs user_ark_script_hex, lp_ark_script_hex and ark_server_pubkey_hex"
+        );
+    }
+    ensure!(
+        !crate::offchain::is_ark(req) || req.manifest_version >= 5,
+        "an offchain dispute needs a v5 manifest"
     );
     let secp = Secp256k1::verification_only();
     let hash = compute_manifest_hash(req);
     let msg = Message::from_digest(hash);
 
-    let user_pk_bytes = hex::decode(req.user_pubkey_hex.trim()).context("invalid user_pubkey_hex")?;
-    let user_pk = XOnlyPublicKey::from_slice(&user_pk_bytes).context("invalid user x-only pubkey")?;
+    let user_pk_bytes =
+        hex::decode(req.user_pubkey_hex.trim()).context("invalid user_pubkey_hex")?;
+    let user_pk =
+        XOnlyPublicKey::from_slice(&user_pk_bytes).context("invalid user x-only pubkey")?;
     let user_sig_bytes =
         hex::decode(req.user_manifest_sig_hex.trim()).context("invalid user_manifest_sig_hex")?;
     let user_sig = SchnorrSig::from_slice(&user_sig_bytes).context("invalid user manifest sig")?;
-    secp.verify_schnorr(&user_sig, &msg, &user_pk)
-        .context("user_manifest_sig verification failed — contract terms or payout scripts tampered")?;
+    secp.verify_schnorr(&user_sig, &msg, &user_pk).context(
+        "user_manifest_sig verification failed — contract terms or payout scripts tampered",
+    )?;
 
     let lp_pk_bytes = hex::decode(req.lp_pubkey_hex.trim()).context("invalid lp_pubkey_hex")?;
     let lp_pk = XOnlyPublicKey::from_slice(&lp_pk_bytes).context("invalid lp x-only pubkey")?;
     let lp_sig_bytes =
         hex::decode(req.lp_manifest_sig_hex.trim()).context("invalid lp_manifest_sig_hex")?;
     let lp_sig = SchnorrSig::from_slice(&lp_sig_bytes).context("invalid lp manifest sig")?;
-    secp.verify_schnorr(&lp_sig, &msg, &lp_pk)
-        .context("lp_manifest_sig verification failed — contract terms or payout scripts tampered")?;
+    secp.verify_schnorr(&lp_sig, &msg, &lp_pk).context(
+        "lp_manifest_sig verification failed — contract terms or payout scripts tampered",
+    )?;
 
     Ok(())
 }
@@ -314,7 +380,10 @@ fn dispute_script(req: &DisputeRequest) -> Result<ScriptBuf> {
 
 /// v2: the spent leaf must be one of the committed leaves and must contain this oracle's key.
 /// v1: the spent leaf is the committed script itself (checked by the manifest signatures).
-fn check_dispute_leaf(req: &DisputeRequest, oracle_xonly: &XOnlyPublicKey) -> Result<TapLeafHash> {
+pub(crate) fn check_dispute_leaf(
+    req: &DisputeRequest,
+    oracle_xonly: &XOnlyPublicKey,
+) -> Result<TapLeafHash> {
     let script = dispute_script(req)?;
     let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
     if req.manifest_version < 2 {
@@ -323,7 +392,7 @@ fn check_dispute_leaf(req: &DisputeRequest, oracle_xonly: &XOnlyPublicKey) -> Re
     let n = req.dispute_leaf_hashes_hex.len();
     ensure!(
         (1..=MAX_DISPUTE_LEAVES).contains(&n),
-        "manifest v2 to v4 must commit to 1..={MAX_DISPUTE_LEAVES} dispute leaves (got {n})"
+        "manifest v2 to v5 must commit to 1..={MAX_DISPUTE_LEAVES} dispute leaves (got {n})"
     );
     let mut committed = std::collections::BTreeSet::new();
     for h in &req.dispute_leaf_hashes_hex {
@@ -332,7 +401,10 @@ fn check_dispute_leaf(req: &DisputeRequest, oracle_xonly: &XOnlyPublicKey) -> Re
             h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid committed dispute leaf hash {h:?}"
         );
-        ensure!(committed.insert(h.clone()), "duplicate committed dispute leaf hash {h}");
+        ensure!(
+            committed.insert(h.clone()),
+            "duplicate committed dispute leaf hash {h}"
+        );
     }
     let leaf_hex = leaf_hash.to_string();
     ensure!(
@@ -355,8 +427,10 @@ fn check_dispute_leaf(req: &DisputeRequest, oracle_xonly: &XOnlyPublicKey) -> Re
 /// `<csv> CSV DROP <party> CHECKSIGVERIFY (<oracle> CHECKSIGVERIFY)* <oracle> CHECKSIG`.
 fn leaf_party_key(script: &ScriptBuf) -> Result<[u8; 32]> {
     use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CSV, OP_DROP};
-    let ins: Vec<Instruction> =
-        script.instructions().collect::<Result<_, _>>().map_err(|e| anyhow::anyhow!("undecodable leaf: {e}"))?;
+    let ins: Vec<Instruction> = script
+        .instructions()
+        .collect::<Result<_, _>>()
+        .map_err(|e| anyhow::anyhow!("undecodable leaf: {e}"))?;
     let op = |i: usize| match ins.get(i) {
         Some(Instruction::Op(o)) => Some(*o),
         _ => None,
@@ -366,25 +440,47 @@ fn leaf_party_key(script: &ScriptBuf) -> Result<[u8; 32]> {
         _ => None,
     };
     // a party and at least two oracles
-    ensure!(ins.len() >= 9 && ins.len() % 2 == 1, "dispute leaf is not a v4 leaf");
-    ensure!(op(1) == Some(OP_CSV) && op(2) == Some(OP_DROP), "dispute leaf is not a v4 leaf");
+    ensure!(
+        ins.len() >= 9 && ins.len() % 2 == 1,
+        "dispute leaf is not a v4 leaf"
+    );
+    ensure!(
+        op(1) == Some(OP_CSV) && op(2) == Some(OP_DROP),
+        "dispute leaf is not a v4 leaf"
+    );
     for i in (3..ins.len()).step_by(2) {
-        let want = if i + 2 == ins.len() { OP_CHECKSIG } else { OP_CHECKSIGVERIFY };
-        ensure!(key(i).is_some() && op(i + 1) == Some(want), "dispute leaf is not a v4 leaf");
+        let want = if i + 2 == ins.len() {
+            OP_CHECKSIG
+        } else {
+            OP_CHECKSIGVERIFY
+        };
+        ensure!(
+            key(i).is_some() && op(i + 1) == Some(want),
+            "dispute leaf is not a v4 leaf"
+        );
     }
     key(3).context("dispute leaf is not a v4 leaf")
 }
 
-/// v4: the leaf holds the key of the user or the LP, and that party signed exactly this transaction
-/// for this leaf. The LP may from the end of the term on. Returns at once for older manifests.
-fn check_party(req: &DisputeRequest, tx: &Transaction, leaf_hash: TapLeafHash, now: u64) -> Result<()> {
-    if req.manifest_version != 4 {
+/// v4 and v5 onchain: the leaf holds the key of the user or the LP, and that party signed exactly
+/// this transaction for this leaf. The LP may from the end of the term on. Returns at once for older
+/// manifests. An offchain (v5) request is checked by `crate::offchain` instead.
+fn check_party(
+    req: &DisputeRequest,
+    tx: &Transaction,
+    leaf_hash: TapLeafHash,
+    now: u64,
+) -> Result<()> {
+    if req.manifest_version < 4 {
         return Ok(());
     }
     let party = leaf_party_key(&dispute_script(req)?)?;
     let is = |key_hex: &str| key_hex.trim().eq_ignore_ascii_case(&hex::encode(party));
     if !is(&req.user_pubkey_hex) {
-        ensure!(is(&req.lp_pubkey_hex), "dispute leaf holds neither the user's nor the LP's key");
+        ensure!(
+            is(&req.lp_pubkey_hex),
+            "dispute leaf holds neither the user's nor the LP's key"
+        );
         ensure!(
             now >= req.ends_at,
             "the term ends at {} (oracle time {now}); before that only the user may force an exit",
@@ -392,7 +488,10 @@ fn check_party(req: &DisputeRequest, tx: &Transaction, leaf_hash: TapLeafHash, n
         );
     }
     let sig_hex = req.party_sig_hex.as_deref().unwrap_or("").trim();
-    ensure!(!sig_hex.is_empty(), "party_sig_hex is missing: the party of the leaf must sign the transaction first");
+    ensure!(
+        !sig_hex.is_empty(),
+        "party_sig_hex is missing: the party of the leaf must sign the transaction first"
+    );
     let sig = SchnorrSig::from_slice(&hex::decode(sig_hex).context("invalid party_sig_hex")?)
         .context("invalid party sig")?;
     let pk = XOnlyPublicKey::from_slice(&party).context("invalid party key")?;
@@ -404,10 +503,17 @@ fn check_party(req: &DisputeRequest, tx: &Transaction, leaf_hash: TapLeafHash, n
 }
 
 /// BIP-341 / BIP-342 Tapscript sighash (SIGHASH_DEFAULT, leaf 0xc0) for input 0.
-fn dispute_sighash(req: &DisputeRequest, tx: &Transaction, leaf_hash: TapLeafHash) -> Result<[u8; 32]> {
+fn dispute_sighash(
+    req: &DisputeRequest,
+    tx: &Transaction,
+    leaf_hash: TapLeafHash,
+) -> Result<[u8; 32]> {
     let vtxo_pk_bytes =
         hex::decode(req.vtxo_pk_script_hex.trim()).context("invalid vtxo_pk_script_hex")?;
-    ensure!(!vtxo_pk_bytes.is_empty(), "vtxo_pk_script_hex must be non-empty");
+    ensure!(
+        !vtxo_pk_bytes.is_empty(),
+        "vtxo_pk_script_hex must be non-empty"
+    );
     let prevout = TxOut {
         value: Amount::from_sat(req.total_collateral_sats),
         script_pubkey: ScriptBuf::from_bytes(vtxo_pk_bytes),
@@ -424,7 +530,7 @@ fn dispute_sighash(req: &DisputeRequest, tx: &Transaction, leaf_hash: TapLeafHas
 }
 
 /// Check an optional client sighash claim, then sign the oracle-computed sighash.
-fn sign_sighash(
+pub(crate) fn sign_sighash(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
     sighash_bytes: [u8; 32],
@@ -449,9 +555,11 @@ fn sign_sighash(
     Ok((computed_sighash_hex, hex::encode(sig.as_ref()), xonly))
 }
 
-fn oracle_xonly(oracle_sk: &SecretKey) -> XOnlyPublicKey {
+pub(crate) fn oracle_xonly(oracle_sk: &SecretKey) -> XOnlyPublicKey {
     let secp = Secp256k1::new();
-    Keypair::from_secret_key(&secp, oracle_sk).x_only_public_key().0
+    Keypair::from_secret_key(&secp, oracle_sk)
+        .x_only_public_key()
+        .0
 }
 
 fn compute_fiat_payout_sats(target_fiat: f64, spot_price: f64, distributable: u64) -> u64 {
@@ -461,7 +569,10 @@ fn compute_fiat_payout_sats(target_fiat: f64, spot_price: f64, distributable: u6
 }
 
 /// Independently compute fair `(user_payout_sats, lp_payout_sats, accrued_fiat)` at `live_spot_price`.
-pub fn compute_dispute_payouts(req: &DisputeRequest, live_spot_price: f64) -> Result<(u64, u64, f64)> {
+pub fn compute_dispute_payouts(
+    req: &DisputeRequest,
+    live_spot_price: f64,
+) -> Result<(u64, u64, f64)> {
     if !live_spot_price.is_finite() || live_spot_price <= 0.0 {
         bail!("live_spot_price must be > 0");
     }
@@ -486,7 +597,8 @@ pub fn compute_dispute_payouts(req: &DisputeRequest, live_spot_price: f64) -> Re
         req.dispute_timestamp
     };
     let elapsed_secs = until.saturating_sub(req.opened_at) as f64;
-    let accrued_fiat = req.notional_fiat * (req.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
+    let accrued_fiat =
+        req.notional_fiat * (req.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
 
     let (user_sats, lp_sats) = if req.side.eq_ignore_ascii_case("long") {
         let lp_target = (req.notional_fiat - accrued_fiat).max(0.01);
@@ -527,8 +639,8 @@ pub fn evaluate_and_sign_dispute(
         req.bounty_sats
     );
     ensure!(
-        req.manifest_version != 4 || req.bounty_sats == 0,
-        "a v4 dispute pays no bounty"
+        !matches!(req.manifest_version, 4 | 5) || req.bounty_sats == 0,
+        "a v4 or v5 dispute pays no bounty"
     );
     if req.fee_paid_sats < min_fee_sats {
         bail!(
@@ -542,6 +654,9 @@ pub fn evaluate_and_sign_dispute(
     //    and (v2) that the spent leaf is a committed leaf holding this oracle's key
     verify_manifest_signatures(req)?;
     check_exit_allowed(req, now)?;
+    if crate::offchain::is_ark(req) {
+        return crate::offchain::evaluate_and_sign(oracle_sk, req, live_spot_price, now);
+    }
     let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
     check_party(req, &parse_dispute_tx(req)?, leaf_hash, now)?;
 
@@ -572,8 +687,10 @@ pub fn evaluate_and_sign_dispute(
 
     // 3. Verify output amounts fall within the ±1% volatility band around `live_spot_price`
     //    and preserve exact collateral conservation (no hidden fee burn or theft).
-    let (user_lo, _, _) = compute_dispute_payouts(req, live_spot_price * (1.0 - MAX_SPOT_DRIFT_RATIO))?;
-    let (user_hi, _, _) = compute_dispute_payouts(req, live_spot_price * (1.0 + MAX_SPOT_DRIFT_RATIO))?;
+    let (user_lo, _, _) =
+        compute_dispute_payouts(req, live_spot_price * (1.0 - MAX_SPOT_DRIFT_RATIO))?;
+    let (user_hi, _, _) =
+        compute_dispute_payouts(req, live_spot_price * (1.0 + MAX_SPOT_DRIFT_RATIO))?;
     let min_user = user_lo.min(user_hi).saturating_sub(PAYOUT_TOLERANCE_SATS);
     let max_user = user_lo.max(user_hi).saturating_add(PAYOUT_TOLERANCE_SATS);
 
@@ -603,7 +720,10 @@ pub fn evaluate_and_sign_dispute(
         hex::decode(req.user_payout_script_hex.trim()).context("invalid user_payout_script_hex")?;
     let l_bytes =
         hex::decode(req.lp_payout_script_hex.trim()).context("invalid lp_payout_script_hex")?;
-    ensure!(!u_bytes.is_empty() && !l_bytes.is_empty(), "payout scripts must be non-empty");
+    ensure!(
+        !u_bytes.is_empty() && !l_bytes.is_empty(),
+        "payout scripts must be non-empty"
+    );
     ensure!(
         tx.output[0].script_pubkey.as_bytes() == u_bytes.as_slice(),
         "output[0] script_pubkey does not match manifest user_payout_script_hex"
@@ -631,6 +751,9 @@ pub fn evaluate_and_sign_dispute(
         signature_hex,
         txid_hex: tx.compute_txid().to_string(),
         leaf_hash_hex: leaf_hash.to_string(),
+        ark_signature_hex: String::new(),
+        ck_sighash_hex: String::new(),
+        ck_signature_hex: String::new(),
     })
 }
 
@@ -698,6 +821,9 @@ pub fn evaluate_and_sign_dispute_locked(
 
     // 2. Check existing single-sign lock for this vtxo_outpoint
     if let Some(existing) = storage.get_dispute_lock(&req.vtxo_outpoint) {
+        if crate::offchain::is_ark(req) {
+            return crate::offchain::resign_locked(oracle_sk, req, existing, now);
+        }
         let tx = parse_dispute_tx(req)?;
         let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
         check_party(req, &tx, leaf_hash, now)?;
@@ -747,8 +873,12 @@ pub fn is_first_signature(
 ) -> Result<bool> {
     verify_manifest_signatures(req)?;
     check_exit_allowed(req, now)?;
-    let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
-    check_party(req, &parse_dispute_tx(req)?, leaf_hash, now)?;
+    if crate::offchain::is_ark(req) {
+        crate::offchain::check_party(req, &oracle_xonly(oracle_sk), now)?;
+    } else {
+        let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
+        check_party(req, &parse_dispute_tx(req)?, leaf_hash, now)?;
+    }
     Ok(storage.get_dispute_lock(&req.vtxo_outpoint).is_none())
 }
 
@@ -774,6 +904,24 @@ pub fn signature_record(req: &DisputeRequest, res: &DisputeResponse) -> (String,
         "signature_hex": res.signature_hex,
         "party_sig_hex": req.party_sig_hex.as_deref().map(|s| s.trim().to_lowercase()),
     });
+    let mut content = content;
+    if crate::offchain::is_ark(req) {
+        // with these, anyone can finish the offchain dispute and submit it to Arkade
+        content["dispute_mode"] = serde_json::json!(crate::offchain::ARK_MODE);
+        content["raw_ck_tx_hex"] = serde_json::json!(req.raw_ck_tx_hex.trim().to_lowercase());
+        content["checkpoint_tapscript_hex"] =
+            serde_json::json!(req.checkpoint_tapscript_hex.trim().to_lowercase());
+        content["ck_sighash_hex"] = serde_json::json!(res.ck_sighash_hex);
+        content["ck_signature_hex"] = serde_json::json!(res.ck_signature_hex);
+        content["party_ark_sig_hex"] = serde_json::json!(req
+            .party_ark_sig_hex
+            .as_deref()
+            .map(|s| s.trim().to_lowercase()));
+        content["party_ck_sig_hex"] = serde_json::json!(req
+            .party_ck_sig_hex
+            .as_deref()
+            .map(|s| s.trim().to_lowercase()));
+    }
     (outpoint, content.to_string())
 }
 
@@ -785,22 +933,24 @@ pub fn build_dispute_rpc_reply(
     min_fee_sats: u64,
     now: u64,
 ) -> String {
-    let reply = match evaluate_and_sign_dispute(oracle_sk, &rpc.params, live_spot_price, min_fee_sats, now) {
-        Ok(res) => DisputeRpcResponse {
-            msg_type: "p2pfiat-rpc-res".into(),
-            req_id: rpc.req_id.clone(),
-            ok: true,
-            result: Some(res),
-            error: None,
-        },
-        Err(e) => DisputeRpcResponse {
-            msg_type: "p2pfiat-rpc-res".into(),
-            req_id: rpc.req_id.clone(),
-            ok: false,
-            result: None,
-            error: Some(format!("{e:#}")),
-        },
-    };
+    let reply =
+        match evaluate_and_sign_dispute(oracle_sk, &rpc.params, live_spot_price, min_fee_sats, now)
+        {
+            Ok(res) => DisputeRpcResponse {
+                msg_type: "p2pfiat-rpc-res".into(),
+                req_id: rpc.req_id.clone(),
+                ok: true,
+                result: Some(res),
+                error: None,
+            },
+            Err(e) => DisputeRpcResponse {
+                msg_type: "p2pfiat-rpc-res".into(),
+                req_id: rpc.req_id.clone(),
+                ok: false,
+                result: None,
+                error: Some(format!("{e:#}")),
+            },
+        };
     serde_json::to_string(&reply).unwrap_or_default()
 }
 
@@ -847,7 +997,8 @@ pub fn build_dispute_rpc_reply_locked(
     now: u64,
     storage: &crate::storage::FileStorage,
 ) -> String {
-    let reply = dispute_rpc_reply_locked(oracle_sk, rpc, live_spot_price, min_fee_sats, now, storage);
+    let reply =
+        dispute_rpc_reply_locked(oracle_sk, rpc, live_spot_price, min_fee_sats, now, storage);
     serde_json::to_string(&reply).unwrap_or_default()
 }
 
@@ -885,7 +1036,8 @@ mod tests {
         req.user_pubkey_hex = hex::encode(u_kp.x_only_public_key().0.serialize());
         req.lp_pubkey_hex = hex::encode(l_kp.x_only_public_key().0.serialize());
         let msg = Message::from_digest(compute_manifest_hash(req));
-        req.user_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &u_kp).as_ref());
+        req.user_manifest_sig_hex =
+            hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &u_kp).as_ref());
         req.lp_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &l_kp).as_ref());
     }
 
@@ -919,15 +1071,34 @@ mod tests {
             ends_at: 0,
             user_exit_sig_hex: None,
             party_sig_hex: None,
+            user_ark_script_hex: String::new(),
+            lp_ark_script_hex: String::new(),
+            ark_server_pubkey_hex: String::new(),
+            dispute_mode: String::new(),
+            raw_ck_tx_hex: String::new(),
+            checkpoint_tapscript_hex: String::new(),
+            party_ark_sig_hex: None,
+            party_ck_sig_hex: None,
+            ark_sighash_hex: None,
+            ck_sighash_hex: None,
         };
         sign_manifest(&mut req);
         let (u_sats, l_sats, _) = compute_dispute_payouts(&req, live_spot).unwrap();
         let mut outputs = vec![
-            TxOut { value: Amount::from_sat(u_sats), script_pubkey: p2tr_script(0x11) },
-            TxOut { value: Amount::from_sat(l_sats), script_pubkey: p2tr_script(0x22) },
+            TxOut {
+                value: Amount::from_sat(u_sats),
+                script_pubkey: p2tr_script(0x11),
+            },
+            TxOut {
+                value: Amount::from_sat(l_sats),
+                script_pubkey: p2tr_script(0x22),
+            },
         ];
         if bounty > 0 {
-            outputs.push(TxOut { value: Amount::from_sat(bounty), script_pubkey: p2tr_script(0x33) });
+            outputs.push(TxOut {
+                value: Amount::from_sat(bounty),
+                script_pubkey: p2tr_script(0x33),
+            });
         }
         let tx = Transaction {
             version: Version::TWO,
@@ -986,7 +1157,10 @@ mod tests {
         let sk = oracle_sk();
         let req = build_valid_req("short", 3.0, 40_000.0, 600);
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("payout mismatch"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("payout mismatch"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -995,7 +1169,10 @@ mod tests {
         let mut req = build_valid_req("short", 3.0, 72_000.0, 600);
         req.sighash_hex = Some("ff".repeat(32));
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("sighash mismatch"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("sighash mismatch"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -1015,7 +1192,10 @@ mod tests {
         // Attacker swaps lp_payout_script_hex to their own script without LP's signature
         req.lp_payout_script_hex = hex::encode(p2tr_script(0x99).as_bytes());
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("manifest_sig verification failed"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -1025,7 +1205,10 @@ mod tests {
         // Attacker claims $200 notional instead of the signed $100
         req.notional_fiat = 200.0;
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("manifest_sig verification failed"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -1034,16 +1217,17 @@ mod tests {
         let mut req = build_valid_req("short", 3.0, 72_000.0, 600);
         req.miner_fee_sats = MAX_MINER_FEE_SATS + 1;
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("exceeds maximum allowed"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
     fn enforces_single_sign_per_vtxo_outpoint_lock() {
         let sk = oracle_sk();
-        let dir = std::env::temp_dir().join(format!(
-            "nostracle-dispute-lock-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nostracle-dispute-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db_path = dir.join("events.json");
         let storage = crate::storage::FileStorage::open(&db_path).unwrap();
@@ -1051,23 +1235,29 @@ mod tests {
         // 1. Forged manifest request must NOT lock the vtxo_outpoint
         let mut forged = build_valid_req("short", 3.0, 72_000.0, 600);
         forged.notional_fiat = 999.0;
-        assert!(evaluate_and_sign_dispute_locked(&sk, &forged, 72_000.0, 100, NOW, &storage).is_err());
+        assert!(
+            evaluate_and_sign_dispute_locked(&sk, &forged, 72_000.0, 100, NOW, &storage).is_err()
+        );
         assert!(storage.get_dispute_lock(&forged.vtxo_outpoint).is_none());
 
         // 2. First valid dispute at $72,000 succeeds and locks the vtxo_outpoint
         let req1 = build_valid_req("short", 3.0, 72_000.0, 600);
-        let res1 = evaluate_and_sign_dispute_locked(&sk, &req1, 72_000.0, 100, NOW, &storage).unwrap();
+        let res1 =
+            evaluate_and_sign_dispute_locked(&sk, &req1, 72_000.0, 100, NOW, &storage).unwrap();
 
         // 3. Exact same sighash retry (e.g. Nostr relay redelivery) returns cached signature idempotently
-        let res_retry = evaluate_and_sign_dispute_locked(&sk, &req1, 60_000.0, 100, NOW, &storage).unwrap();
+        let res_retry =
+            evaluate_and_sign_dispute_locked(&sk, &req1, 60_000.0, 100, NOW, &storage).unwrap();
         assert_eq!(res_retry.signature_hex, res1.signature_hex);
         assert_eq!(res_retry.sighash_hex, res1.sighash_hex);
 
         // 4. Second dispute for the SAME vtxo_outpoint at a different price ($60,000) is REJECTED
         let req2 = build_valid_req("short", 3.0, 60_000.0, 600);
-        let err = evaluate_and_sign_dispute_locked(&sk, &req2, 60_000.0, 100, NOW, &storage).unwrap_err();
+        let err =
+            evaluate_and_sign_dispute_locked(&sk, &req2, 60_000.0, 100, NOW, &storage).unwrap_err();
         assert!(
-            err.to_string().contains("single-sign lock prevents cherry-picking"),
+            err.to_string()
+                .contains("single-sign lock prevents cherry-picking"),
             "unexpected err: {err}"
         );
 
@@ -1098,7 +1288,11 @@ mod tests {
             .push_opcode(OP_DROP);
         for (i, k) in keys.iter().enumerate() {
             b = b.push_slice(k.serialize());
-            b = b.push_opcode(if i + 1 == keys.len() { OP_CHECKSIG } else { OP_CHECKSIGVERIFY });
+            b = b.push_opcode(if i + 1 == keys.len() {
+                OP_CHECKSIG
+            } else {
+                OP_CHECKSIGVERIFY
+            });
         }
         b.into_script()
     }
@@ -1147,7 +1341,12 @@ mod tests {
         assert_eq!(res.leaf_hash_hex, leaf_hash_hex(&spent));
         let tx = parse_dispute_tx(&req).unwrap();
         assert_eq!(res.txid_hex, tx.compute_txid().to_string());
-        let sh = dispute_sighash(&req, &tx, TapLeafHash::from_script(&spent, LeafVersion::TapScript)).unwrap();
+        let sh = dispute_sighash(
+            &req,
+            &tx,
+            TapLeafHash::from_script(&spent, LeafVersion::TapScript),
+        )
+        .unwrap();
         assert_eq!(res.sighash_hex, hex::encode(sh));
     }
 
@@ -1160,14 +1359,22 @@ mod tests {
         req.dispute_script_hex = hex::encode(rogue.as_bytes());
         sign_manifest(&mut req); // even with both parties re-signing, the leaf is not committed
         let err = evaluate_and_sign_dispute(&oracle_sk(), &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("not one of the manifest's committed"), "unexpected err: {err}");
+        assert!(
+            err.to_string()
+                .contains("not one of the manifest's committed"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
     fn v2_rejects_committed_leaf_without_own_key() {
         let req = build_v2_req(72_000.0, &leaf_of([0, 1, 3])); // #1,#2,#4: no oracle #3
         let err = evaluate_and_sign_dispute(&oracle_sk(), &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("does not contain this oracle's key"), "unexpected err: {err}");
+        assert!(
+            err.to_string()
+                .contains("does not contain this oracle's key"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -1180,19 +1387,30 @@ mod tests {
         added.dispute_leaf_hashes_hex.push(leaf_hash_hex(&rogue));
         added.dispute_script_hex = hex::encode(rogue.as_bytes());
         let err = evaluate_and_sign_dispute(&oracle_sk(), &added, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("manifest_sig verification failed"),
+            "unexpected err: {err}"
+        );
 
         // A v1 manifest presented as v2 (or the reverse) does not verify
         let mut switched = build_valid_req("short", 3.0, 72_000.0, 600);
         switched.manifest_version = 2;
         switched.dispute_leaf_hashes_hex = vec![leaf_hash_hex(&leaf_of([0, 2, 4]))];
-        let err = evaluate_and_sign_dispute(&oracle_sk(), &switched, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
+        let err =
+            evaluate_and_sign_dispute(&oracle_sk(), &switched, 72_000.0, 100, NOW).unwrap_err();
+        assert!(
+            err.to_string().contains("manifest_sig verification failed"),
+            "unexpected err: {err}"
+        );
 
         let mut unknown = build_v2_req(72_000.0, &leaf_of([0, 2, 4]));
-        unknown.manifest_version = 5;
-        let err = evaluate_and_sign_dispute(&oracle_sk(), &unknown, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("unsupported manifest_version"), "unexpected err: {err}");
+        unknown.manifest_version = 6;
+        let err =
+            evaluate_and_sign_dispute(&oracle_sk(), &unknown, 72_000.0, 100, NOW).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported manifest_version"),
+            "unexpected err: {err}"
+        );
     }
 
     #[test]
@@ -1202,13 +1420,20 @@ mod tests {
         dup.dispute_leaf_hashes_hex.push(leaf_hash_hex(&spent));
         sign_manifest(&mut dup);
         let err = evaluate_and_sign_dispute(&oracle_sk(), &dup, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("duplicate committed"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("duplicate committed"),
+            "unexpected err: {err}"
+        );
 
         let mut bad = build_v2_req(72_000.0, &spent);
         bad.dispute_leaf_hashes_hex.push("zz".repeat(32));
         sign_manifest(&mut bad);
         let err = evaluate_and_sign_dispute(&oracle_sk(), &bad, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("invalid committed dispute leaf hash"), "unexpected err: {err}");
+        assert!(
+            err.to_string()
+                .contains("invalid committed dispute leaf hash"),
+            "unexpected err: {err}"
+        );
     }
 
     fn temp_storage(tag: &str) -> (std::path::PathBuf, crate::storage::FileStorage) {
@@ -1226,34 +1451,53 @@ mod tests {
         // 1. Round 1: the primary-style request for leaf #1,#2,#3 locks the tx at $72,000
         let leaf_a = leaf_of([0, 1, 2]);
         let req_a = build_v2_req(72_000.0, &leaf_a);
-        let res_a = evaluate_and_sign_dispute_locked(&sk, &req_a, 72_000.0, 100, NOW, &storage).unwrap();
-        assert_eq!(storage.get_dispute_lock(&req_a.vtxo_outpoint).unwrap().txid_hex, res_a.txid_hex);
+        let res_a =
+            evaluate_and_sign_dispute_locked(&sk, &req_a, 72_000.0, 100, NOW, &storage).unwrap();
+        assert_eq!(
+            storage
+                .get_dispute_lock(&req_a.vtxo_outpoint)
+                .unwrap()
+                .txid_hex,
+            res_a.txid_hex
+        );
 
         // 2. Round 2: same tx, different committed leaf (#1,#3,#5), live price has moved 10%:
         //    signed without re-pricing, for the new leaf's sighash
         let leaf_b = leaf_of([0, 2, 4]);
         let mut req_b = build_v2_req(72_000.0, &leaf_b);
         req_b.raw_tx_hex = req_a.raw_tx_hex.clone();
-        let res_b = evaluate_and_sign_dispute_locked(&sk, &req_b, 64_800.0, 100, NOW, &storage).unwrap();
+        let res_b =
+            evaluate_and_sign_dispute_locked(&sk, &req_b, 64_800.0, 100, NOW, &storage).unwrap();
         assert_eq!(res_b.txid_hex, res_a.txid_hex);
         assert_ne!(res_b.sighash_hex, res_a.sighash_hex);
         assert_eq!(res_b.leaf_hash_hex, leaf_hash_hex(&leaf_b));
         assert_eq!(res_b.user_payout_sats, res_a.user_payout_sats);
 
         // 3. Retry of round 1 is idempotent
-        let res_a2 = evaluate_and_sign_dispute_locked(&sk, &req_a, 50_000.0, 100, NOW, &storage).unwrap();
+        let res_a2 =
+            evaluate_and_sign_dispute_locked(&sk, &req_a, 50_000.0, 100, NOW, &storage).unwrap();
         assert_eq!(res_a2.signature_hex, res_a.signature_hex);
 
         // 4. A different tx (re-priced at $60,000) on any leaf is still refused
         let req_c = build_v2_req(60_000.0, &leaf_b);
-        let err = evaluate_and_sign_dispute_locked(&sk, &req_c, 60_000.0, 100, NOW, &storage).unwrap_err();
-        assert!(err.to_string().contains("single-sign lock prevents cherry-picking"), "unexpected err: {err}");
+        let err = evaluate_and_sign_dispute_locked(&sk, &req_c, 60_000.0, 100, NOW, &storage)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("single-sign lock prevents cherry-picking"),
+            "unexpected err: {err}"
+        );
 
         // 5. Same tx but an uncommitted / foreign leaf is still refused under the lock
         let mut req_d = build_v2_req(72_000.0, &leaf_of([0, 1, 3]));
         req_d.raw_tx_hex = req_a.raw_tx_hex.clone();
-        let err = evaluate_and_sign_dispute_locked(&sk, &req_d, 72_000.0, 100, NOW, &storage).unwrap_err();
-        assert!(err.to_string().contains("does not contain this oracle's key"), "unexpected err: {err}");
+        let err = evaluate_and_sign_dispute_locked(&sk, &req_d, 72_000.0, 100, NOW, &storage)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not contain this oracle's key"),
+            "unexpected err: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1266,14 +1510,21 @@ mod tests {
         let mut resp = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap();
         resp.txid_hex.clear(); // as recorded by a nostracle before this change
         resp.leaf_hash_hex.clear();
-        storage.record_dispute_lock(&req.vtxo_outpoint, resp.clone()).unwrap();
+        storage
+            .record_dispute_lock(&req.vtxo_outpoint, resp.clone())
+            .unwrap();
 
-        let retry = evaluate_and_sign_dispute_locked(&sk, &req, 60_000.0, 100, NOW, &storage).unwrap();
+        let retry =
+            evaluate_and_sign_dispute_locked(&sk, &req, 60_000.0, 100, NOW, &storage).unwrap();
         assert_eq!(retry.signature_hex, resp.signature_hex);
 
         let other = build_valid_req("short", 3.0, 60_000.0, 600);
-        let err = evaluate_and_sign_dispute_locked(&sk, &other, 60_000.0, 100, NOW, &storage).unwrap_err();
-        assert!(err.to_string().contains("(pre-v2 lock)"), "unexpected err: {err}");
+        let err = evaluate_and_sign_dispute_locked(&sk, &other, 60_000.0, 100, NOW, &storage)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("(pre-v2 lock)"),
+            "unexpected err: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1285,7 +1536,8 @@ mod tests {
         let r: DisputeResponse = serde_json::from_str(old).unwrap();
         assert!(r.txid_hex.is_empty() && r.leaf_hash_hex.is_empty());
         let q: DisputeRequest = serde_json::from_str(
-            &serde_json::to_string(&build_valid_req("short", 3.0, 72_000.0, 0)).unwrap()
+            &serde_json::to_string(&build_valid_req("short", 3.0, 72_000.0, 0))
+                .unwrap()
                 .replace(",\"manifest_version\":1", "")
                 .replace(",\"dispute_leaf_hashes_hex\":[]", ""),
         )
@@ -1339,7 +1591,10 @@ mod tests {
             // 100 years of funding would hand the whole pool to one side
             let req = at_time(base.clone(), NOW + 36_500 * 86_400, 60_000.0);
             let err = sign(&req).unwrap_err();
-            assert!(err.to_string().contains("in the future"), "unexpected err: {err}");
+            assert!(
+                err.to_string().contains("in the future"),
+                "unexpected err: {err}"
+            );
             let req = at_time(base.clone(), NOW + MAX_FUTURE_SECS + 1, 60_000.0);
             assert!(sign(&req).is_err());
             let req = at_time(base.clone(), NOW + MAX_FUTURE_SECS, 60_000.0);
@@ -1362,9 +1617,11 @@ mod tests {
         let sk = oracle_sk();
         let (dir, storage) = temp_storage("late-retry");
         let req = build_valid_req("short", 3.0, 72_000.0, 600);
-        let res = evaluate_and_sign_dispute_locked(&sk, &req, 72_000.0, 100, NOW, &storage).unwrap();
+        let res =
+            evaluate_and_sign_dispute_locked(&sk, &req, 72_000.0, 100, NOW, &storage).unwrap();
         let later = NOW + 30 * 86_400;
-        let again = evaluate_and_sign_dispute_locked(&sk, &req, 50_000.0, 100, later, &storage).unwrap();
+        let again =
+            evaluate_and_sign_dispute_locked(&sk, &req, 50_000.0, 100, later, &storage).unwrap();
         assert_eq!(again.signature_hex, res.signature_hex);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1386,20 +1643,27 @@ mod tests {
         let mut forged = req.clone();
         forged.notional_fiat += 1.0;
         assert!(is_first_signature(&oracle_sk(), &forged, NOW, &storage).is_err());
-        let res = evaluate_and_sign_dispute_locked(&oracle_sk(), &req, spot, 100, NOW, &storage).unwrap();
+        let res =
+            evaluate_and_sign_dispute_locked(&oracle_sk(), &req, spot, 100, NOW, &storage).unwrap();
         assert!(!is_first_signature(&oracle_sk(), &req, NOW, &storage).unwrap());
 
         // the record alone is enough to check the signature
         let (outpoint, content) = signature_record(&req, &res);
         assert_eq!(outpoint, req.vtxo_outpoint);
         let v: serde_json::Value = serde_json::from_str(&content).unwrap();
-        let tx: Transaction = deserialize(&hex::decode(v["raw_tx_hex"].as_str().unwrap()).unwrap()).unwrap();
+        let tx: Transaction =
+            deserialize(&hex::decode(v["raw_tx_hex"].as_str().unwrap()).unwrap()).unwrap();
         assert_eq!(v["txid_hex"], tx.compute_txid().to_string());
-        let sig = SchnorrSig::from_slice(&hex::decode(v["signature_hex"].as_str().unwrap()).unwrap()).unwrap();
-        let script = ScriptBuf::from_bytes(hex::decode(v["dispute_script_hex"].as_str().unwrap()).unwrap());
+        let sig =
+            SchnorrSig::from_slice(&hex::decode(v["signature_hex"].as_str().unwrap()).unwrap())
+                .unwrap();
+        let script =
+            ScriptBuf::from_bytes(hex::decode(v["dispute_script_hex"].as_str().unwrap()).unwrap());
         let leaf = TapLeafHash::from_script(&script, LeafVersion::TapScript);
         let msg = Message::from_digest(dispute_sighash(&req, &tx, leaf).unwrap());
-        Secp256k1::verification_only().verify_schnorr(&sig, &msg, &oracle_xonly(&oracle_sk())).unwrap();
+        Secp256k1::verification_only()
+            .verify_schnorr(&sig, &msg, &oracle_xonly(&oracle_sk()))
+            .unwrap();
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -1409,7 +1673,10 @@ mod tests {
         // nothing in the signed manifest limits the bounty or where it goes
         let req = build_valid_req("short", 3.0, 72_000.0, 332_000);
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
-        assert!(err.to_string().contains("bounty_sats"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("bounty_sats"),
+            "unexpected err: {err}"
+        );
         let req = build_valid_req("short", 3.0, 72_000.0, max_bounty_sats(333_334) + 1);
         assert!(evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).is_err());
         let req = build_valid_req("short", 3.0, 72_000.0, max_bounty_sats(333_334));
@@ -1432,7 +1699,11 @@ mod tests {
             sign_manifest(r);
         }
         evaluate_and_sign_dispute_locked(&sk, &req1, 72_000.0, 100, NOW, &storage).unwrap();
-        for spelling in [format!(" {outpoint}"), format!("{outpoint} "), outpoint.to_uppercase()] {
+        for spelling in [
+            format!(" {outpoint}"),
+            format!("{outpoint} "),
+            outpoint.to_uppercase(),
+        ] {
             req2.vtxo_outpoint = spelling.clone();
             let res = evaluate_and_sign_dispute_locked(&sk, &req2, 60_000.0, 100, NOW, &storage);
             assert!(res.is_err(), "signed a second tx for {spelling:?}");
@@ -1460,7 +1731,9 @@ mod tests {
         let secp = Secp256k1::new();
         let kp = Keypair::from_secret_key(&secp, sk);
         let msg = Message::from_digest(exit_consent_hash(req));
-        Some(hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &kp).as_ref()))
+        Some(hex::encode(
+            secp.sign_schnorr_no_aux_rand(&msg, &kp).as_ref(),
+        ))
     }
 
     #[test]
@@ -1469,15 +1742,26 @@ mod tests {
         let (dir, storage) = temp_storage("v3-end");
         let end = NOW + 3_600;
         let req = build_v3_req("short", 3.0, end, NOW, 60_000.0);
-        let err = evaluate_and_sign_dispute_locked(&sk, &req, 60_000.0, 0, NOW, &storage).unwrap_err();
-        assert!(err.to_string().contains("only the user may force an exit"), "unexpected err: {err}");
-        assert!(storage.get_dispute_lock(&req.vtxo_outpoint).is_none(), "a refusal locks nothing");
+        let err =
+            evaluate_and_sign_dispute_locked(&sk, &req, 60_000.0, 0, NOW, &storage).unwrap_err();
+        assert!(
+            err.to_string().contains("only the user may force an exit"),
+            "unexpected err: {err}"
+        );
+        assert!(
+            storage.get_dispute_lock(&req.vtxo_outpoint).is_none(),
+            "a refusal locks nothing"
+        );
 
         // the LP's signature is not the user's; consent for another coin is none for this one;
         // and the user's manifest signature, which the LP has, is no consent either
         let mut other = req.clone();
         other.vtxo_outpoint = format!("{}:0", "ab".repeat(32));
-        for sig in [consent(&req, &lp_sk()), consent(&other, &user_sk()), Some(req.user_manifest_sig_hex.clone())] {
+        for sig in [
+            consent(&req, &lp_sk()),
+            consent(&other, &user_sk()),
+            Some(req.user_manifest_sig_hex.clone()),
+        ] {
             let mut forged = req.clone();
             forged.user_exit_sig_hex = sig;
             assert!(evaluate_and_sign_dispute(&sk, &forged, 60_000.0, 0, NOW).is_err());
@@ -1531,7 +1815,10 @@ mod tests {
         let mut req = build_v3_req("short", 3.0, NOW + 86_400, NOW, 60_000.0);
         req.ends_at = NOW - 10;
         let err = evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, NOW).unwrap_err();
-        assert!(err.to_string().contains("manifest_sig verification failed"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("manifest_sig verification failed"),
+            "unexpected err: {err}"
+        );
         // nor can a v3 contract be passed off as v2
         let mut req = build_v3_req("short", 3.0, NOW + 86_400, NOW, 60_000.0);
         req.manifest_version = 2;
@@ -1552,8 +1839,14 @@ mod tests {
         req.manifest_version = 3;
         req.dispute_leaf_hashes_hex = vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)];
         req.ends_at = 1_795_086_400;
-        assert_eq!(hex::encode(compute_manifest_hash(&req)), "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281");
-        assert_eq!(hex::encode(exit_consent_hash(&req)), "587b9526d5c8b5642ea7784594565b74ce12a793747771d0e956c722af8941a9");
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&req)),
+            "6078b3619c7b26760c3d6b545af5d9d3586c8d1624d7402674d72f4e0cf6e281"
+        );
+        assert_eq!(
+            hex::encode(exit_consent_hash(&req)),
+            "587b9526d5c8b5642ea7784594565b74ce12a793747771d0e956c722af8941a9"
+        );
     }
 
     // ---- manifest v4: a party and k oracles, never the oracles alone ----
@@ -1569,7 +1862,9 @@ mod tests {
         let msg = Message::from_digest(dispute_sighash(req, &tx, leaf).unwrap());
         let secp = Secp256k1::new();
         let kp = Keypair::from_secret_key(&secp, sk);
-        req.party_sig_hex = Some(hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &kp).as_ref()));
+        req.party_sig_hex = Some(hex::encode(
+            secp.sign_schnorr_no_aux_rand(&msg, &kp).as_ref(),
+        ));
     }
 
     /// A v4 request through the leaf of `party` with this oracle (#3) and oracle #1.
@@ -1595,7 +1890,8 @@ mod tests {
         let end = NOW + 3_600;
         let good = build_v4_req(&user_sk(), end, NOW, 60_000.0);
         let refused = |req: &DisputeRequest, why: &str| {
-            let e = evaluate_and_sign_dispute_locked(&sk, req, 60_000.0, 0, NOW, &storage).unwrap_err();
+            let e =
+                evaluate_and_sign_dispute_locked(&sk, req, 60_000.0, 0, NOW, &storage).unwrap_err();
             assert!(format!("{e:#}").contains(why), "{e:#}");
             let e = is_first_signature(&sk, req, NOW, &storage).unwrap_err();
             assert!(format!("{e:#}").contains(why), "{e:#}");
@@ -1615,7 +1911,10 @@ mod tests {
         req = build_v4_req(&user_sk(), end, NOW - 60, 60_300.0);
         req.party_sig_hex = good.party_sig_hex.clone();
         refused(&req, "party_sig verification failed");
-        assert!(storage.get_dispute_lock(&good.vtxo_outpoint).is_none(), "a refusal locks nothing");
+        assert!(
+            storage.get_dispute_lock(&good.vtxo_outpoint).is_none(),
+            "a refusal locks nothing"
+        );
 
         let res = evaluate_and_sign_dispute_locked(&sk, &good, 60_000.0, 0, NOW, &storage).unwrap();
         let v: serde_json::Value = serde_json::from_str(&signature_record(&good, &res).1).unwrap();
@@ -1633,7 +1932,10 @@ mod tests {
         let end = NOW + 3_600;
         let req = build_v4_req(&lp_sk(), end, NOW, 60_000.0);
         let e = evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, NOW).unwrap_err();
-        assert!(e.to_string().contains("only the user may force an exit"), "{e}");
+        assert!(
+            e.to_string().contains("only the user may force an exit"),
+            "{e}"
+        );
         let req = build_v4_req(&lp_sk(), end, end, 60_000.0);
         evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, end).unwrap();
         // the user may still, too
@@ -1666,8 +1968,14 @@ mod tests {
         let mut or_leaf = csv_multisig_leaf(&[user, ks[0], ks[2]]).to_bytes();
         or_leaf.push(0x51);
         for (script, why) in [
-            (csv_multisig_leaf(&[ks[0], ks[2], ks[1]]), "neither the user's nor the LP's key"),
-            (csv_multisig_leaf(&[stranger, ks[0], ks[2]]), "neither the user's nor the LP's key"),
+            (
+                csv_multisig_leaf(&[ks[0], ks[2], ks[1]]),
+                "neither the user's nor the LP's key",
+            ),
+            (
+                csv_multisig_leaf(&[stranger, ks[0], ks[2]]),
+                "neither the user's nor the LP's key",
+            ),
             (csv_multisig_leaf(&[ks[2], user]), "not a v4 leaf"),
             (ScriptBuf::from_bytes(or_leaf), "not a v4 leaf"),
         ] {
@@ -1689,7 +1997,10 @@ mod tests {
         for v in [2, 3, 5] {
             let mut req = good.clone();
             req.manifest_version = v;
-            assert!(evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, NOW).is_err(), "v{v}");
+            assert!(
+                evaluate_and_sign_dispute(&sk, &req, 60_000.0, 0, NOW).is_err(),
+                "v{v}"
+            );
         }
         let mut req = good.clone();
         req.bounty_sats = 1_000;
@@ -1714,6 +2025,9 @@ mod tests {
         req.manifest_version = 4;
         req.dispute_leaf_hashes_hex = vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)];
         req.ends_at = 1_795_086_400;
-        assert_eq!(hex::encode(compute_manifest_hash(&req)), "f0ad3dc1ff9de0156c0ebe1b5610967fc5e2930c3563ecce34406b33743d01bf");
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&req)),
+            "f0ad3dc1ff9de0156c0ebe1b5610967fc5e2930c3563ecce34406b33743d01bf"
+        );
     }
 }
