@@ -38,7 +38,9 @@ pub struct Coin {
 /// The relative delay of a dispute leaf (`<csv> OP_CSV OP_DROP ...`), as a BIP-68 sequence.
 fn leaf_delay(script: &ScriptBuf) -> Result<u32> {
     let n = match script.instructions().next() {
-        Some(Ok(ins)) => ins.script_num().context("the dispute leaf does not start with a delay")?,
+        Some(Ok(ins)) => ins
+            .script_num()
+            .context("the dispute leaf does not start with a delay")?,
         _ => bail!("the dispute leaf does not start with a delay"),
     };
     let n = u32::try_from(n).context("delay out of range")?;
@@ -53,22 +55,36 @@ pub fn check_broadcastable(req: &DisputeRequest) -> Result<u32> {
     let tx: Transaction = deserialize(&raw).context("invalid dispute transaction")?;
     ensure!(tx.input.len() == 1, "dispute tx must have exactly 1 input");
     ensure!(tx.version == Version::TWO, "dispute tx must be version 2");
-    ensure!(tx.lock_time == LockTime::ZERO, "dispute tx must have no lock time");
-    let script = hex::decode(req.dispute_script_hex.trim()).context("invalid dispute_script_hex")?;
+    ensure!(
+        tx.lock_time == LockTime::ZERO,
+        "dispute tx must have no lock time"
+    );
+    let script =
+        hex::decode(req.dispute_script_hex.trim()).context("invalid dispute_script_hex")?;
     let delay = leaf_delay(&ScriptBuf::from_bytes(script))?;
     let sequence = tx.input[0].sequence.to_consensus_u32();
-    ensure!(sequence == delay, "dispute tx has sequence {sequence}, the leaf needs {delay}");
+    ensure!(
+        sequence == delay,
+        "dispute tx has sequence {sequence}, the leaf needs {delay}"
+    );
     ensure!(
         req.miner_fee_sats >= MIN_MINER_FEE_SATS,
         "miner_fee_sats {} is below the {MIN_MINER_FEE_SATS} a transaction needs to be relayed",
         req.miner_fee_sats
     );
     for (i, out) in tx.output.iter().enumerate() {
-        ensure!(out.value.to_sat() >= DUST_SATS, "output[{i}] is dust ({})", out.value);
+        ensure!(
+            out.value.to_sat() >= DUST_SATS,
+            "output[{i}] is dust ({})",
+            out.value
+        );
     }
     if let Some(bounty) = tx.output.get(2) {
         let s = &bounty.script_pubkey;
-        ensure!(s.is_p2tr() || s.is_p2wpkh() || s.is_p2wsh(), "output[2] is not a standard script");
+        ensure!(
+            s.is_p2tr() || s.is_p2wpkh() || s.is_p2wsh(),
+            "output[2] is not a standard script"
+        );
     }
     Ok(delay)
 }
@@ -86,7 +102,8 @@ pub fn check_coin(req: &DisputeRequest, coin: &Coin, delay: u32) -> Result<()> {
         req.total_collateral_sats
     );
     ensure!(
-        coin.pk_script_hex.eq_ignore_ascii_case(req.vtxo_pk_script_hex.trim()),
+        coin.pk_script_hex
+            .eq_ignore_ascii_case(req.vtxo_pk_script_hex.trim()),
         "the coin has another script than the manifest"
     );
     let amount = delay & 0xffff;
@@ -99,15 +116,74 @@ pub fn check_coin(req: &DisputeRequest, coin: &Coin, delay: u32) -> Result<()> {
         );
     } else {
         let confs = (coin.tip_height + 1).saturating_sub(height);
-        ensure!(confs >= amount, "the contract's delay has not passed: {confs} of {amount} blocks");
+        ensure!(
+            confs >= amount,
+            "the contract's delay has not passed: {confs} of {amount} blocks"
+        );
     }
     Ok(())
 }
 
-/// Reads the chain from esplora servers: the first in the list that answers.
+/// Reads the chain from esplora servers, and Arkade coins from Arkade's indexer: the first server in
+/// each list that answers.
 pub struct Chain {
     http: reqwest::Client,
     urls: Vec<String>,
+    ark_urls: Vec<String>,
+}
+
+/// An Arkade coin as the indexer shows it (`GET /v1/indexer/vtxos?outpoints=txid:vout`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkCoin {
+    /// A decimal string on the wire.
+    pub amount: serde_json::Value,
+    pub script: String,
+    #[serde(default)]
+    pub is_spent: bool,
+    #[serde(default)]
+    pub is_swept: bool,
+    #[serde(default)]
+    pub is_unrolled: bool,
+}
+
+#[derive(Deserialize)]
+struct ArkVtxos {
+    #[serde(default)]
+    vtxos: Vec<ArkCoin>,
+}
+
+/// `coin` is the Arkade coin of the manifest and can still be spent offchain. The first signature
+/// for a coin locks it, so a coin that cannot be spent this way would leave the onchain dispute
+/// blocked for nothing.
+pub fn check_ark_coin(req: &DisputeRequest, coin: &ArkCoin) -> Result<()> {
+    ensure!(!coin.is_spent, "the coin is already spent on Arkade");
+    ensure!(
+        !coin.is_swept,
+        "the coin was swept by Arkade; it can only be recovered"
+    );
+    ensure!(
+        !coin.is_unrolled,
+        "the coin is onchain; use an onchain dispute"
+    );
+    let amount = match &coin.amount {
+        serde_json::Value::String(s) => s.parse::<u64>().ok(),
+        v => v.as_u64(),
+    };
+    ensure!(
+        amount == Some(req.total_collateral_sats),
+        "the coin has {} sats, the manifest says {}",
+        coin.amount,
+        req.total_collateral_sats
+    );
+    // the indexer gives the script without the witness version and push, or the full scriptPubKey
+    let want = req.vtxo_pk_script_hex.trim().to_lowercase();
+    let got = coin.script.trim().to_lowercase();
+    ensure!(
+        got == want || format!("5120{got}") == want,
+        "the coin has another script than the manifest"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -137,13 +213,47 @@ struct EsploraBlock {
 }
 
 impl Chain {
-    pub fn new(http: reqwest::Client, urls: &[String]) -> Self {
-        let urls = urls
-            .iter()
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty())
-            .collect();
-        Self { http, urls }
+    pub fn new(http: reqwest::Client, urls: &[String], ark_urls: &[String]) -> Self {
+        let clean = |list: &[String]| -> Vec<String> {
+            list.iter()
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty())
+                .collect()
+        };
+        Self {
+            http,
+            urls: clean(urls),
+            ark_urls: clean(ark_urls),
+        }
+    }
+
+    /// `Ok(None)`: the indexer does not know the coin.
+    pub async fn ark_coin_at(&self, base: &str, op: &OutPoint) -> Result<Option<ArkCoin>> {
+        let res: ArkVtxos = self
+            .read(format!(
+                "{base}/v1/indexer/vtxos?outpoints={}:{}",
+                op.txid, op.vout
+            ))
+            .await?;
+        Ok(res.vtxos.into_iter().next())
+    }
+
+    /// Refuses unless the coin of an offchain (v5) dispute is an unspent Arkade coin with the
+    /// manifest's amount and script. Without any server configured nothing is looked up.
+    pub async fn check_ark(&self, req: &DisputeRequest) -> Result<()> {
+        if self.ark_urls.is_empty() {
+            return Ok(());
+        }
+        let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
+        let mut last = String::new();
+        for base in &self.ark_urls {
+            match self.ark_coin_at(base, &op).await {
+                Ok(Some(coin)) => return check_ark_coin(req, &coin),
+                Ok(None) => bail!("Arkade does not know the coin"),
+                Err(e) => last = format!("{e:#}"),
+            }
+        }
+        bail!("cannot check the coin on Arkade: {last}")
     }
 
     async fn get(&self, url: String) -> Result<reqwest::Response> {
@@ -164,10 +274,23 @@ impl Chain {
         let Some(out) = tx.vout.get(op.vout as usize) else {
             return Ok(None);
         };
-        let spend: EsploraOutspend = self.read(format!("{base}/tx/{}/outspend/{}", op.txid, op.vout)).await?;
-        let tip_hash = self.get(format!("{base}/blocks/tip/hash")).await?.error_for_status()?.text().await?;
-        let tip: EsploraBlock = self.read(format!("{base}/block/{}", tip_hash.trim())).await?;
-        let block = match (tx.status.confirmed, tx.status.block_height, tx.status.block_time) {
+        let spend: EsploraOutspend = self
+            .read(format!("{base}/tx/{}/outspend/{}", op.txid, op.vout))
+            .await?;
+        let tip_hash = self
+            .get(format!("{base}/blocks/tip/hash"))
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let tip: EsploraBlock = self
+            .read(format!("{base}/block/{}", tip_hash.trim()))
+            .await?;
+        let block = match (
+            tx.status.confirmed,
+            tx.status.block_height,
+            tx.status.block_time,
+        ) {
             (true, Some(h), Some(t)) => Some((h, t)),
             _ => None,
         };
@@ -193,7 +316,9 @@ impl Chain {
         for base in &self.urls {
             match self.coin_at(base, &op).await {
                 Ok(Some(coin)) => return check_coin(req, &coin, delay),
-                Ok(None) => bail!("the coin is not onchain yet; it must be exited from Arkade first"),
+                Ok(None) => {
+                    bail!("the coin is not onchain yet; it must be exited from Arkade first")
+                }
                 Err(e) => last = format!("{e:#}"),
             }
         }
@@ -222,7 +347,10 @@ mod tests {
                 witness: Witness::new(),
             }],
             output: (1..=3)
-                .map(|i| TxOut { value: Amount::from_sat(1_000), script_pubkey: p2tr(i) })
+                .map(|i| TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: p2tr(i),
+                })
                 .collect(),
         }
     }
@@ -269,12 +397,24 @@ mod tests {
             check_broadcastable(&req(&t))
         };
         refused(with(|t| t.version = Version::ONE), "version 2");
-        refused(with(|t| t.lock_time = LockTime::from_consensus(2_000_000_000)), "lock time");
-        refused(with(|t| t.input[0].sequence = Sequence::from_consensus(DELAY - 1)), "sequence");
-        refused(with(|t| t.input[0].sequence = Sequence::from_consensus(DELAY + 1)), "sequence");
+        refused(
+            with(|t| t.lock_time = LockTime::from_consensus(2_000_000_000)),
+            "lock time",
+        );
+        refused(
+            with(|t| t.input[0].sequence = Sequence::from_consensus(DELAY - 1)),
+            "sequence",
+        );
+        refused(
+            with(|t| t.input[0].sequence = Sequence::from_consensus(DELAY + 1)),
+            "sequence",
+        );
         refused(with(|t| t.input[0].sequence = Sequence::MAX), "sequence");
         refused(with(|t| t.output[2].value = Amount::from_sat(1)), "dust");
-        refused(with(|t| t.output[2].script_pubkey = ScriptBuf::from_bytes(vec![0x61; 40])), "standard");
+        refused(
+            with(|t| t.output[2].script_pubkey = ScriptBuf::from_bytes(vec![0x61; 40])),
+            "standard",
+        );
         let mut r = req(&tx());
         r.miner_fee_sats = 0;
         refused(check_broadcastable(&r), "relayed");
@@ -295,26 +435,41 @@ mod tests {
         refused(with(|c| c.block = None), "not confirmed");
         refused(with(|c| c.spent = true), "already spent");
         refused(with(|c| c.value_sats = 9_999), "9999");
-        refused(with(|c| c.pk_script_hex = "51200b".into()), "another script");
+        refused(
+            with(|c| c.pk_script_hex = "51200b".into()),
+            "another script",
+        );
         refused(with(|c| c.tip_mediantime -= 1), "delay has not passed");
     }
 
     #[test]
     fn a_delay_in_blocks_counts_confirmations() {
         let r = req(&tx());
-        let at = |tip| check_coin(&r, &Coin { tip_height: tip, ..coin() }, 10);
+        let at = |tip| {
+            check_coin(
+                &r,
+                &Coin {
+                    tip_height: tip,
+                    ..coin()
+                },
+                10,
+            )
+        };
         refused(at(108), "9 of 10");
         at(109).unwrap();
     }
 
     #[tokio::test]
     async fn refuses_when_no_server_answers() {
-        let chain = Chain::new(reqwest::Client::new(), &["http://127.0.0.1:9".into()]);
+        let chain = Chain::new(reqwest::Client::new(), &["http://127.0.0.1:9".into()], &[]);
         let mut r = req(&tx());
         r.vtxo_outpoint = format!("{}:0", "ab".repeat(32));
         refused(chain.check(&r).await, "cannot check");
         // no server configured: the operator chose not to check
-        Chain::new(reqwest::Client::new(), &[]).check(&r).await.unwrap();
+        Chain::new(reqwest::Client::new(), &[], &[])
+            .check(&r)
+            .await
+            .unwrap();
     }
 
     /// Against the real server: `cargo test -- --ignored`. The contract coin of the first forced
@@ -322,13 +477,53 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn reads_a_real_coin() {
-        let chain = Chain::new(reqwest::Client::new(), &[]);
+        let chain = Chain::new(reqwest::Client::new(), &[], &[]);
         let base = "https://mutinynet.com/api";
-        let op: OutPoint = std::env::var("NOSTRACLE_TEST_OUTPOINT").unwrap().parse().unwrap();
+        let op: OutPoint = std::env::var("NOSTRACLE_TEST_OUTPOINT")
+            .unwrap()
+            .parse()
+            .unwrap();
         let coin = chain.coin_at(base, &op).await.unwrap().expect("known");
-        assert!(coin.block.is_some() && coin.tip_mediantime > coin.block.unwrap().1, "{coin:?}");
+        assert!(
+            coin.block.is_some() && coin.tip_mediantime > coin.block.unwrap().1,
+            "{coin:?}"
+        );
         println!("{coin:?}");
-        let unknown = OutPoint { txid: "ab".repeat(32).parse().unwrap(), vout: 0 };
+        let unknown = OutPoint {
+            txid: "ab".repeat(32).parse().unwrap(),
+            vout: 0,
+        };
         assert_eq!(chain.coin_at(base, &unknown).await.unwrap(), None);
+    }
+
+    #[test]
+    fn ark_coin_must_be_live_whole_and_the_manifests() {
+        let mut r = req(&tx());
+        r.vtxo_pk_script_hex = format!("5120{}", "ab".repeat(32));
+        let coin = |amount: serde_json::Value, script: &str| ArkCoin {
+            amount,
+            script: script.into(),
+            is_spent: false,
+            is_swept: false,
+            is_unrolled: false,
+        };
+        let full = r.vtxo_pk_script_hex.clone();
+        check_ark_coin(&r, &coin("10000".into(), &full)).unwrap();
+        check_ark_coin(&r, &coin(10_000.into(), &"ab".repeat(32))).unwrap();
+        assert!(check_ark_coin(&r, &coin("9999".into(), &full)).is_err());
+        assert!(check_ark_coin(
+            &r,
+            &coin("10000".into(), &format!("5120{}", "cd".repeat(32)))
+        )
+        .is_err());
+        for flag in 0..3 {
+            let mut c = coin("10000".into(), &full);
+            match flag {
+                0 => c.is_spent = true,
+                1 => c.is_swept = true,
+                _ => c.is_unrolled = true,
+            }
+            assert!(check_ark_coin(&r, &c).is_err());
+        }
     }
 }

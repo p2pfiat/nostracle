@@ -63,6 +63,10 @@ pub struct Config {
     /// is onchain and spendable. Set these for your network; an empty list turns that check off.
     #[serde(default = "d_chain_urls")]
     pub chain_urls: Vec<String>,
+    /// Arkade servers (their indexer; the first that answers is used). An offchain (v5) dispute is
+    /// signed only for a coin Arkade holds unspent. An empty list turns that check off.
+    #[serde(default = "d_ark_urls")]
+    pub ark_urls: Vec<String>,
     /// Optional kind-1 social feed posts of attested prices (BTC/USD, USD/BTC, ...).
     #[serde(default)]
     pub social_feed: SocialFeed,
@@ -128,11 +132,16 @@ impl Default for NostrFeeds {
     fn default() -> Self {
         Self {
             enabled: true,
-            delphi_pubkey: "bc94c9ed60c870e0b826bd4adf839f667404d5a5e3d852c2e0ff05c7609e9be0".into(),
+            delphi_pubkey: "bc94c9ed60c870e0b826bd4adf839f667404d5a5e3d852c2e0ff05c7609e9be0"
+                .into(),
             delphi_relay: "wss://rof.illuminodes.com".into(),
             delphi_max_age_secs: 3 * 3600,
-            pricestr_pubkey: "c6326ba648f2645f419a63e03c525b3547688a3aadab82c9678c18258eb71239".into(),
-            pricestr_relays: vec!["wss://relay.damus.io".into(), "wss://relay.primal.net".into()],
+            pricestr_pubkey: "c6326ba648f2645f419a63e03c525b3547688a3aadab82c9678c18258eb71239"
+                .into(),
+            pricestr_relays: vec![
+                "wss://relay.damus.io".into(),
+                "wss://relay.primal.net".into(),
+            ],
             pricestr_max_age_secs: 120,
             orderbook_enabled: false,
             orderbook_relays: vec![
@@ -191,6 +200,9 @@ pub struct Profile {
 fn d_chain_urls() -> Vec<String> {
     vec!["https://mutinynet.com/api".into()]
 }
+fn d_ark_urls() -> Vec<String> {
+    vec!["https://mutinynet.arkade.sh".into()]
+}
 fn d_key_file() -> PathBuf {
     "data/oracle.key".into()
 }
@@ -225,9 +237,15 @@ fn d_pairs() -> Vec<Fiat> {
 fn d_series() -> Vec<Series> {
     vec![
         // short-term: hourly, 2 days ahead
-        Series { interval_secs: 3600, horizon_secs: 2 * 86400 },
+        Series {
+            interval_secs: 3600,
+            horizon_secs: 2 * 86400,
+        },
         // contract maturities: daily 00:00 UTC, 90 days ahead
-        Series { interval_secs: 86400, horizon_secs: 90 * 86400 },
+        Series {
+            interval_secs: 86400,
+            horizon_secs: 90 * 86400,
+        },
     ]
 }
 fn d_digits() -> u16 {
@@ -270,9 +288,15 @@ impl Config {
         anyhow::ensure!(!self.series.is_empty(), "at least one [[series]] required");
         for s in &self.series {
             anyhow::ensure!(s.interval_secs >= 60, "series interval_secs must be >= 60");
-            anyhow::ensure!(s.horizon_secs >= s.interval_secs, "series horizon < interval");
+            anyhow::ensure!(
+                s.horizon_secs >= s.interval_secs,
+                "series horizon < interval"
+            );
         }
-        anyhow::ensure!(self.num_digits > 0 && self.num_digits <= 32, "num_digits out of range");
+        anyhow::ensure!(
+            self.num_digits > 0 && self.num_digits <= 32,
+            "num_digits out of range"
+        );
         anyhow::ensure!(self.min_agreeing >= 1, "min_agreeing must be >= 1");
         anyhow::ensure!(
             self.min_agreeing <= self.min_sources,
@@ -285,7 +309,10 @@ impl Config {
             _ => 0,
         };
         for &fiat in &self.pairs {
-            let sources = crate::price::ALL_SOURCES.iter().filter(|s| s.supports(fiat)).count();
+            let sources = crate::price::ALL_SOURCES
+                .iter()
+                .filter(|s| s.supports(fiat))
+                .count();
             let available = sources + nostr;
             anyhow::ensure!(
                 self.min_sources <= available,
