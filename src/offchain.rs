@@ -40,6 +40,9 @@ const P2A_SCRIPT: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
 const NUMS_INTERNAL_KEY_HEX: &str =
     "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
+/// The keys of an offchain dispute leaf, in script order: (party, oracles, server).
+pub type ArkLeafKeys = ([u8; 32], Vec<[u8; 32]>, [u8; 32]);
+
 pub fn is_ark(req: &DisputeRequest) -> bool {
     req.dispute_mode.trim().eq_ignore_ascii_case(ARK_MODE)
 }
@@ -60,8 +63,8 @@ fn push_key(ins: &Instruction) -> Option<[u8; 32]> {
 
 /// The keys of an offchain dispute leaf, which must be exactly
 /// `<party> CHECKSIGVERIFY (<oracle> CHECKSIGVERIFY)+ <server> CHECKSIG`: no delay, at least two
-/// oracles. Returns (party, oracles, server).
-pub fn ark_leaf_keys(script: &ScriptBuf) -> Result<([u8; 32], Vec<[u8; 32]>, [u8; 32])> {
+/// oracles.
+pub fn ark_leaf_keys(script: &ScriptBuf) -> Result<ArkLeafKeys> {
     let ins = instructions(script)?;
     let not_ark = || anyhow::anyhow!("dispute leaf is not a v5 offchain leaf");
     ensure!(ins.len() >= 8 && ins.len() % 2 == 0, not_ark());
@@ -589,7 +592,7 @@ mod tests {
         // money left over (a fee or a hidden output)
         let e = refused(|r| {
             r.raw_tx_hex = edit_tx(&r.raw_tx_hex, |tx| {
-                tx.output[1].value = tx.output[1].value - Amount::from_sat(1000)
+                tx.output[1].value -= Amount::from_sat(1000)
             })
         });
         assert!(e.contains("add up"), "{e}");
@@ -664,8 +667,8 @@ mod tests {
         // a different offchain payout for the coin: refused
         let mut other = request();
         other.raw_tx_hex = edit_tx(&other.raw_tx_hex, |tx| {
-            tx.output[0].value = tx.output[0].value + Amount::from_sat(10);
-            tx.output[1].value = tx.output[1].value - Amount::from_sat(10);
+            tx.output[0].value += Amount::from_sat(10);
+            tx.output[1].value -= Amount::from_sat(10);
         });
         sign_as_party(&mut other);
         // (unlocked, this one would be signed: only the lock stops it)
