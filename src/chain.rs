@@ -147,6 +147,32 @@ pub struct ArkCoin {
     pub is_unrolled: bool,
 }
 
+/// What an Arkade server publishes about itself (`GET /v1/info`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkInfo {
+    /// Compressed key (66 hex chars) that co-signs every offchain step.
+    pub signer_pubkey: String,
+    /// The leaf of every checkpoint output: `<delay> CSV DROP <forfeit key> CHECKSIG`.
+    pub checkpoint_tapscript: String,
+}
+
+/// The dispute is about the manifest's Arkade server, and its checkpoint leaf is that server's own.
+/// The leaf holds the server's forfeit key, which differs from the key that signs.
+pub fn check_ark_info(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
+    let signer = info.signer_pubkey.trim().to_lowercase();
+    let xonly = if signer.len() == 66 { &signer[2..] } else { signer.as_str() };
+    ensure!(
+        xonly == req.ark_server_pubkey_hex.trim().to_lowercase(),
+        "this Arkade server is not the manifest's"
+    );
+    ensure!(
+        info.checkpoint_tapscript.trim().eq_ignore_ascii_case(req.checkpoint_tapscript_hex.trim()),
+        "the checkpoint leaf is not the one this Arkade server uses"
+    );
+    Ok(())
+}
+
 #[derive(Deserialize)]
 struct ArkVtxos {
     #[serde(default)]
@@ -247,6 +273,13 @@ impl Chain {
         let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
         let mut last = String::new();
         for base in &self.ark_urls {
+            match self.read::<ArkInfo>(format!("{base}/v1/info")).await {
+                Ok(info) => check_ark_info(req, &info)?,
+                Err(e) => {
+                    last = format!("{e:#}");
+                    continue;
+                }
+            }
             match self.ark_coin_at(base, &op).await {
                 Ok(Some(coin)) => return check_ark_coin(req, &coin),
                 Ok(None) => bail!("Arkade does not know the coin"),
@@ -494,6 +527,26 @@ mod tests {
             vout: 0,
         };
         assert_eq!(chain.coin_at(base, &unknown).await.unwrap(), None);
+    }
+
+    #[test]
+    fn the_checkpoint_leaf_must_be_the_servers_own() {
+        // Arkade Mutinynet, read on 5 December 2026: the checkpoint holds the forfeit key
+        let info = ArkInfo {
+            signer_pubkey: "03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a".into(),
+            checkpoint_tapscript:
+                "03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac".into(),
+        };
+        let mut r = req(&tx());
+        r.ark_server_pubkey_hex = info.signer_pubkey[2..].to_uppercase();
+        r.checkpoint_tapscript_hex = info.checkpoint_tapscript.clone();
+        check_ark_info(&r, &info).unwrap();
+        let mut other = r.clone();
+        other.checkpoint_tapscript_hex = other.checkpoint_tapscript_hex.replace("dfcaec", "dfcaed");
+        assert!(format!("{:#}", check_ark_info(&other, &info).unwrap_err()).contains("checkpoint leaf"));
+        other = r.clone();
+        other.ark_server_pubkey_hex = "ab".repeat(32);
+        assert!(format!("{:#}", check_ark_info(&other, &info).unwrap_err()).contains("not the manifest's"));
     }
 
     #[test]

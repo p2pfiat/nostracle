@@ -89,7 +89,7 @@ pub fn ark_leaf_keys(script: &ScriptBuf) -> Result<ArkLeafKeys> {
 
 /// The server key of Arkade's checkpoint leaf, which must be exactly
 /// `<delay> CSV DROP <server> CHECKSIG` with an enabled relative delay.
-fn checkpoint_leaf_server(script: &ScriptBuf) -> Result<[u8; 32]> {
+fn checkpoint_leaf_key(script: &ScriptBuf) -> Result<[u8; 32]> {
     let ins = instructions(script)?;
     let not_ck =
         || anyhow::anyhow!("checkpoint_tapscript_hex is not `<delay> CSV DROP <server> CHECKSIG`");
@@ -227,12 +227,11 @@ pub fn check_ark_dispute(
         );
     }
 
-    // the checkpoint: the contract coin, whole, to Arkade's checkpoint output of these two leaves
+    // the checkpoint: the contract coin, whole, to Arkade's checkpoint output of these two leaves.
+    // Arkade's checkpoint leaf holds its forfeit key, not the key that signs: that it is Arkade's own
+    // leaf is checked against what Arkade publishes (`chain::check_ark_info`) before a first signature.
     let ck_leaf = hex_script("checkpoint_tapscript_hex", &req.checkpoint_tapscript_hex)?;
-    ensure!(
-        checkpoint_leaf_server(&ck_leaf)? == server,
-        "the checkpoint leaf belongs to another server than the manifest's"
-    );
+    checkpoint_leaf_key(&ck_leaf)?;
     let ck = parse_tx("raw_ck_tx_hex", &req.raw_ck_tx_hex)?;
     ensure!(ck.version == Version(3), "the checkpoint must be version 3");
     ensure!(
@@ -581,11 +580,14 @@ mod tests {
             })
         });
         assert!(e.contains("not Arkade's checkpoint"), "{e}");
-        // a checkpoint leaf of another server
+        // another checkpoint leaf: the output is then not the one the checkpoint pays
         let e = refused(|r| {
             r.checkpoint_tapscript_hex = r.checkpoint_tapscript_hex.replace("9ac20335", "9ac20336")
         });
         assert!(e.contains("checkpoint"), "{e}");
+        // not a checkpoint leaf at all
+        let e = refused(|r| r.checkpoint_tapscript_hex = "51".into());
+        assert!(e.contains("is not `<delay> CSV DROP"), "{e}");
         // the Ark transaction pays the LP's share to the user
         let e = refused(|r| r.raw_tx_hex = edit_tx(&r.raw_tx_hex, |tx| tx.output.swap(0, 1)));
         assert!(e.contains("output[0]"), "{e}");
