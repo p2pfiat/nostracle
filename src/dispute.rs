@@ -197,7 +197,13 @@ pub struct DisputeRequest {
     /// v6 Blind Oracles: Phase-2 signed `kind: 88` + `kind: 89` slot attestation proofs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slot_attestations: Vec<crate::blind::SlotAttestationProof>,
+    /// v6 Blind Oracles: optional early forced-exit fee (0..=100 bps of notional) before `ends_at`.
+    #[serde(default)]
+    pub early_exit_fee_bps: u16,
 }
+
+/// Hard cap on optional manifest-committed early forced-exit fee (1.00% of notional).
+pub const MAX_EARLY_EXIT_FEE_BPS: u16 = 100;
 
 fn default_side() -> String {
     "short".to_string()
@@ -303,10 +309,11 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     }
     if req.manifest_version >= 6 {
         canonical.push_str(&format!(
-            "|{}|{}|{}",
+            "|{}|{}|{}|{}",
             req.slot_interval_secs,
             req.oracle_quorum_threshold,
             canonical_oracle_pubkeys(req),
+            req.early_exit_fee_bps,
         ));
     }
     tagged_hash(tag, canonical.as_bytes())
@@ -323,6 +330,12 @@ pub(crate) fn verify_v6_manifest_fields(
     ensure!(
         req.slot_interval_secs >= 60,
         "v6 manifest requires slot_interval_secs >= 60"
+    );
+    ensure!(
+        req.early_exit_fee_bps <= MAX_EARLY_EXIT_FEE_BPS,
+        "v6 manifest early_exit_fee_bps {} exceeds cap {}",
+        req.early_exit_fee_bps,
+        MAX_EARLY_EXIT_FEE_BPS
     );
     ensure!(
         req.oracle_quorum_threshold >= 2,
@@ -678,13 +691,19 @@ pub fn compute_dispute_payouts(
     let elapsed_secs = until.saturating_sub(req.opened_at) as f64;
     let accrued_fiat =
         req.notional_fiat * (req.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
+    let early_exit_fee_fiat =
+        if req.manifest_version >= 6 && req.early_exit_fee_bps > 0 && req.dispute_timestamp < req.ends_at {
+            req.notional_fiat * (f64::from(req.early_exit_fee_bps) / 10_000.0)
+        } else {
+            0.0
+        };
 
     let (user_sats, lp_sats) = if req.side.eq_ignore_ascii_case("long") {
-        let lp_target = (req.notional_fiat - accrued_fiat).max(0.01);
+        let lp_target = (req.notional_fiat - accrued_fiat - early_exit_fee_fiat).max(0.01);
         let lp = compute_fiat_payout_sats(lp_target, live_spot_price, distributable);
         (distributable - lp, lp)
     } else {
-        let user_target = (req.notional_fiat + accrued_fiat).max(0.01);
+        let user_target = (req.notional_fiat + accrued_fiat - early_exit_fee_fiat).max(0.01);
         let user = compute_fiat_payout_sats(user_target, live_spot_price, distributable);
         (user, distributable - user)
     };
@@ -1239,6 +1258,7 @@ mod tests {
             oracle_pubkeys_hex: Vec::new(),
             target_slot_epoch: 0,
             slot_attestations: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         sign_manifest(&mut req);
         let (u_sats, l_sats, _) = compute_dispute_payouts(&req, live_spot).unwrap();

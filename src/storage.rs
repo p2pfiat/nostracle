@@ -235,6 +235,19 @@ impl FileStorage {
         Ok(lock)
     }
 
+    /// Replace an expired, abandoned (< k oracles, no Phase-2 DisputeLock) exit lock.
+    pub fn replace_exit_lock(
+        &self,
+        vtxo_outpoint: &str,
+        lock: ExitRequestLock,
+    ) -> Result<ExitRequestLock> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        st.exit_locks.insert(key, lock.clone());
+        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(lock)
+    }
+
     pub fn is_missed(&self, event_id: &str) -> bool {
         self.state.lock().unwrap().missed.contains(event_id)
     }

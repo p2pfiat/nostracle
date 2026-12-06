@@ -93,6 +93,8 @@ pub struct ExitRequest {
     pub exit_request_sig_hex: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dispute_mode: String,
+    #[serde(default)]
+    pub early_exit_fee_bps: u16,
 }
 
 fn default_side() -> String {
@@ -227,6 +229,7 @@ pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
         oracle_pubkeys_hex: req.oracle_pubkeys_hex.clone(),
         target_slot_epoch: 0,
         slot_attestations: Vec::new(),
+        early_exit_fee_bps: req.early_exit_fee_bps,
     }
 }
 
@@ -238,6 +241,27 @@ pub fn evaluate_and_lock_exit_request(
     now: u64,
     ark_expires_at: Option<u64>,
     storage: &FileStorage,
+) -> Result<ExitRequestLock> {
+    evaluate_and_lock_exit_request_with_peer_state(
+        oracle_sk,
+        req,
+        now,
+        ark_expires_at,
+        storage,
+        None,
+    )
+}
+
+/// Same as `evaluate_and_lock_exit_request`, additionally allowing the counterparty to replace an
+/// expired, abandoned sub-quorum lock (`< k` peer oracles locked it and no Phase-2 signature was
+/// ever issued) when `existing_lock_quorum_reached == Some(false)`.
+pub fn evaluate_and_lock_exit_request_with_peer_state(
+    oracle_sk: &SecretKey,
+    req: &ExitRequest,
+    now: u64,
+    ark_expires_at: Option<u64>,
+    storage: &FileStorage,
+    existing_lock_quorum_reached: Option<bool>,
 ) -> Result<ExitRequestLock> {
     ensure!(
         req.manifest_version == 6,
@@ -291,19 +315,31 @@ pub fn evaluate_and_lock_exit_request(
         .context("exit_request_sig verification failed")?;
 
     // Check existing lock first so idempotent retries succeed even once `target_slot_epoch` passes.
+    // A counterparty may replace the lock ONLY when an expired lock was never joined by a k-quorum
+    // (`existing_lock_quorum_reached == Some(false)`) and no Phase-2 DisputeLock exists.
+    let mut replacing_abandoned = false;
     if let Some(existing) = storage.get_exit_lock(&req.vtxo_outpoint) {
+        if existing.target_slot_epoch == req.target_slot_epoch
+            && existing.manifest_hash_hex == hex::encode(manifest_hash)
+        {
+            return Ok(existing);
+        }
+        let can_replace = existing_lock_quorum_reached == Some(false)
+            && requester != existing.requester_pubkey_hex
+            && storage.get_dispute_lock(&req.vtxo_outpoint).is_none()
+            && req.slot_interval_secs > 0
+            && now >= existing.target_slot_epoch.saturating_add(req.slot_interval_secs);
         ensure!(
-            existing.target_slot_epoch == req.target_slot_epoch
-                && existing.manifest_hash_hex == hex::encode(manifest_hash),
+            can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
             req.vtxo_outpoint,
             existing.target_slot_epoch,
             req.target_slot_epoch
         );
-        return Ok(existing);
+        replacing_abandoned = true;
     }
 
-    // Slot timing rules for a brand-new exit request.
+    // Slot timing rules for a brand-new (or replacement) exit request.
     ensure!(
         req.slot_interval_secs > 0 && req.target_slot_epoch.is_multiple_of(req.slot_interval_secs),
         "target_slot_epoch {} is not aligned to slot_interval_secs {}",
@@ -335,7 +371,11 @@ pub fn evaluate_and_lock_exit_request(
         locked_at: now,
         dispute_mode: req.dispute_mode.trim().to_lowercase(),
     };
-    storage.record_exit_lock(&req.vtxo_outpoint, lock)
+    if replacing_abandoned {
+        storage.replace_exit_lock(&req.vtxo_outpoint, lock)
+    } else {
+        storage.record_exit_lock(&req.vtxo_outpoint, lock)
+    }
 }
 
 /// Verify Nostr `kind: 88` + `kind: 89` attestation proofs for `slot_epoch`, enforce anti-omission
@@ -580,6 +620,7 @@ mod tests {
             target_slot_epoch,
             exit_request_sig_hex: String::new(),
             dispute_mode: String::new(),
+            early_exit_fee_bps: 0,
         };
         let view = manifest_view(&req);
         let mhash = compute_manifest_hash(&view);
@@ -672,11 +713,12 @@ mod tests {
             oracle_pubkeys_hex: vec!["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)],
             target_slot_epoch: 0,
             slot_attestations: Vec::new(),
+            early_exit_fee_bps: 0,
         };
         let digest = hex::encode(compute_manifest_hash_v6_fields(&m));
         assert_eq!(
             digest,
-            "cc85360c5b74f92a0c837a8490d4743522839a8697533c6dacfe7d25a25339d8"
+            "0b7fbd001c22d348872c741cd5084a5f5d2438fd7a5cc377e7a30500a81a4e59"
         );
     }
 
@@ -845,7 +887,7 @@ mod tests {
             msg_type: "p2pfiat-rpc-req".into(),
             req_id: "r-v6".into(),
             method: "sign_dispute".into(),
-            params: lp_finish,
+            params: lp_finish.clone(),
         };
         let reply = dispute_rpc_reply_locked(&sk(0x21), &rpc, 0.0, 0, slot + 65, &storage2);
         assert!(
@@ -854,6 +896,63 @@ mod tests {
             reply.error
         );
         assert_eq!(reply.result.unwrap().live_spot_price, 60_050.0);
+
+        // 4. Optional early_exit_fee_bps: deducted before ends_at, zero at maturity, >100 bps refused.
+        let mut with_fee = lp_finish.clone();
+        with_fee.early_exit_fee_bps = 25;
+        with_fee.dispute_timestamp = slot;
+        let (u_fee, _, _) = crate::dispute::compute_dispute_payouts(&with_fee, 60_000.0).unwrap();
+        let (u_nofee, _, _) = crate::dispute::compute_dispute_payouts(&lp_finish, 60_000.0).unwrap();
+        assert!(u_fee < u_nofee, "early exit fee must reduce short target fiat before ends_at");
+        let mut at_end = with_fee.clone();
+        at_end.dispute_timestamp = ends_at;
+        let (u_end, _, accrued_end) = crate::dispute::compute_dispute_payouts(&at_end, 60_000.0).unwrap();
+        let expected_end = (((100.0 + accrued_end) / 60_000.0) * 1e8).round() as u64;
+        assert_eq!(u_end, expected_end);
+        let mut over_cap = with_fee;
+        over_cap.early_exit_fee_bps = 101;
+        assert!(verify_v6_manifest_fields(&over_cap, None).is_err());
+
+        // 5. Abandoned sub-quorum lock can be replaced by counterparty after expiry, never by requester or if quorum reached.
+        let (short_lock_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
+        let storage3 = FileStorage::open(dir.join("events3.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage3).unwrap();
+        let replace_now = ends_at; // expired old lock & LP allowed
+        let new_slot = ((replace_now / 600) + 1) * 600;
+        let (lp_replace, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, new_slot);
+        let (short_replace, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, new_slot);
+        // Same requester cannot replace own lock even when sub-quorum
+        assert!(evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &short_replace,
+            replace_now,
+            None,
+            &storage3,
+            Some(false)
+        )
+        .is_err());
+        // Counterparty cannot replace if quorum already reached
+        assert!(evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &lp_replace,
+            replace_now,
+            None,
+            &storage3,
+            Some(true)
+        )
+        .is_err());
+        // Counterparty CAN replace when confirmed sub-quorum after old slot expiry
+        let replaced = evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &lp_replace,
+            replace_now,
+            None,
+            &storage3,
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(replaced.target_slot_epoch, new_slot);
+        assert_eq!(replaced.requester_pubkey_hex, xhex(0x44));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
