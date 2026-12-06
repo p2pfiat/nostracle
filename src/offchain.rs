@@ -15,8 +15,8 @@
 //! the term on, and the party of the leaf signs both transactions first.
 
 use crate::dispute::{
-    check_dispute_leaf, compute_dispute_payouts, oracle_xonly, sign_sighash, DisputeRequest,
-    DisputeResponse, MAX_SPOT_DRIFT_RATIO, PAYOUT_TOLERANCE_SATS,
+    check_dispute_leaf, check_exact_payout, compute_dispute_payouts, oracle_xonly, sign_sighash,
+    DisputeRequest, DisputeResponse, MAX_SPOT_DRIFT_RATIO, PAYOUT_TOLERANCE_SATS,
 };
 use anyhow::{bail, ensure, Context, Result};
 use kormir::bitcoin::absolute::LockTime;
@@ -195,8 +195,8 @@ pub fn check_ark_dispute(
     now: u64,
 ) -> Result<ArkDispute> {
     ensure!(
-        req.manifest_version == 5,
-        "an offchain dispute needs a v5 manifest"
+        matches!(req.manifest_version, 5 | 6),
+        "an offchain dispute needs a v5 or v6 manifest"
     );
     ensure!(req.bounty_sats == 0, "an offchain dispute pays no bounty");
     ensure!(
@@ -213,7 +213,9 @@ pub fn check_ark_dispute(
         "the dispute leaf does not end with the manifest's Arkade server key"
     );
 
-    // who asks: the user at any time, the LP from the end of the term on (as v4)
+    // who asks:
+    // - v5: the user at any time, the LP from the end of the term on (as v4)
+    // - v6: Phase 1 ExitRequestLock already enforced side authorization; either party may finish
     let is = |key_hex: &str| key_hex.trim().eq_ignore_ascii_case(&hex::encode(party));
     if !is(&req.user_pubkey_hex) {
         ensure!(
@@ -221,7 +223,7 @@ pub fn check_ark_dispute(
             "dispute leaf holds neither the user's nor the LP's key"
         );
         ensure!(
-            now >= req.ends_at,
+            req.manifest_version >= 6 || now >= req.ends_at,
             "the term ends at {} (oracle time {now}); before that only the user may force an exit",
             req.ends_at
         );
@@ -406,7 +408,7 @@ fn sign_both(
     })
 }
 
-/// First signature: every check, the price included, then both signatures.
+/// First signature (v5): every check, the price included (±1% band), then both signatures.
 pub fn evaluate_and_sign(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
@@ -420,6 +422,35 @@ pub fn evaluate_and_sign(
         oracle_pubkey_hex: String::new(),
         currency: req.currency.to_uppercase(),
         live_spot_price,
+        user_payout_sats: d.user_sats,
+        lp_payout_sats: d.lp_sats,
+        bounty_sats: 0,
+        accrued_fiat,
+        sighash_hex: String::new(),
+        signature_hex: String::new(),
+        txid_hex: String::new(),
+        leaf_hash_hex: String::new(),
+        ark_signature_hex: String::new(),
+        ck_sighash_hex: String::new(),
+        ck_signature_hex: String::new(),
+    };
+    sign_both(oracle_sk, req, &d, base)
+}
+
+/// First signature (v6 Blind Oracle): exact slot price (±1 sat rounding, zero 1% band), then both sigs.
+pub fn evaluate_and_sign_exact(
+    oracle_sk: &SecretKey,
+    req: &DisputeRequest,
+    exact_spot_price: f64,
+    now: u64,
+) -> Result<DisputeResponse> {
+    let d = check_ark_dispute(req, &oracle_xonly(oracle_sk), now)?;
+    let accrued_fiat = check_exact_payout(req, d.user_sats, exact_spot_price)?;
+    let base = DisputeResponse {
+        contract_id: req.contract_id.clone(),
+        oracle_pubkey_hex: String::new(),
+        currency: req.currency.to_uppercase(),
+        live_spot_price: exact_spot_price,
         user_payout_sats: d.user_sats,
         lp_payout_sats: d.lp_sats,
         bounty_sats: 0,
