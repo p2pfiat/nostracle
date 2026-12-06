@@ -1,6 +1,7 @@
 //! The oracle service: announce upcoming price events, attest at maturity,
 //! publish both to nostr (draft DLC oracle NIP, kinds 88 / 89), rebroadcast, archive.
 
+use crate::blind;
 use crate::chain::Chain;
 use crate::config::Config;
 use crate::dispute;
@@ -96,6 +97,8 @@ pub struct Service {
     seen_dispute_wraps: RefCell<HashSet<EventId>>,
     /// Dispute signatures already made public, as `outpoint|leaf`.
     published_sigs: RefCell<HashSet<String>>,
+    /// Phase-1 exit requests already made public, as `outpoint|slot`.
+    published_exit_reqs: RefCell<HashSet<String>>,
     topup: RefCell<TopUp>,
     backfill: RefCell<Backfill>,
 }
@@ -170,6 +173,7 @@ impl Service {
             chain,
             http,
             published_sigs: RefCell::default(),
+            published_exit_reqs: RefCell::default(),
             nostr,
             zapper,
             last_zap_scan: Cell::new(0),
@@ -324,8 +328,14 @@ impl Service {
                 if let Some(client) = &self.nostr {
                     let mut cached_feeds = None;
                     let mut cached_spots = HashMap::new();
-                    self.handle_dispute_wrap(client, &event, t, &mut cached_feeds, &mut cached_spots)
-                        .await?;
+                    self.handle_dispute_wrap(
+                        client,
+                        &event,
+                        t,
+                        &mut cached_feeds,
+                        &mut cached_spots,
+                    )
+                    .await?;
                 }
             }
             Kind::ZapReceipt
@@ -946,7 +956,12 @@ impl Service {
         let Ok(unwrapped) = client.unwrap_gift_wrap(ev).await else {
             return Ok(());
         };
-        let Some(rpc) = dispute::parse_dispute_rpc(&unwrapped.rumor.content) else {
+        if let Some(exit_rpc) = blind::parse_exit_request_rpc(&unwrapped.rumor.content) {
+            return self
+                .handle_exit_request_wrap(client, unwrapped.sender, exit_rpc)
+                .await;
+        }
+        let Some(mut rpc) = dispute::parse_dispute_rpc(&unwrapped.rumor.content) else {
             return Ok(());
         };
         let min_fee_sats = self
@@ -972,48 +987,77 @@ impl Service {
         let reply = match fiat_opt {
             None => refuse(format!("unsupported currency {cur_code}")),
             Some(fiat) => {
-                if !cached_spots.contains_key(&cur_code) {
-                    if cached_feeds.is_none() {
-                        *cached_feeds = Some(feeds::fetch_feeds(&self.cfg.nostr_feeds, t).await);
-                    }
-                    let quotes = feeds::collect_quotes(
-                        &self.http,
-                        fiat,
-                        cached_feeds.as_ref().expect("just fetched"),
-                    )
-                    .await;
-                    let agg = price::aggregate(
-                        &quotes,
-                        self.cfg.min_sources,
-                        self.cfg.min_agreeing,
-                        self.cfg.max_deviation,
-                    )
-                    .map_err(|e| format!("{e:#}"));
-                    cached_spots.insert(cur_code.clone(), agg);
-                }
-                match cached_spots.get(&cur_code) {
-                    Some(Ok(live_spot)) => match self.check_onchain(&rpc.params).await {
+                if rpc.params.manifest_version >= 6 {
+                    // v6 Blind Oracles settle strictly at the locked slot's attested median;
+                    // supplement any omitted peer attestations directly from Nostr relays.
+                    rpc.params.slot_attestations =
+                        self.supplement_slot_attestations(client, &rpc.params).await;
+                    match self.check_onchain(&rpc.params).await {
                         Ok(()) => {
                             log::info!(
-                                "signing on-demand dispute {} ({cur_code} @ {live_spot:.2})",
-                                rpc.params.contract_id
+                                "signing v6 blind dispute {} ({cur_code} @ slot {})",
+                                rpc.params.contract_id,
+                                rpc.params.target_slot_epoch
                             );
                             dispute::dispute_rpc_reply_locked(
                                 &self.oracle_sk,
                                 &rpc,
-                                *live_spot,
+                                0.0,
                                 min_fee_sats,
                                 now(),
                                 &self.oracle.storage,
                             )
                         }
                         Err(e) => {
-                            log::info!("not signing {}: {e:#}", rpc.params.contract_id);
+                            log::info!("not signing v6 {}: {e:#}", rpc.params.contract_id);
                             refuse(format!("{e:#}"))
                         }
-                    },
-                    Some(Err(err)) => refuse(format!("price unavailable: {err}")),
-                    None => return Ok(()),
+                    }
+                } else {
+                    if !cached_spots.contains_key(&cur_code) {
+                        if cached_feeds.is_none() {
+                            *cached_feeds =
+                                Some(feeds::fetch_feeds(&self.cfg.nostr_feeds, t).await);
+                        }
+                        let quotes = feeds::collect_quotes(
+                            &self.http,
+                            fiat,
+                            cached_feeds.as_ref().expect("just fetched"),
+                        )
+                        .await;
+                        let agg = price::aggregate(
+                            &quotes,
+                            self.cfg.min_sources,
+                            self.cfg.min_agreeing,
+                            self.cfg.max_deviation,
+                        )
+                        .map_err(|e| format!("{e:#}"));
+                        cached_spots.insert(cur_code.clone(), agg);
+                    }
+                    match cached_spots.get(&cur_code) {
+                        Some(Ok(live_spot)) => match self.check_onchain(&rpc.params).await {
+                            Ok(()) => {
+                                log::info!(
+                                    "signing on-demand dispute {} ({cur_code} @ {live_spot:.2})",
+                                    rpc.params.contract_id
+                                );
+                                dispute::dispute_rpc_reply_locked(
+                                    &self.oracle_sk,
+                                    &rpc,
+                                    *live_spot,
+                                    min_fee_sats,
+                                    now(),
+                                    &self.oracle.storage,
+                                )
+                            }
+                            Err(e) => {
+                                log::info!("not signing {}: {e:#}", rpc.params.contract_id);
+                                refuse(format!("{e:#}"))
+                            }
+                        },
+                        Some(Err(err)) => refuse(format!("price unavailable: {err}")),
+                        None => return Ok(()),
+                    }
                 }
             }
         };
@@ -1069,6 +1113,252 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// Handle an incoming v6 `request_exit` NIP-17 RPC: verify coin state & side authorization,
+    /// lock `vtxo_outpoint -> target_slot_epoch`, reply privately, and publish `kind: 8882`.
+    async fn handle_exit_request_wrap(
+        &self,
+        client: &Client,
+        sender: PublicKey,
+        rpc: blind::ExitRequestRpcRequest,
+    ) -> Result<()> {
+        let cur_code = rpc.params.currency.to_uppercase();
+        let fiat_ok = self
+            .cfg
+            .pairs
+            .iter()
+            .any(|p| p.code().eq_ignore_ascii_case(&cur_code));
+        let refuse = |error: String| blind::ExitRequestRpcResponse {
+            msg_type: "p2pfiat-rpc-res".into(),
+            req_id: rpc.req_id.clone(),
+            ok: false,
+            result: None,
+            error: Some(error),
+        };
+        let reply = if !fiat_ok {
+            refuse(format!("unsupported currency {cur_code}"))
+        } else {
+            let view = blind::manifest_view(&rpc.params);
+            let existing = self.oracle.storage.get_exit_lock(&rpc.params.vtxo_outpoint);
+            let existing_quorum_reached = match existing.as_ref() {
+                Some(ex)
+                    if ex.target_slot_epoch != rpc.params.target_slot_epoch
+                        && !rpc
+                            .params
+                            .requester_pubkey_hex
+                            .trim()
+                            .eq_ignore_ascii_case(&ex.requester_pubkey_hex)
+                        && rpc.params.slot_interval_secs > 0
+                        && now()
+                            >= ex
+                                .target_slot_epoch
+                                .saturating_add(rpc.params.slot_interval_secs) =>
+                {
+                    self.count_peer_exit_locks(client, &rpc.params, ex.target_slot_epoch)
+                        .await
+                        .map(|n| n >= usize::from(rpc.params.oracle_quorum_threshold))
+                }
+                _ => None,
+            };
+            let coin_res = if existing.is_some() && existing_quorum_reached != Some(false) {
+                Ok(None)
+            } else if crate::offchain::is_ark(&view) {
+                self.chain.check_ark_expiry(&view).await
+            } else {
+                self.chain.check_l1_coin_exists(&view).await.map(|()| None)
+            };
+            match coin_res {
+                Ok(ark_exp) => match blind::evaluate_and_lock_exit_request_with_peer_state(
+                    &self.oracle_sk,
+                    &rpc.params,
+                    now(),
+                    ark_exp,
+                    &self.oracle.storage,
+                    existing_quorum_reached,
+                ) {
+                    Ok(lock) => blind::ExitRequestRpcResponse {
+                        msg_type: "p2pfiat-rpc-res".into(),
+                        req_id: rpc.req_id.clone(),
+                        ok: true,
+                        result: Some(lock),
+                        error: None,
+                    },
+                    Err(e) => refuse(format!("{e:#}")),
+                },
+                Err(e) => refuse(format!("{e:#}")),
+            }
+        };
+        let reply_json = serde_json::to_string(&reply).unwrap_or_default();
+        if let Err(e) = client.send_private_msg(sender, reply_json, []).await {
+            log::warn!("exit request reply to {}: {e:#}", sender);
+        }
+        if let Some(lock) = &reply.result {
+            self.publish_exit_request(client, &rpc.params, lock).await;
+        }
+        Ok(())
+    }
+
+    /// Count how many distinct quorum oracles published a valid `kind: 8882` lock for `locked_slot`.
+    async fn count_peer_exit_locks(
+        &self,
+        client: &Client,
+        req: &blind::ExitRequest,
+        locked_slot: u64,
+    ) -> Option<usize> {
+        let authors: Vec<PublicKey> = req
+            .oracle_pubkeys_hex
+            .iter()
+            .filter_map(|p| PublicKey::from_hex(p.trim()).ok())
+            .collect();
+        if authors.is_empty() {
+            return None;
+        }
+        let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+        let filter = Filter::new()
+            .kind(Kind::Custom(blind::KIND_EXIT_REQUEST))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::X), outpoint.clone())
+            .authors(authors)
+            .limit(25);
+        let events = client
+            .fetch_events(filter, Duration::from_secs(2))
+            .await
+            .ok()?;
+        let allowed: HashSet<String> = req
+            .oracle_pubkeys_hex
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+            .collect();
+        let mut confirmed = HashSet::new();
+        for ev in events.into_iter() {
+            if ev.verify().is_err() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.content) {
+                let op = v.get("vtxo_outpoint").and_then(|x| x.as_str()).unwrap_or("");
+                let slot = v.get("target_slot_epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+                let opk = ev.pubkey.to_hex().to_lowercase();
+                if op.trim().eq_ignore_ascii_case(&outpoint)
+                    && slot == locked_slot
+                    && allowed.contains(&opk)
+                {
+                    confirmed.insert(opk);
+                }
+            }
+        }
+        Some(confirmed.len())
+    }
+
+    /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
+    /// submitted fewer than `n` proofs (prevents selective omission after grace period).
+    async fn supplement_slot_attestations(
+        &self,
+        client: &Client,
+        req: &dispute::DisputeRequest,
+    ) -> Vec<blind::SlotAttestationProof> {
+        let mut proofs = req.slot_attestations.clone();
+        if req.target_slot_epoch == 0 || proofs.len() >= req.oracle_pubkeys_hex.len() {
+            return proofs;
+        }
+        let Some(fiat) = Fiat::from_code(req.currency.trim()) else {
+            return proofs;
+        };
+        let expected_event_id = format!("{}-{}", fiat.pair(), req.target_slot_epoch);
+        let mut present: HashSet<String> = HashSet::new();
+        for p in &proofs {
+            if let Ok(ann_ev) = Event::from_json(&p.announcement_event_json) {
+                if let Ok(ann) = nip88::verify_announcement(&ann_ev) {
+                    present.insert(hex::encode(ann.oracle_public_key.serialize()).to_lowercase());
+                }
+            }
+        }
+        let missing_pks: Vec<PublicKey> = req
+            .oracle_pubkeys_hex
+            .iter()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !present.contains(s))
+            .filter_map(|s| PublicKey::from_hex(&s).ok())
+            .collect();
+        if missing_pks.is_empty() {
+            return proofs;
+        }
+        let ann_filter = Filter::new()
+            .kind(Kind::Custom(nip88::KIND_ANNOUNCEMENT))
+            .authors(missing_pks)
+            .limit(100);
+        let Ok(ann_events) = client.fetch_events(ann_filter, Duration::from_secs(2)).await else {
+            return proofs;
+        };
+        let mut matched_anns: HashMap<EventId, (Event, kormir::OracleAnnouncement)> = HashMap::new();
+        for ev in ann_events.into_iter() {
+            if let Ok(ann) = nip88::verify_announcement(&ev) {
+                if ann.oracle_event.event_id == expected_event_id
+                    && ann.oracle_event.event_maturity_epoch as u64 == req.target_slot_epoch
+                {
+                    matched_anns.insert(ev.id, (ev, ann));
+                }
+            }
+        }
+        if matched_anns.is_empty() {
+            return proofs;
+        }
+        let att_filter = Filter::new()
+            .kind(Kind::Custom(nip88::KIND_ATTESTATION))
+            .events(matched_anns.keys().copied())
+            .limit(50);
+        let Ok(att_events) = client.fetch_events(att_filter, Duration::from_secs(2)).await else {
+            return proofs;
+        };
+        for att_ev in att_events.into_iter() {
+            for e_tag in nip88::tag_values(&att_ev, "e") {
+                let Some(id_hex) = e_tag.first() else {
+                    continue;
+                };
+                let Ok(ann_id) = EventId::from_hex(id_hex) else {
+                    continue;
+                };
+                let Some((ann_ev, ann)) = matched_anns.get(&ann_id) else {
+                    continue;
+                };
+                let opk = hex::encode(ann.oracle_public_key.serialize()).to_lowercase();
+                if present.contains(&opk) {
+                    continue;
+                }
+                if nip88::verify_attestation(&att_ev, ann_ev, ann).is_ok() {
+                    present.insert(opk);
+                    proofs.push(blind::SlotAttestationProof {
+                        announcement_event_json: ann_ev.as_json(),
+                        attestation_event_json: att_ev.as_json(),
+                    });
+                }
+            }
+        }
+        proofs
+    }
+
+    /// Make a Phase-1 exit request lock public on Nostr (`kind: 8882`, `#x: outpoint`).
+    async fn publish_exit_request(
+        &self,
+        client: &Client,
+        req: &blind::ExitRequest,
+        lock: &blind::ExitRequestLock,
+    ) {
+        let (outpoint, content) = blind::exit_request_record(req, lock);
+        let key = format!("{outpoint}|{}", lock.target_slot_epoch);
+        if self.published_exit_reqs.borrow().contains(&key) {
+            return;
+        }
+        let ev = EventBuilder::new(Kind::Custom(blind::KIND_EXIT_REQUEST), content)
+            .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
+            .sign_with_keys(&self.oracle.nostr_keys());
+        match ev {
+            Ok(ev) => {
+                if !self.send(client, &ev).await.is_empty() {
+                    self.published_exit_reqs.borrow_mut().insert(key);
+                }
+            }
+            Err(e) => log::warn!("exit request record: {e}"),
+        }
     }
 
     /// Make a dispute signature public, see `dispute::signature_record`.

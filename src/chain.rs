@@ -145,6 +145,23 @@ pub struct ArkCoin {
     pub is_swept: bool,
     #[serde(default)]
     pub is_unrolled: bool,
+    /// Unix epoch (seconds or ms, string or number) when Arkade batch expires.
+    #[serde(default)]
+    pub expires_at: Option<serde_json::Value>,
+}
+
+impl ArkCoin {
+    pub fn expires_at_secs(&self) -> Option<u64> {
+        let raw = match self.expires_at.as_ref()? {
+            serde_json::Value::String(s) => s.trim().parse::<u64>().ok()?,
+            v => v.as_u64()?,
+        };
+        if raw > 10_000_000_000 {
+            Some(raw / 1_000)
+        } else {
+            Some(raw)
+        }
+    }
 }
 
 /// What an Arkade server publishes about itself (`GET /v1/info`).
@@ -161,13 +178,19 @@ pub struct ArkInfo {
 /// The leaf holds the server's forfeit key, which differs from the key that signs.
 pub fn check_ark_info(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
     let signer = info.signer_pubkey.trim().to_lowercase();
-    let xonly = if signer.len() == 66 { &signer[2..] } else { signer.as_str() };
+    let xonly = if signer.len() == 66 {
+        &signer[2..]
+    } else {
+        signer.as_str()
+    };
     ensure!(
         xonly == req.ark_server_pubkey_hex.trim().to_lowercase(),
         "this Arkade server is not the manifest's"
     );
     ensure!(
-        info.checkpoint_tapscript.trim().eq_ignore_ascii_case(req.checkpoint_tapscript_hex.trim()),
+        info.checkpoint_tapscript
+            .trim()
+            .eq_ignore_ascii_case(req.checkpoint_tapscript_hex.trim()),
         "the checkpoint leaf is not the one this Arkade server uses"
     );
     Ok(())
@@ -264,11 +287,17 @@ impl Chain {
         Ok(res.vtxos.into_iter().next())
     }
 
-    /// Refuses unless the coin of an offchain (v5) dispute is an unspent Arkade coin with the
+    /// Refuses unless the coin of an offchain (v5/v6) dispute is an unspent Arkade coin with the
     /// manifest's amount and script. Without any server configured nothing is looked up.
     pub async fn check_ark(&self, req: &DisputeRequest) -> Result<()> {
+        let _ = self.check_ark_expiry(req).await?;
+        Ok(())
+    }
+
+    /// Same checks as `check_ark`, also returning the coin's `expires_at` unix seconds if reported.
+    pub async fn check_ark_expiry(&self, req: &DisputeRequest) -> Result<Option<u64>> {
         if self.ark_urls.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
         let mut last = String::new();
@@ -281,12 +310,53 @@ impl Chain {
                 }
             }
             match self.ark_coin_at(base, &op).await {
-                Ok(Some(coin)) => return check_ark_coin(req, &coin),
+                Ok(Some(coin)) => {
+                    check_ark_coin(req, &coin)?;
+                    return Ok(coin.expires_at_secs());
+                }
                 Ok(None) => bail!("Arkade does not know the coin"),
                 Err(e) => last = format!("{e:#}"),
             }
         }
         bail!("cannot check the coin on Arkade: {last}")
+    }
+
+    /// Phase-1 L1 coin existence check (no `raw_tx_hex` yet): verifies the coin is confirmed,
+    /// unspent, and matches the manifest's amount and script.
+    pub async fn check_l1_coin_exists(&self, req: &DisputeRequest) -> Result<()> {
+        if self.urls.is_empty() {
+            return Ok(());
+        }
+        let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
+        let mut last = String::new();
+        for base in &self.urls {
+            match self.coin_at(base, &op).await {
+                Ok(Some(coin)) => {
+                    ensure!(
+                        coin.block.is_some(),
+                        "the coin is not confirmed onchain yet"
+                    );
+                    ensure!(!coin.spent, "the coin is already spent onchain");
+                    ensure!(
+                        coin.value_sats == req.total_collateral_sats,
+                        "the coin has {} sats, the manifest says {}",
+                        coin.value_sats,
+                        req.total_collateral_sats
+                    );
+                    ensure!(
+                        coin.pk_script_hex
+                            .eq_ignore_ascii_case(req.vtxo_pk_script_hex.trim()),
+                        "the coin has another script than the manifest"
+                    );
+                    return Ok(());
+                }
+                Ok(None) => {
+                    bail!("the coin is not onchain yet; it must be exited from Arkade first")
+                }
+                Err(e) => last = format!("{e:#}"),
+            }
+        }
+        bail!("cannot check the coin onchain: {last}")
     }
 
     async fn get(&self, url: String) -> Result<reqwest::Response> {
@@ -533,9 +603,11 @@ mod tests {
     fn the_checkpoint_leaf_must_be_the_servers_own() {
         // Arkade Mutinynet, read on 5 December 2026: the checkpoint holds the forfeit key
         let info = ArkInfo {
-            signer_pubkey: "03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a".into(),
+            signer_pubkey: "03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a"
+                .into(),
             checkpoint_tapscript:
-                "03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac".into(),
+                "03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac"
+                    .into(),
         };
         let mut r = req(&tx());
         r.ark_server_pubkey_hex = info.signer_pubkey[2..].to_uppercase();
@@ -543,10 +615,13 @@ mod tests {
         check_ark_info(&r, &info).unwrap();
         let mut other = r.clone();
         other.checkpoint_tapscript_hex = other.checkpoint_tapscript_hex.replace("dfcaec", "dfcaed");
-        assert!(format!("{:#}", check_ark_info(&other, &info).unwrap_err()).contains("checkpoint leaf"));
+        assert!(
+            format!("{:#}", check_ark_info(&other, &info).unwrap_err()).contains("checkpoint leaf")
+        );
         other = r.clone();
         other.ark_server_pubkey_hex = "ab".repeat(32);
-        assert!(format!("{:#}", check_ark_info(&other, &info).unwrap_err()).contains("not the manifest's"));
+        assert!(format!("{:#}", check_ark_info(&other, &info).unwrap_err())
+            .contains("not the manifest's"));
     }
 
     #[test]
@@ -559,6 +634,7 @@ mod tests {
             is_spent: false,
             is_swept: false,
             is_unrolled: false,
+            expires_at: None,
         };
         let full = r.vtxo_pk_script_hex.clone();
         check_ark_coin(&r, &coin("10000".into(), &full)).unwrap();

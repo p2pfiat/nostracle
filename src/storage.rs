@@ -10,6 +10,7 @@
 //! Every mutation rewrites the whole file via write-to-temp + rename. Finished
 //! events are moved to an append-only archive so the live file stays small.
 
+use crate::blind::ExitRequestLock;
 use crate::dispute::DisputeResponse;
 use anyhow::{Context, Result};
 use kormir::error::Error as KError;
@@ -82,6 +83,9 @@ struct State {
     /// (prevents cherry-picking / free-option attacks across multiple timestamps or prices).
     #[serde(default)]
     dispute_locks: BTreeMap<String, DisputeResponse>,
+    /// Persistent Phase-1 Blind Oracle exit request locks per `vtxo_outpoint` (v6).
+    #[serde(default)]
+    exit_locks: BTreeMap<String, ExitRequestLock>,
 }
 
 pub struct FileStorage {
@@ -105,7 +109,10 @@ impl FileStorage {
             }
             State::default()
         };
-        Ok(Self { path, state: Mutex::new(state) })
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+        })
     }
 
     /// Create an empty database file; fails if one exists.
@@ -113,7 +120,8 @@ impl FileStorage {
         let path = path.as_ref();
         anyhow::ensure!(!path.exists(), "{path:?} already exists");
         let s = Self::open(path)?;
-        s.persist(&s.state.lock().unwrap()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        s.persist(&s.state.lock().unwrap())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(s)
     }
 
@@ -137,7 +145,13 @@ impl FileStorage {
     }
 
     pub fn list_events(&self) -> Vec<OracleEventData> {
-        self.state.lock().unwrap().events.values().cloned().collect()
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn next_nonce_index(&self) -> u32 {
@@ -145,7 +159,13 @@ impl FileStorage {
     }
 
     pub fn nostr_record(&self, event_id: &str) -> NostrRecord {
-        self.state.lock().unwrap().nostr.get(event_id).cloned().unwrap_or_default()
+        self.state
+            .lock()
+            .unwrap()
+            .nostr
+            .get(event_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn update_nostr(&self, event_id: &str, f: impl FnOnce(&mut NostrRecord)) -> Result<()> {
@@ -155,7 +175,13 @@ impl FileStorage {
     }
 
     pub fn last_social_post(&self, unit: &str) -> u64 {
-        self.state.lock().unwrap().last_social_post.get(unit).copied().unwrap_or(0)
+        self.state
+            .lock()
+            .unwrap()
+            .last_social_post
+            .get(unit)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn set_last_social_post(&self, unit: &str, t: u64) -> Result<()> {
@@ -187,6 +213,41 @@ impl FileStorage {
         Ok(resp)
     }
 
+    /// Look up any Phase-1 Blind Oracle exit lock for `vtxo_outpoint`.
+    pub fn get_exit_lock(&self, vtxo_outpoint: &str) -> Option<ExitRequestLock> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state.lock().unwrap().exit_locks.get(&key).cloned()
+    }
+
+    /// Atomically record the first Phase-1 Blind Oracle exit lock for `vtxo_outpoint`.
+    pub fn record_exit_lock(
+        &self,
+        vtxo_outpoint: &str,
+        lock: ExitRequestLock,
+    ) -> Result<ExitRequestLock> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.exit_locks.get(&key) {
+            return Ok(existing.clone());
+        }
+        st.exit_locks.insert(key, lock.clone());
+        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(lock)
+    }
+
+    /// Replace an expired, abandoned (< k oracles, no Phase-2 DisputeLock) exit lock.
+    pub fn replace_exit_lock(
+        &self,
+        vtxo_outpoint: &str,
+        lock: ExitRequestLock,
+    ) -> Result<ExitRequestLock> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        st.exit_locks.insert(key, lock.clone());
+        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(lock)
+    }
+
     pub fn is_missed(&self, event_id: &str) -> bool {
         self.state.lock().unwrap().missed.contains(event_id)
     }
@@ -204,17 +265,29 @@ impl FileStorage {
     }
 
     pub fn has_payment(&self, payment_hash: &str) -> bool {
-        self.state.lock().unwrap().payments.contains_key(payment_hash)
+        self.state
+            .lock()
+            .unwrap()
+            .payments
+            .contains_key(payment_hash)
     }
 
     pub fn insert_payment(&self, payment: Payment) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.payments.entry(payment.payment_hash.clone()).or_insert(payment);
+        st.payments
+            .entry(payment.payment_hash.clone())
+            .or_insert(payment);
         self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     pub fn payments(&self) -> Vec<Payment> {
-        self.state.lock().unwrap().payments.values().cloned().collect()
+        self.state
+            .lock()
+            .unwrap()
+            .payments
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub fn set_payment_status(&self, payment_hash: &str, status: PaymentStatus) -> Result<()> {
@@ -259,7 +332,11 @@ impl FileStorage {
             .append(true)
             .open(self.archive_path())?;
         for id in &old {
-            writeln!(f, "{}", serde_json::json!({ "payment": st.payments.get(id) }))?;
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({ "payment": st.payments.get(id) })
+            )?;
         }
         f.sync_all()?;
         for id in &old {

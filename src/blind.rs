@@ -1,0 +1,959 @@
+//! Blind Oracles (Contract Manifest v6): post-request slot pricing & side-based exit authorization.
+//!
+//! Eliminates band-edge gaming (E1), stale-price arbitrage (E2), and holding signed exits in a
+//! drawer (E3) while preserving the USD/EUR spending-wallet model:
+//! - **Short side** (`user` when `side == "short"`, `lp` when `side == "long"`) may initiate a
+//!   forced exit **at any time**, keeping pro-rata USD/EUR APR yield accrued up to `min(slot, ends_at)`.
+//! - **Long side** may initiate a forced exit only from `ends_at` onwards (`now >= ends_at`), or
+//!   earlier when Arkade coin expiry is `< 24 hours` away (`expires_at - now < 86_400`).
+//!
+//! Flow:
+//! 1. **Phase 1 (`request_exit` -> `ExitRequestLock` + `kind: 8882`):** Requester sends a signed
+//!    exit request naming a future slot `target_slot_epoch` (`slot_interval_secs`-aligned, >= `now + 30`).
+//!    Each oracle locks `vtxo_outpoint -> target_slot_epoch` atomically and publishes `kind: 8882`.
+//! 2. **Phase 2 (`sign_dispute` at `now >= target_slot_epoch`):** Either party may finish the exit
+//!    through its own Tapscript leaf using the deterministic quorum price `P_slot` computed from
+//!    verified `kind: 88` + `kind: 89` slot attestations (zero ±1% drift band; ±1 sat rounding).
+
+use crate::dispute::{
+    compute_manifest_hash_v6_fields, oracle_xonly, verify_v6_manifest_fields, DisputeRequest,
+};
+use crate::nip88;
+use crate::price::Fiat;
+use crate::social::decode_attested_price;
+use crate::storage::FileStorage;
+use anyhow::{ensure, Context, Result};
+use kormir::bitcoin::hashes::{sha256, Hash};
+use kormir::bitcoin::secp256k1::schnorr::Signature as SchnorrSig;
+use kormir::bitcoin::secp256k1::{Message, Secp256k1, SecretKey, XOnlyPublicKey};
+use nostr_sdk::prelude::{Event, JsonUtil};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+/// Nostr event kind for publicly recorded v6 exit requests (`#x: outpoint`).
+pub const KIND_EXIT_REQUEST: u16 = 8882;
+/// Tagged hash domain for Phase-1 exit request signatures.
+pub const EXIT_REQUEST_TAG_V6: &[u8] = b"p2pfiat/exit-request/v6";
+/// `target_slot_epoch` must be strictly in the future by at least this many seconds.
+pub const MIN_SLOT_LEAD_SECS: u64 = 30;
+/// `target_slot_epoch` cannot be scheduled further than `slot_interval_secs + MAX_SLOT_LEAD_BUFFER_SECS`.
+pub const MAX_SLOT_LEAD_BUFFER_SECS: u64 = 60;
+/// Grace period after `slot_epoch` during which all `n` oracle attestations are required before
+/// allowing a `k`-of-`n` subset (prevents an early requester from omitting a slightly slower oracle).
+pub const SLOT_GRACE_SECS: u64 = 60;
+/// When only 2 oracle attestations are available at a slot, they must agree within 1%.
+pub const TWO_ORACLE_MAX_SPREAD: f64 = 0.01;
+/// Long side may force an early exit if Arkade batch expiry is within 24 hours.
+pub const ARK_EXPIRY_GRACE_SECS: u64 = 86_400;
+
+/// Pair of raw Nostr JSON events (`kind: 88` announcement + `kind: 89` attestation) for one
+/// oracle at a given slot epoch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SlotAttestationProof {
+    pub announcement_event_json: String,
+    pub attestation_event_json: String,
+}
+
+/// Phase-1 NIP-17 RPC payload (`method: "request_exit"`) for a v6 Blind Oracle contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitRequest {
+    pub contract_id: String,
+    pub vtxo_outpoint: String,
+    pub currency: String,
+    #[serde(default = "default_side")]
+    pub side: String,
+    pub total_collateral_sats: u64,
+    pub notional_fiat: f64,
+    pub opened_at: u64,
+    pub funding_rate_bps_per_day: f64,
+    pub user_pubkey_hex: String,
+    pub lp_pubkey_hex: String,
+    pub user_manifest_sig_hex: String,
+    pub lp_manifest_sig_hex: String,
+    pub vtxo_pk_script_hex: String,
+    #[serde(default)]
+    pub dispute_script_hex: String,
+    pub user_payout_script_hex: String,
+    pub lp_payout_script_hex: String,
+    pub manifest_version: u8,
+    #[serde(default)]
+    pub dispute_leaf_hashes_hex: Vec<String>,
+    pub ends_at: u64,
+    #[serde(default)]
+    pub user_ark_script_hex: String,
+    #[serde(default)]
+    pub lp_ark_script_hex: String,
+    #[serde(default)]
+    pub ark_server_pubkey_hex: String,
+    pub slot_interval_secs: u64,
+    pub oracle_quorum_threshold: u8,
+    pub oracle_pubkeys_hex: Vec<String>,
+    pub requester_pubkey_hex: String,
+    pub target_slot_epoch: u64,
+    pub exit_request_sig_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dispute_mode: String,
+    #[serde(default)]
+    pub early_exit_fee_bps: u16,
+}
+
+fn default_side() -> String {
+    "short".to_string()
+}
+
+/// Persistent single-slot lock per `vtxo_outpoint` recorded during Phase 1.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitRequestLock {
+    pub contract_id: String,
+    pub vtxo_outpoint: String,
+    pub manifest_hash_hex: String,
+    pub oracle_pubkey_hex: String,
+    pub requester_pubkey_hex: String,
+    pub target_slot_epoch: u64,
+    pub exit_request_sig_hex: String,
+    pub locked_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dispute_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitRequestRpcRequest {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    #[serde(rename = "reqId")]
+    pub req_id: String,
+    pub method: String,
+    pub params: ExitRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitRequestRpcResponse {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    #[serde(rename = "reqId")]
+    pub req_id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ExitRequestLock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parse an incoming NIP-17 rumor JSON as a `request_exit` RPC call.
+pub fn parse_exit_request_rpc(content: &str) -> Option<ExitRequestRpcRequest> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    if v.get("type")?.as_str()? != "p2pfiat-rpc-req" {
+        return None;
+    }
+    if v.get("method")?.as_str()? != "request_exit" {
+        return None;
+    }
+    serde_json::from_value(v).ok()
+}
+
+/// Return `(short_pubkey_hex, long_pubkey_hex)` (lowercase) from `side`, `user_pubkey_hex`, `lp_pubkey_hex`.
+pub fn short_and_long_pubkeys(side: &str, user_pk: &str, lp_pk: &str) -> (String, String) {
+    let u = user_pk.trim().to_lowercase();
+    let l = lp_pk.trim().to_lowercase();
+    if side.trim().eq_ignore_ascii_case("long") {
+        // User is 2x Long, LP is Short
+        (l, u)
+    } else {
+        // User is Short (USD/EUR), LP is 2x Long
+        (u, l)
+    }
+}
+
+/// Deterministic BIP-340 tagged hash signed by the Phase-1 exit requester.
+pub fn compute_exit_request_hash(
+    manifest_hash: &[u8; 32],
+    requester_pubkey_hex: &str,
+    target_slot_epoch: u64,
+) -> [u8; 32] {
+    let msg = format!(
+        "{}|{}|{}",
+        hex::encode(manifest_hash),
+        requester_pubkey_hex.trim().to_lowercase(),
+        target_slot_epoch
+    );
+    let tag_hash = sha256::Hash::hash(EXIT_REQUEST_TAG_V6);
+    let mut preimage = Vec::with_capacity(64 + msg.len());
+    preimage.extend_from_slice(tag_hash.as_byte_array());
+    preimage.extend_from_slice(tag_hash.as_byte_array());
+    preimage.extend_from_slice(msg.as_bytes());
+    sha256::Hash::hash(&preimage).to_byte_array()
+}
+
+/// Convert `ExitRequest` to a dummy `DisputeRequest` view for shared manifest hashing & signature checks.
+pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
+    DisputeRequest {
+        contract_id: req.contract_id.clone(),
+        vtxo_outpoint: req.vtxo_outpoint.clone(),
+        currency: req.currency.clone(),
+        side: req.side.clone(),
+        total_collateral_sats: req.total_collateral_sats,
+        notional_fiat: req.notional_fiat,
+        opened_at: req.opened_at,
+        dispute_timestamp: req.opened_at,
+        funding_rate_bps_per_day: req.funding_rate_bps_per_day,
+        bounty_sats: 0,
+        miner_fee_sats: 0,
+        fee_paid_sats: 0,
+        user_pubkey_hex: req.user_pubkey_hex.clone(),
+        lp_pubkey_hex: req.lp_pubkey_hex.clone(),
+        user_manifest_sig_hex: req.user_manifest_sig_hex.clone(),
+        lp_manifest_sig_hex: req.lp_manifest_sig_hex.clone(),
+        raw_tx_hex: String::new(),
+        vtxo_pk_script_hex: req.vtxo_pk_script_hex.clone(),
+        dispute_script_hex: req.dispute_script_hex.clone(),
+        user_payout_script_hex: req.user_payout_script_hex.clone(),
+        lp_payout_script_hex: req.lp_payout_script_hex.clone(),
+        sighash_hex: None,
+        manifest_version: req.manifest_version,
+        dispute_leaf_hashes_hex: req.dispute_leaf_hashes_hex.clone(),
+        ends_at: req.ends_at,
+        user_exit_sig_hex: None,
+        party_sig_hex: None,
+        user_ark_script_hex: req.user_ark_script_hex.clone(),
+        lp_ark_script_hex: req.lp_ark_script_hex.clone(),
+        ark_server_pubkey_hex: req.ark_server_pubkey_hex.clone(),
+        dispute_mode: req.dispute_mode.clone(),
+        raw_ck_tx_hex: String::new(),
+        checkpoint_tapscript_hex: String::new(),
+        party_ark_sig_hex: None,
+        party_ck_sig_hex: None,
+        ark_sighash_hex: None,
+        ck_sighash_hex: None,
+        slot_interval_secs: req.slot_interval_secs,
+        oracle_quorum_threshold: req.oracle_quorum_threshold,
+        oracle_pubkeys_hex: req.oracle_pubkeys_hex.clone(),
+        target_slot_epoch: 0,
+        slot_attestations: Vec::new(),
+        early_exit_fee_bps: req.early_exit_fee_bps,
+    }
+}
+
+/// Validate Phase-1 exit authorization, slot timing, manifest & requester signatures, and record
+/// an atomic single-slot `ExitRequestLock` per `vtxo_outpoint`.
+pub fn evaluate_and_lock_exit_request(
+    oracle_sk: &SecretKey,
+    req: &ExitRequest,
+    now: u64,
+    ark_expires_at: Option<u64>,
+    storage: &FileStorage,
+) -> Result<ExitRequestLock> {
+    evaluate_and_lock_exit_request_with_peer_state(
+        oracle_sk,
+        req,
+        now,
+        ark_expires_at,
+        storage,
+        None,
+    )
+}
+
+/// Same as `evaluate_and_lock_exit_request`, additionally allowing the counterparty to replace an
+/// expired, abandoned sub-quorum lock (`< k` peer oracles locked it and no Phase-2 signature was
+/// ever issued) when `existing_lock_quorum_reached == Some(false)`.
+pub fn evaluate_and_lock_exit_request_with_peer_state(
+    oracle_sk: &SecretKey,
+    req: &ExitRequest,
+    now: u64,
+    ark_expires_at: Option<u64>,
+    storage: &FileStorage,
+    existing_lock_quorum_reached: Option<bool>,
+) -> Result<ExitRequestLock> {
+    ensure!(
+        req.manifest_version == 6,
+        "request_exit requires manifest_version 6 (got {})",
+        req.manifest_version
+    );
+    let view = manifest_view(req);
+    let own_xonly = oracle_xonly(oracle_sk);
+    let own_hex = hex::encode(own_xonly.serialize());
+    verify_v6_manifest_fields(&view, Some(&own_xonly))?;
+    crate::dispute::verify_manifest_signatures(&view)?;
+    ensure!(
+        req.ends_at >= req.opened_at,
+        "ends_at {} precedes opened_at {}",
+        req.ends_at,
+        req.opened_at
+    );
+
+    let manifest_hash = compute_manifest_hash_v6_fields(&view);
+    let requester = req.requester_pubkey_hex.trim().to_lowercase();
+    let (short_pk, long_pk) =
+        short_and_long_pubkeys(&req.side, &req.user_pubkey_hex, &req.lp_pubkey_hex);
+    ensure!(
+        requester == short_pk || requester == long_pk,
+        "requester_pubkey_hex is neither the short nor the long party"
+    );
+
+    // Side-based authorization:
+    // - Short side may exit at any time (USD/EUR spending wallet).
+    // - Long side may exit from `ends_at` onwards, or <24h before Ark expiry.
+    if requester == long_pk && now < req.ends_at {
+        let near_ark_expiry =
+            ark_expires_at.is_some_and(|exp| exp <= now.saturating_add(ARK_EXPIRY_GRACE_SECS));
+        ensure!(
+            near_ark_expiry,
+            "the term ends at {} (oracle time {now}); before that only the short side may request an exit",
+            req.ends_at
+        );
+    }
+
+    // Verify requester's BIP-340 signature over the exit request hash.
+    let req_pk_bytes = hex::decode(&requester).context("invalid requester_pubkey_hex")?;
+    let req_pk =
+        XOnlyPublicKey::from_slice(&req_pk_bytes).context("invalid requester x-only pubkey")?;
+    let req_sig_bytes =
+        hex::decode(req.exit_request_sig_hex.trim()).context("invalid exit_request_sig_hex")?;
+    let req_sig = SchnorrSig::from_slice(&req_sig_bytes).context("invalid exit_request_sig")?;
+    let exit_digest = compute_exit_request_hash(&manifest_hash, &requester, req.target_slot_epoch);
+    Secp256k1::verification_only()
+        .verify_schnorr(&req_sig, &Message::from_digest(exit_digest), &req_pk)
+        .context("exit_request_sig verification failed")?;
+
+    // Check existing lock first so idempotent retries succeed even once `target_slot_epoch` passes.
+    // A counterparty may replace the lock ONLY when an expired lock was never joined by a k-quorum
+    // (`existing_lock_quorum_reached == Some(false)`) and no Phase-2 DisputeLock exists.
+    let mut replacing_abandoned = false;
+    if let Some(existing) = storage.get_exit_lock(&req.vtxo_outpoint) {
+        if existing.target_slot_epoch == req.target_slot_epoch
+            && existing.manifest_hash_hex == hex::encode(manifest_hash)
+        {
+            return Ok(existing);
+        }
+        let can_replace = existing_lock_quorum_reached == Some(false)
+            && requester != existing.requester_pubkey_hex
+            && storage.get_dispute_lock(&req.vtxo_outpoint).is_none()
+            && req.slot_interval_secs > 0
+            && now >= existing.target_slot_epoch.saturating_add(req.slot_interval_secs);
+        ensure!(
+            can_replace,
+            "vtxo_outpoint {} already locked to exit slot {} (requested {})",
+            req.vtxo_outpoint,
+            existing.target_slot_epoch,
+            req.target_slot_epoch
+        );
+        replacing_abandoned = true;
+    }
+
+    // Slot timing rules for a brand-new (or replacement) exit request.
+    ensure!(
+        req.slot_interval_secs > 0 && req.target_slot_epoch.is_multiple_of(req.slot_interval_secs),
+        "target_slot_epoch {} is not aligned to slot_interval_secs {}",
+        req.target_slot_epoch,
+        req.slot_interval_secs
+    );
+    ensure!(
+        req.target_slot_epoch >= now.saturating_add(MIN_SLOT_LEAD_SECS),
+        "target_slot_epoch {} must be at least {MIN_SLOT_LEAD_SECS}s in the future (oracle time {now})",
+        req.target_slot_epoch
+    );
+    let max_slot = now
+        .saturating_add(req.slot_interval_secs)
+        .saturating_add(MAX_SLOT_LEAD_BUFFER_SECS);
+    ensure!(
+        req.target_slot_epoch <= max_slot,
+        "target_slot_epoch {} is too far in the future (max {max_slot} at oracle time {now})",
+        req.target_slot_epoch
+    );
+
+    let lock = ExitRequestLock {
+        contract_id: req.contract_id.clone(),
+        vtxo_outpoint: req.vtxo_outpoint.trim().to_lowercase(),
+        manifest_hash_hex: hex::encode(manifest_hash),
+        oracle_pubkey_hex: own_hex,
+        requester_pubkey_hex: requester,
+        target_slot_epoch: req.target_slot_epoch,
+        exit_request_sig_hex: req.exit_request_sig_hex.trim().to_lowercase(),
+        locked_at: now,
+        dispute_mode: req.dispute_mode.trim().to_lowercase(),
+    };
+    if replacing_abandoned {
+        storage.replace_exit_lock(&req.vtxo_outpoint, lock)
+    } else {
+        storage.record_exit_lock(&req.vtxo_outpoint, lock)
+    }
+}
+
+/// Verify Nostr `kind: 88` + `kind: 89` attestation proofs for `slot_epoch`, enforce anti-omission
+/// & quorum rules, and return the exact deterministic slot settlement price `P_slot`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_slot_median_price(
+    currency: &str,
+    slot_epoch: u64,
+    oracle_pubkeys_hex: &[String],
+    threshold: u8,
+    proofs: &[SlotAttestationProof],
+    own_pubkey_hex: &str,
+    own_attested_price: Option<u64>,
+    now: u64,
+) -> Result<f64> {
+    ensure!(
+        now >= slot_epoch,
+        "target slot {slot_epoch} has not matured yet (oracle time {now})"
+    );
+    let fiat = Fiat::from_code(currency.trim())
+        .with_context(|| format!("unsupported currency {currency}"))?;
+    let expected_event_id = format!("{}-{slot_epoch}", fiat.pair());
+    let quorum_set: HashSet<String> = oracle_pubkeys_hex
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .collect();
+    let total_oracles = quorum_set.len();
+    let k = usize::from(threshold);
+    ensure!(
+        k >= 2 && total_oracles >= k,
+        "invalid v6 quorum {k}/{total_oracles}"
+    );
+
+    let mut prices_by_oracle: BTreeMap<String, f64> = BTreeMap::new();
+    for proof in proofs {
+        let ann_ev = Event::from_json(&proof.announcement_event_json)
+            .context("invalid slot announcement_event_json")?;
+        let att_ev = Event::from_json(&proof.attestation_event_json)
+            .context("invalid slot attestation_event_json")?;
+        let ann =
+            nip88::verify_announcement(&ann_ev).context("invalid slot kind:88 announcement")?;
+        ensure!(
+            ann.oracle_event.event_id == expected_event_id,
+            "slot announcement event_id {} != expected {expected_event_id}",
+            ann.oracle_event.event_id
+        );
+        ensure!(
+            ann.oracle_event.event_maturity_epoch as u64 == slot_epoch,
+            "slot announcement maturity {} != {slot_epoch}",
+            ann.oracle_event.event_maturity_epoch
+        );
+        let (att, _signed_val) = nip88::verify_attestation(&att_ev, &ann_ev, &ann)
+            .context("invalid slot kind:89 attestation")?;
+        let oracle_hex = hex::encode(ann.oracle_public_key.serialize()).to_lowercase();
+        ensure!(
+            quorum_set.contains(&oracle_hex),
+            "slot attestation oracle {oracle_hex} is not in manifest oracle_pubkeys_hex"
+        );
+        let price_u64 = decode_attested_price(&att)?;
+        ensure!(price_u64 > 0, "attested slot price must be > 0");
+        ensure!(
+            prices_by_oracle
+                .insert(oracle_hex.clone(), price_u64 as f64)
+                .is_none(),
+            "duplicate slot attestation for oracle {oracle_hex}"
+        );
+    }
+
+    // Anti-omission rule 1: if this oracle itself attested the slot, it cannot be omitted.
+    let own_low = own_pubkey_hex.trim().to_lowercase();
+    if let Some(own_p) = own_attested_price {
+        let submitted = prices_by_oracle.get(&own_low).copied().with_context(|| {
+            format!("slot proof omits this oracle's own attestation for {expected_event_id}")
+        })?;
+        ensure!(
+            (submitted - own_p as f64).abs() < 0.5,
+            "submitted attestation price {submitted} differs from local DB {own_p}"
+        );
+    }
+
+    // Anti-omission rule 2: during grace window (`now < slot_epoch + 60`), require all n oracles;
+    // after grace, require at least k.
+    let min_needed = if now < slot_epoch.saturating_add(SLOT_GRACE_SECS) {
+        total_oracles
+    } else {
+        k
+    };
+    ensure!(
+        prices_by_oracle.len() >= min_needed,
+        "need at least {min_needed} slot attestations for {expected_event_id} (got {})",
+        prices_by_oracle.len()
+    );
+
+    let mut sorted: Vec<f64> = prices_by_oracle.values().copied().collect();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    if sorted.len() == 2 {
+        let mean = (sorted[0] + sorted[1]) / 2.0;
+        let spread = (sorted[1] - sorted[0]).abs() / mean;
+        ensure!(
+            spread <= TWO_ORACLE_MAX_SPREAD,
+            "two slot attestations disagree by {:.2}% (> {:.2}%): {:?}",
+            spread * 100.0,
+            TWO_ORACLE_MAX_SPREAD * 100.0,
+            sorted
+        );
+        Ok(mean)
+    } else {
+        Ok(crate::price::median(&sorted))
+    }
+}
+
+/// Public Nostr record (`kind: 8882`, tag `#x: outpoint`) for a Phase-1 exit request lock.
+pub fn exit_request_record(req: &ExitRequest, lock: &ExitRequestLock) -> (String, String) {
+    let outpoint = lock.vtxo_outpoint.clone();
+    let content = serde_json::json!({
+        "type": "p2pfiat-exit-request",
+        "vtxo_outpoint": outpoint,
+        "contract_id": lock.contract_id,
+        "manifest_hash_hex": lock.manifest_hash_hex,
+        "oracle_pubkey_hex": lock.oracle_pubkey_hex,
+        "requester_pubkey_hex": lock.requester_pubkey_hex,
+        "target_slot_epoch": lock.target_slot_epoch,
+        "exit_request_sig_hex": lock.exit_request_sig_hex,
+        "locked_at": lock.locked_at,
+        "dispute_mode": req.dispute_mode.trim().to_lowercase(),
+    });
+    (outpoint, content.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispute::{
+        compute_manifest_hash, dispute_rpc_reply_locked, evaluate_and_sign_dispute_locked,
+        DisputeRpcRequest,
+    };
+    use crate::nip88::{announcement_event, attestation_event};
+    use kormir::bitcoin::absolute::LockTime;
+    use kormir::bitcoin::consensus::serialize;
+    use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CSV, OP_DROP};
+    use kormir::bitcoin::script::Builder;
+    use kormir::bitcoin::secp256k1::Keypair;
+    use kormir::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+    use kormir::bitcoin::taproot::{LeafVersion, TapLeafHash};
+    use kormir::bitcoin::transaction::Version;
+    use kormir::bitcoin::{
+        Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    };
+    use kormir::Oracle;
+    use nostr_sdk::Keys;
+
+    fn sk(b: u8) -> SecretKey {
+        SecretKey::from_slice(&[b; 32]).unwrap()
+    }
+
+    fn kp(b: u8) -> Keypair {
+        Keypair::from_secret_key(&Secp256k1::new(), &sk(b))
+    }
+
+    fn xhex(b: u8) -> String {
+        hex::encode(kp(b).x_only_public_key().0.serialize())
+    }
+
+    fn p2tr_script(fill: u8) -> ScriptBuf {
+        let mut bytes = vec![0x51, 0x20];
+        bytes.extend_from_slice(&[fill; 32]);
+        ScriptBuf::from_bytes(bytes)
+    }
+
+    fn v6_l1_leaf(party: u8, oa: u8, ob: u8) -> ScriptBuf {
+        Builder::new()
+            .push_int(((1 << 22) | 4) as i64)
+            .push_opcode(OP_CSV)
+            .push_opcode(OP_DROP)
+            .push_x_only_key(&kp(party).x_only_public_key().0)
+            .push_opcode(OP_CHECKSIGVERIFY)
+            .push_x_only_key(&kp(oa).x_only_public_key().0)
+            .push_opcode(OP_CHECKSIGVERIFY)
+            .push_x_only_key(&kp(ob).x_only_public_key().0)
+            .push_opcode(OP_CHECKSIG)
+            .into_script()
+    }
+
+    fn sign_digest(signer: u8, digest: [u8; 32]) -> String {
+        let secp = Secp256k1::new();
+        hex::encode(
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest), &kp(signer))
+                .as_ref(),
+        )
+    }
+
+    fn make_v6_exit_request(
+        side: &str,
+        currency: &str,
+        requester: u8,
+        opened_at: u64,
+        ends_at: u64,
+        target_slot_epoch: u64,
+    ) -> (ExitRequest, Vec<ScriptBuf>) {
+        let outpoint = OutPoint::new(Txid::all_zeros(), 0);
+        let leaves = vec![
+            v6_l1_leaf(0x33, 0x21, 0x22),
+            v6_l1_leaf(0x33, 0x21, 0x23),
+            v6_l1_leaf(0x33, 0x22, 0x23),
+            v6_l1_leaf(0x44, 0x21, 0x22),
+            v6_l1_leaf(0x44, 0x21, 0x23),
+            v6_l1_leaf(0x44, 0x22, 0x23),
+        ];
+        let leaf_hashes: Vec<String> = leaves
+            .iter()
+            .map(|l| TapLeafHash::from_script(l, LeafVersion::TapScript).to_string())
+            .collect();
+        let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
+        opks.sort();
+        let mut req = ExitRequest {
+            contract_id: "pos-v6-1".into(),
+            vtxo_outpoint: outpoint.to_string(),
+            currency: currency.into(),
+            side: side.into(),
+            total_collateral_sats: 333_334,
+            notional_fiat: 100.0,
+            opened_at,
+            funding_rate_bps_per_day: 3.0,
+            user_pubkey_hex: xhex(0x33),
+            lp_pubkey_hex: xhex(0x44),
+            user_manifest_sig_hex: String::new(),
+            lp_manifest_sig_hex: String::new(),
+            vtxo_pk_script_hex: hex::encode(p2tr_script(0xaa).as_bytes()),
+            dispute_script_hex: hex::encode(leaves[0].as_bytes()),
+            user_payout_script_hex: hex::encode(p2tr_script(0x11).as_bytes()),
+            lp_payout_script_hex: hex::encode(p2tr_script(0x22).as_bytes()),
+            manifest_version: 6,
+            dispute_leaf_hashes_hex: leaf_hashes,
+            ends_at,
+            user_ark_script_hex: hex::encode(p2tr_script(0x55).as_bytes()),
+            lp_ark_script_hex: hex::encode(p2tr_script(0x66).as_bytes()),
+            ark_server_pubkey_hex: xhex(0x77),
+            slot_interval_secs: 600,
+            oracle_quorum_threshold: 2,
+            oracle_pubkeys_hex: opks,
+            requester_pubkey_hex: xhex(requester),
+            target_slot_epoch,
+            exit_request_sig_hex: String::new(),
+            dispute_mode: String::new(),
+            early_exit_fee_bps: 0,
+        };
+        let view = manifest_view(&req);
+        let mhash = compute_manifest_hash(&view);
+        req.user_manifest_sig_hex = sign_digest(0x33, mhash);
+        req.lp_manifest_sig_hex = sign_digest(0x44, mhash);
+        let ehash = compute_exit_request_hash(&mhash, &req.requester_pubkey_hex, target_slot_epoch);
+        req.exit_request_sig_hex = sign_digest(requester, ehash);
+        (req, leaves)
+    }
+
+    async fn make_slot_proof(
+        oracle_sk_byte: u8,
+        fiat: Fiat,
+        slot_epoch: u64,
+        price: i64,
+    ) -> SlotAttestationProof {
+        let dir = std::env::temp_dir().join(format!(
+            "nostracle-blind-proof-{oracle_sk_byte}-{slot_epoch}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = FileStorage::open(dir.join("events.json")).unwrap();
+        let oracle = Oracle::from_signing_key(storage, sk(oracle_sk_byte)).unwrap();
+        let ev_id = format!("{}-{slot_epoch}", fiat.pair());
+        let ann = oracle
+            .create_numeric_event(
+                ev_id.clone(),
+                20,
+                false,
+                0,
+                fiat.code().into(),
+                slot_epoch as u32,
+            )
+            .await
+            .unwrap();
+        let att = oracle.sign_numeric_event(ev_id, price).await.unwrap();
+        let keys = Keys::parse(&hex::encode(sk(oracle_sk_byte).secret_bytes())).unwrap();
+        let ann_ev =
+            announcement_event(&keys, &ann, &["wss://relay.example".into()], None).unwrap();
+        let att_ev = attestation_event(&keys, &att, fiat.code(), ann_ev.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        SlotAttestationProof {
+            announcement_event_json: ann_ev.as_json(),
+            attestation_event_json: att_ev.as_json(),
+        }
+    }
+
+    #[test]
+    fn v6_manifest_cross_language_vector() {
+        let m = DisputeRequest {
+            contract_id: "pos-vector-1".into(),
+            vtxo_outpoint: format!("{}:0", "aa".repeat(32)),
+            currency: "USD".into(),
+            side: "short".into(),
+            total_collateral_sats: 333_334,
+            notional_fiat: 100.0,
+            opened_at: 1_795_000_000,
+            dispute_timestamp: 1_795_000_000,
+            funding_rate_bps_per_day: 3.0,
+            bounty_sats: 0,
+            miner_fee_sats: 0,
+            fee_paid_sats: 0,
+            user_pubkey_hex: "11".repeat(32),
+            lp_pubkey_hex: "22".repeat(32),
+            user_manifest_sig_hex: String::new(),
+            lp_manifest_sig_hex: String::new(),
+            raw_tx_hex: String::new(),
+            vtxo_pk_script_hex: format!("5120{}", "33".repeat(32)),
+            dispute_script_hex: "51".into(),
+            user_payout_script_hex: format!("5120{}", "44".repeat(32)),
+            lp_payout_script_hex: format!("5120{}", "55".repeat(32)),
+            sighash_hex: None,
+            manifest_version: 6,
+            dispute_leaf_hashes_hex: vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)],
+            ends_at: 1_795_086_400,
+            user_exit_sig_hex: None,
+            party_sig_hex: None,
+            user_ark_script_hex: format!("5120{}", "66".repeat(32)),
+            lp_ark_script_hex: format!("5120{}", "77".repeat(32)),
+            ark_server_pubkey_hex: "88".repeat(32),
+            dispute_mode: String::new(),
+            raw_ck_tx_hex: String::new(),
+            checkpoint_tapscript_hex: String::new(),
+            party_ark_sig_hex: None,
+            party_ck_sig_hex: None,
+            ark_sighash_hex: None,
+            ck_sighash_hex: None,
+            slot_interval_secs: 600,
+            oracle_quorum_threshold: 2,
+            oracle_pubkeys_hex: vec!["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)],
+            target_slot_epoch: 0,
+            slot_attestations: Vec::new(),
+            early_exit_fee_bps: 0,
+        };
+        let digest = hex::encode(compute_manifest_hash_v6_fields(&m));
+        assert_eq!(
+            digest,
+            "0b7fbd001c22d348872c741cd5084a5f5d2438fd7a5cc377e7a30500a81a4e59"
+        );
+    }
+
+    #[test]
+    fn phase1_side_authorization_and_slot_lock() {
+        let dir = std::env::temp_dir().join(format!("nostracle-blind-p1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = FileStorage::open(dir.join("events.json")).unwrap();
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let now = opened + 600;
+        let slot = ((now / 600) + 1) * 600; // 1_795_001_200
+
+        // Long side (LP 0x44 when side="short") CANNOT request exit before ends_at unless Ark expiry < 24h.
+        let (long_early, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot);
+        let err = evaluate_and_lock_exit_request(
+            &sk(0x21),
+            &long_early,
+            now,
+            Some(now + 48 * 3600),
+            &storage,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("only the short side"),
+            "{err:#}"
+        );
+
+        // Short side (User 0x33) CAN request exit before ends_at.
+        let (short_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
+        let lock =
+            evaluate_and_lock_exit_request(&sk(0x21), &short_req, now, None, &storage).unwrap();
+        assert_eq!(lock.target_slot_epoch, slot);
+
+        // Idempotent retry for the same slot succeeds even after slot passes.
+        let lock2 =
+            evaluate_and_lock_exit_request(&sk(0x21), &short_req, slot + 120, None, &storage)
+                .unwrap();
+        assert_eq!(lock2, lock);
+
+        // Switching to a different slot is rejected.
+        let (other_slot, _) =
+            make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot + 600);
+        let err = evaluate_and_lock_exit_request(&sk(0x21), &other_slot, now, None, &storage)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already locked to exit slot"),
+            "{err:#}"
+        );
+
+        // Long side CAN request early if Ark expiry < 24h away (fresh contract).
+        let (mut long_expiring, _) =
+            make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot);
+        long_expiring.vtxo_outpoint = format!("{}:0", "bb".repeat(32));
+        let view = manifest_view(&long_expiring);
+        let mh = crate::dispute::compute_manifest_hash(&view);
+        long_expiring.user_manifest_sig_hex = sign_digest(0x33, mh);
+        long_expiring.lp_manifest_sig_hex = sign_digest(0x44, mh);
+        long_expiring.exit_request_sig_hex =
+            sign_digest(0x44, compute_exit_request_hash(&mh, &xhex(0x44), slot));
+        evaluate_and_lock_exit_request(&sk(0x21), &long_expiring, now, Some(now + 3600), &storage)
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2_exact_slot_settlement_and_zero_band() {
+        let dir = std::env::temp_dir().join(format!("nostracle-blind-p2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = FileStorage::open(dir.join("events.json")).unwrap();
+        let opened = 1_795_000_200u64; // 600s-aligned
+        let ends_at = opened + 86_400;
+        let now_p1 = opened + 43_200 - 300; // ~12h in
+        let slot = ((now_p1 / 600) + 1) * 600; // exact opened + 43_200 (12h)
+
+        let (exit_req, leaves) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &storage).unwrap();
+
+        // Slot proofs at 60,000 / 60,100 / 59,900 EUR -> median = 60,000 EUR.
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
+
+        let mut dreq = manifest_view(&exit_req);
+        dreq.dispute_timestamp = slot;
+        dreq.target_slot_epoch = slot;
+        dreq.miner_fee_sats = 350;
+        dreq.slot_attestations = vec![p1.clone(), p2.clone(), p3.clone()];
+
+        // Accrued EUR yield for 12h at 3 bps/day on 100 EUR = 0.015 EUR -> user target = 100.015 EUR.
+        let (u_sats, l_sats, accrued) =
+            crate::dispute::compute_dispute_payouts(&dreq, 60_000.0).unwrap();
+        assert!((accrued - 0.015).abs() < 1e-6);
+
+        let build_l1_tx =
+            |u: u64, l: u64, leaf_idx: usize, party_byte: u8| -> (DisputeRequest, Transaction) {
+                let mut r = dreq.clone();
+                let leaf = &leaves[leaf_idx];
+                r.dispute_script_hex = hex::encode(leaf.as_bytes());
+                let tx = Transaction {
+                    version: Version::TWO,
+                    lock_time: LockTime::ZERO,
+                    input: vec![TxIn {
+                        previous_output: OutPoint::new(Txid::all_zeros(), 0),
+                        script_sig: ScriptBuf::new(),
+                        sequence: Sequence::from_consensus((1 << 22) | 4),
+                        witness: Witness::new(),
+                    }],
+                    output: vec![
+                        TxOut {
+                            value: Amount::from_sat(u),
+                            script_pubkey: p2tr_script(0x11),
+                        },
+                        TxOut {
+                            value: Amount::from_sat(l),
+                            script_pubkey: p2tr_script(0x22),
+                        },
+                    ],
+                };
+                r.raw_tx_hex = hex::encode(serialize(&tx));
+                let prev = TxOut {
+                    value: Amount::from_sat(333_334),
+                    script_pubkey: p2tr_script(0xaa),
+                };
+                let lh = TapLeafHash::from_script(leaf, LeafVersion::TapScript);
+                let sh = SighashCache::new(&tx)
+                    .taproot_script_spend_signature_hash(
+                        0,
+                        &Prevouts::All(&[prev]),
+                        lh,
+                        TapSighashType::Default,
+                    )
+                    .unwrap();
+                r.party_sig_hex = Some(sign_digest(party_byte, sh.to_byte_array()));
+                (r, tx)
+            };
+
+        // 1. Even a 0.2% band shift (previously allowed under v5's 1% band!) MUST be rejected in v6!
+        let (shifted, _) = build_l1_tx(u_sats + 330, l_sats - 330, 0, 0x33);
+        let err =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &shifted, 0.0, 0, slot + 10, &storage)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("v6 exact payout mismatch"),
+            "{err:#}"
+        );
+
+        // 2. Exact payout succeeds with all 3 slot proofs (even during 60s grace).
+        let (exact_req, _) = build_l1_tx(u_sats, l_sats, 0, 0x33);
+        let res =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &storage)
+                .unwrap();
+        assert_eq!(res.live_spot_price, 60_000.0);
+
+        // 3. After 60s grace, 2-of-3 proofs (p1 + p2 -> mean 60,050 EUR) work and counterparty (LP 0x44) can also finish!
+        let mut r2 = dreq.clone();
+        r2.slot_attestations = vec![p1.clone(), p2.clone()];
+        let (u2, l2, _) = crate::dispute::compute_dispute_payouts(&r2, 60_050.0).unwrap();
+        let (mut lp_finish, _) = build_l1_tx(u2, l2, 3, 0x44); // leaf 3 is LP + O1 + O2
+        lp_finish.slot_attestations = vec![p1, p2];
+        // Fresh coin for LP-finish test
+        let storage2 = FileStorage::open(dir.join("events2.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &storage2).unwrap();
+        let rpc = DisputeRpcRequest {
+            msg_type: "p2pfiat-rpc-req".into(),
+            req_id: "r-v6".into(),
+            method: "sign_dispute".into(),
+            params: lp_finish.clone(),
+        };
+        let reply = dispute_rpc_reply_locked(&sk(0x21), &rpc, 0.0, 0, slot + 65, &storage2);
+        assert!(
+            reply.ok,
+            "LP should be able to finish short-locked exit after grace: {:?}",
+            reply.error
+        );
+        assert_eq!(reply.result.unwrap().live_spot_price, 60_050.0);
+
+        // 4. Optional early_exit_fee_bps: deducted before ends_at, zero at maturity, >100 bps refused.
+        let mut with_fee = lp_finish.clone();
+        with_fee.early_exit_fee_bps = 25;
+        with_fee.dispute_timestamp = slot;
+        let (u_fee, _, _) = crate::dispute::compute_dispute_payouts(&with_fee, 60_000.0).unwrap();
+        let (u_nofee, _, _) = crate::dispute::compute_dispute_payouts(&lp_finish, 60_000.0).unwrap();
+        assert!(u_fee < u_nofee, "early exit fee must reduce short target fiat before ends_at");
+        let mut at_end = with_fee.clone();
+        at_end.dispute_timestamp = ends_at;
+        let (u_end, _, accrued_end) = crate::dispute::compute_dispute_payouts(&at_end, 60_000.0).unwrap();
+        let expected_end = (((100.0 + accrued_end) / 60_000.0) * 1e8).round() as u64;
+        assert_eq!(u_end, expected_end);
+        let mut over_cap = with_fee;
+        over_cap.early_exit_fee_bps = 101;
+        assert!(verify_v6_manifest_fields(&over_cap, None).is_err());
+
+        // 5. Abandoned sub-quorum lock can be replaced by counterparty after expiry, never by requester or if quorum reached.
+        let (short_lock_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
+        let storage3 = FileStorage::open(dir.join("events3.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage3).unwrap();
+        let replace_now = ends_at; // expired old lock & LP allowed
+        let new_slot = ((replace_now / 600) + 1) * 600;
+        let (lp_replace, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, new_slot);
+        let (short_replace, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, new_slot);
+        // Same requester cannot replace own lock even when sub-quorum
+        assert!(evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &short_replace,
+            replace_now,
+            None,
+            &storage3,
+            Some(false)
+        )
+        .is_err());
+        // Counterparty cannot replace if quorum already reached
+        assert!(evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &lp_replace,
+            replace_now,
+            None,
+            &storage3,
+            Some(true)
+        )
+        .is_err());
+        // Counterparty CAN replace when confirmed sub-quorum after old slot expiry
+        let replaced = evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &lp_replace,
+            replace_now,
+            None,
+            &storage3,
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(replaced.target_slot_epoch, new_slot);
+        assert_eq!(replaced.requester_pubkey_hex, xhex(0x44));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

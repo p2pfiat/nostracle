@@ -236,6 +236,11 @@ fn d_pairs() -> Vec<Fiat> {
 }
 fn d_series() -> Vec<Series> {
     vec![
+        // blind-oracle slots: every 10 minutes, 2 hours ahead
+        Series {
+            interval_secs: 600,
+            horizon_secs: 2 * 3600,
+        },
         // short-term: hourly, 2 days ahead
         Series {
             interval_secs: 3600,
