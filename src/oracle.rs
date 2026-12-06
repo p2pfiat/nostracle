@@ -253,6 +253,19 @@ impl Service {
         self.tick_after_scans(t).await
     }
 
+    /// Safety net for daemon mode: poll relays once for dispute requests and zap receipts that
+    /// the persistent subscription may have missed (a relay that silently dropped the
+    /// subscription, or a lagged notification stream). Already-handled events are skipped.
+    pub async fn scan_incoming(&self) {
+        let t = now();
+        if let Err(e) = self.process_zaps(t).await {
+            log::warn!("fallback zap scan: {e:#}");
+        }
+        if let Err(e) = self.process_disputes(t).await {
+            log::warn!("fallback dispute scan: {e:#}");
+        }
+    }
+
     async fn tick_after_scans(&self, t: u64) -> Result<()> {
         self.attest(t).await?;
         self.top_up_relays(t).await;

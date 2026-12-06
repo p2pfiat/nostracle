@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// How often daemon mode re-polls relays for dispute requests and zap receipts, as a
+/// safety net behind the persistent subscription.
+const FALLBACK_SCAN: Duration = Duration::from_secs(600);
+
 #[derive(Parser)]
 #[command(version, about = "DLC price oracle on nostr (draft DLC oracle NIP, kinds 88/89)")]
 struct Cli {
@@ -174,6 +178,14 @@ async fn main() -> Result<()> {
             let mut notifications = svc.subscribe_incoming().await?;
             let mut tick_interval = tokio::time::interval(tick);
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The subscription replaces the old 30 s polling; this slow scan only catches
+            // what it missed. The first scan runs one period after start, since the
+            // subscription already reads the last 48 h of requests at start.
+            let mut fallback_interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + FALLBACK_SCAN,
+                FALLBACK_SCAN,
+            );
+            fallback_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     recv = async {
@@ -201,6 +213,9 @@ async fn main() -> Result<()> {
                         if let Err(e) = svc.tick_scheduled().await {
                             log::error!("tick: {e:#}");
                         }
+                    }
+                    _ = fallback_interval.tick() => {
+                        svc.scan_incoming().await;
                     }
                     _ = tokio::signal::ctrl_c() => {
                         log::info!("shutting down");
