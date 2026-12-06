@@ -165,16 +165,47 @@ async fn main() -> Result<()> {
             if let Err(e) = svc.publish_profile().await {
                 log::warn!("profile: {e:#}");
             }
-            loop {
+            if once {
                 if let Err(e) = svc.tick().await {
                     log::error!("tick: {e:#}");
                 }
-                if once {
-                    break;
-                }
+                return Ok(());
+            }
+            let mut notifications = svc.subscribe_incoming().await?;
+            let mut tick_interval = tokio::time::interval(tick);
+            tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(tick) => {}
-                    _ = tokio::signal::ctrl_c() => { log::info!("shutting down"); break; }
+                    recv = async {
+                        match notifications.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match recv {
+                            Ok(note) => {
+                                if let Err(e) = svc.handle_notification(note).await {
+                                    log::warn!("incoming notification: {e:#}");
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                log::warn!("notification stream lagged by {n} message(s)");
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                log::warn!("notification stream closed");
+                                notifications = None;
+                            }
+                        }
+                    }
+                    _ = tick_interval.tick() => {
+                        if let Err(e) = svc.tick_scheduled().await {
+                            log::error!("tick: {e:#}");
+                        }
+                    }
+                    _ = tokio::signal::ctrl_c() => {
+                        log::info!("shutting down");
+                        break;
+                    }
                 }
             }
         }

@@ -32,6 +32,8 @@ const REBROADCAST_WINDOW: u64 = 2 * 86400;
 const ZAP_SCAN_WINDOW: u64 = 7 * 86400;
 /// Payment records outlive the scan window, so a replayed receipt is recognised.
 const PAYMENT_RETENTION: u64 = 30 * 86400;
+/// Cap the in-memory GiftWrap deduplication set so long-lived daemons stay bounded.
+const MAX_SEEN_DISPUTE_WRAPS: usize = 10_000;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -240,6 +242,18 @@ impl Service {
         if let Err(e) = self.process_disputes(t).await {
             log::warn!("dispute scan: {e:#}");
         }
+        self.tick_after_scans(t).await
+    }
+
+    /// Scheduled pass without zap/dispute relay polling (used in daemon mode alongside
+    /// persistent Nostr subscriptions).
+    pub async fn tick_scheduled(&self) -> Result<()> {
+        let t = now();
+        self.announce(t).await?;
+        self.tick_after_scans(t).await
+    }
+
+    async fn tick_after_scans(&self, t: u64) -> Result<()> {
         self.attest(t).await?;
         self.top_up_relays(t).await;
         self.publish(t).await?;
@@ -255,6 +269,60 @@ impl Service {
             log::info!("archived {n} events");
         }
         std::fs::write(heartbeat_path(&self.cfg), t.to_string())?;
+        Ok(())
+    }
+
+    /// Open persistent Nostr subscriptions for incoming dispute requests (NIP-17 GiftWraps)
+    /// and zap receipts so daemon mode does not poll relays every tick.
+    pub async fn subscribe_incoming(
+        &self,
+    ) -> Result<Option<tokio::sync::broadcast::Receiver<RelayPoolNotification>>> {
+        let Some(client) = &self.nostr else {
+            return Ok(None);
+        };
+        let t = now();
+        let own_pk = self.oracle.nostr_keys().public_key();
+        // NIP-59 randomizes outer kind:1059 `created_at` up to 48 hours into the past.
+        let dispute_filter = Filter::new()
+            .kind(Kind::GiftWrap)
+            .pubkey(own_pk)
+            .since(Timestamp::from(t.saturating_sub(172_800 + 600)));
+        client.subscribe(dispute_filter, None).await?;
+
+        if let Some(zapper) = self.zapper {
+            let zap_filter = Filter::new()
+                .kind(Kind::ZapReceipt)
+                .author(zapper)
+                .pubkey(own_pk)
+                .since(Timestamp::from(t.saturating_sub(ZAP_SCAN_WINDOW)));
+            client.subscribe(zap_filter, None).await?;
+        }
+        Ok(Some(client.notifications()))
+    }
+
+    /// Handle one pushed relay notification from `subscribe_incoming()`.
+    pub async fn handle_notification(&self, notification: RelayPoolNotification) -> Result<()> {
+        let RelayPoolNotification::Event { event, .. } = notification else {
+            return Ok(());
+        };
+        let t = now();
+        match event.kind {
+            Kind::GiftWrap => {
+                if let Some(client) = &self.nostr {
+                    let mut cached_feeds = None;
+                    let mut cached_spots = HashMap::new();
+                    self.handle_dispute_wrap(client, &event, t, &mut cached_feeds, &mut cached_spots)
+                        .await?;
+                }
+            }
+            Kind::ZapReceipt
+                if self.zapper.is_some_and(|z| event.pubkey == z)
+                    && self.handle_zap_receipt(&event, t).await? =>
+            {
+                self.deliver().await?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -595,6 +663,24 @@ impl Service {
         Ok(())
     }
 
+    async fn handle_zap_receipt(&self, receipt: &Event, t: u64) -> Result<bool> {
+        let Some(zapper) = self.zapper else {
+            return Ok(false);
+        };
+        let oracle_pk = self.oracle.nostr_keys().public_key();
+        match zaps::verify_receipt(receipt, &zapper, &oracle_pk) {
+            Ok(zap) if self.oracle.storage.has_payment(&zap.payment_hash) => Ok(false),
+            Ok(zap) => {
+                self.handle_zap(zap, t).await?;
+                Ok(true)
+            }
+            Err(e) => {
+                log::warn!("ignoring zap receipt {}: {e:#}", receipt.id);
+                Ok(false)
+            }
+        }
+    }
+
     /// Read new zap receipts and record what they pay for.
     async fn process_zaps(&self, t: u64) -> Result<()> {
         let (Some(client), Some(zapper)) = (&self.nostr, self.zapper) else {
@@ -615,11 +701,7 @@ impl Service {
             .since(Timestamp::from(since));
         let receipts = client.fetch_events(filter, Duration::from_secs(10)).await?;
         for r in receipts.iter() {
-            match zaps::verify_receipt(r, &zapper, &oracle_pk) {
-                Ok(zap) if self.oracle.storage.has_payment(&zap.payment_hash) => {}
-                Ok(zap) => self.handle_zap(zap, t).await?,
-                Err(e) => log::warn!("ignoring zap receipt {}: {e:#}", r.id),
-            }
+            self.handle_zap_receipt(r, t).await?;
         }
         self.last_zap_scan.set(t);
         Ok(())
@@ -831,6 +913,110 @@ impl Service {
         Ok(())
     }
 
+    async fn handle_dispute_wrap(
+        &self,
+        client: &Client,
+        ev: &Event,
+        t: u64,
+        cached_feeds: &mut Option<Feeds>,
+        cached_spots: &mut HashMap<String, Result<f64, String>>,
+    ) -> Result<()> {
+        {
+            let mut seen = self.seen_dispute_wraps.borrow_mut();
+            if seen.len() >= MAX_SEEN_DISPUTE_WRAPS {
+                seen.clear();
+            }
+            if !seen.insert(ev.id) {
+                return Ok(());
+            }
+        }
+        let Ok(unwrapped) = client.unwrap_gift_wrap(ev).await else {
+            return Ok(());
+        };
+        let Some(rpc) = dispute::parse_dispute_rpc(&unwrapped.rumor.content) else {
+            return Ok(());
+        };
+        let min_fee_sats = self
+            .cfg
+            .pricing
+            .as_ref()
+            .map(|p| p.attestation_sats)
+            .unwrap_or(0);
+        let cur_code = rpc.params.currency.to_uppercase();
+        let fiat_opt = self
+            .cfg
+            .pairs
+            .iter()
+            .copied()
+            .find(|p| p.code().eq_ignore_ascii_case(&cur_code));
+        let refuse = |error: String| dispute::DisputeRpcResponse {
+            msg_type: "p2pfiat-rpc-res".into(),
+            req_id: rpc.req_id.clone(),
+            ok: false,
+            result: None,
+            error: Some(error),
+        };
+        let reply = match fiat_opt {
+            None => refuse(format!("unsupported currency {cur_code}")),
+            Some(fiat) => {
+                if !cached_spots.contains_key(&cur_code) {
+                    if cached_feeds.is_none() {
+                        *cached_feeds = Some(feeds::fetch_feeds(&self.cfg.nostr_feeds, t).await);
+                    }
+                    let quotes = feeds::collect_quotes(
+                        &self.http,
+                        fiat,
+                        cached_feeds.as_ref().expect("just fetched"),
+                    )
+                    .await;
+                    let agg = price::aggregate(
+                        &quotes,
+                        self.cfg.min_sources,
+                        self.cfg.min_agreeing,
+                        self.cfg.max_deviation,
+                    )
+                    .map_err(|e| format!("{e:#}"));
+                    cached_spots.insert(cur_code.clone(), agg);
+                }
+                match cached_spots.get(&cur_code) {
+                    Some(Ok(live_spot)) => match self.check_onchain(&rpc.params).await {
+                        Ok(()) => {
+                            log::info!(
+                                "signing on-demand dispute {} ({cur_code} @ {live_spot:.2})",
+                                rpc.params.contract_id
+                            );
+                            dispute::dispute_rpc_reply_locked(
+                                &self.oracle_sk,
+                                &rpc,
+                                *live_spot,
+                                min_fee_sats,
+                                now(),
+                                &self.oracle.storage,
+                            )
+                        }
+                        Err(e) => {
+                            log::info!("not signing {}: {e:#}", rpc.params.contract_id);
+                            refuse(format!("{e:#}"))
+                        }
+                    },
+                    Some(Err(err)) => refuse(format!("price unavailable: {err}")),
+                    None => return Ok(()),
+                }
+            }
+        };
+        let reply_json = serde_json::to_string(&reply).unwrap_or_default();
+        if let Err(e) = client
+            .send_private_msg(unwrapped.sender, reply_json, [])
+            .await
+        {
+            log::warn!("dispute reply to {}: {e:#}", unwrapped.sender);
+        }
+        if let Some(res) = &reply.result {
+            self.publish_signature(client, &rpc.params, res).await;
+        }
+        Ok(())
+    }
+
     /// Listen for incoming NIP-17 `sign_dispute` RPC requests (BIP-342 Leaf 2 On-Demand Disputes)
     /// and reply with a verified BIP-340 Schnorr signature at the live aggregated spot price.
     async fn process_disputes(&self, t: u64) -> Result<()> {
@@ -852,95 +1038,9 @@ impl Service {
 
         let mut cached_feeds: Option<Feeds> = None;
         let mut cached_spots: HashMap<String, Result<f64, String>> = HashMap::new();
-        let min_fee_sats = self
-            .cfg
-            .pricing
-            .as_ref()
-            .map(|p| p.attestation_sats)
-            .unwrap_or(0);
-
         for ev in events.into_iter() {
-            if !self.seen_dispute_wraps.borrow_mut().insert(ev.id) {
-                continue;
-            }
-            let Ok(unwrapped) = client.unwrap_gift_wrap(&ev).await else {
-                continue;
-            };
-            let Some(rpc) = dispute::parse_dispute_rpc(&unwrapped.rumor.content) else {
-                continue;
-            };
-            let cur_code = rpc.params.currency.to_uppercase();
-            let fiat_opt = self
-                .cfg
-                .pairs
-                .iter()
-                .copied()
-                .find(|p| p.code().eq_ignore_ascii_case(&cur_code));
-            let refuse = |error: String| dispute::DisputeRpcResponse {
-                msg_type: "p2pfiat-rpc-res".into(),
-                req_id: rpc.req_id.clone(),
-                ok: false,
-                result: None,
-                error: Some(error),
-            };
-            let reply = match fiat_opt {
-                None => refuse(format!("unsupported currency {cur_code}")),
-                Some(fiat) => {
-                    if !cached_spots.contains_key(&cur_code) {
-                        if cached_feeds.is_none() {
-                            cached_feeds = Some(feeds::fetch_feeds(&self.cfg.nostr_feeds, t).await);
-                        }
-                        let quotes = feeds::collect_quotes(
-                            &self.http,
-                            fiat,
-                            cached_feeds.as_ref().expect("just fetched"),
-                        )
-                        .await;
-                        let agg = price::aggregate(
-                            &quotes,
-                            self.cfg.min_sources,
-                            self.cfg.min_agreeing,
-                            self.cfg.max_deviation,
-                        )
-                        .map_err(|e| format!("{e:#}"));
-                        cached_spots.insert(cur_code.clone(), agg);
-                    }
-                    match cached_spots.get(&cur_code) {
-                        Some(Ok(live_spot)) => match self.check_onchain(&rpc.params).await {
-                            Ok(()) => {
-                                log::info!(
-                                    "signing on-demand dispute {} ({cur_code} @ {live_spot:.2})",
-                                    rpc.params.contract_id
-                                );
-                                dispute::dispute_rpc_reply_locked(
-                                    &self.oracle_sk,
-                                    &rpc,
-                                    *live_spot,
-                                    min_fee_sats,
-                                    now(),
-                                    &self.oracle.storage,
-                                )
-                            }
-                            Err(e) => {
-                                log::info!("not signing {}: {e:#}", rpc.params.contract_id);
-                                refuse(format!("{e:#}"))
-                            }
-                        },
-                        Some(Err(err)) => refuse(format!("price unavailable: {err}")),
-                        None => continue,
-                    }
-                }
-            };
-            let reply_json = serde_json::to_string(&reply).unwrap_or_default();
-            if let Err(e) = client
-                .send_private_msg(unwrapped.sender, reply_json, [])
-                .await
-            {
-                log::warn!("dispute reply to {}: {e:#}", unwrapped.sender);
-            }
-            if let Some(res) = &reply.result {
-                self.publish_signature(client, &rpc.params, res).await;
-            }
+            self.handle_dispute_wrap(client, &ev, t, &mut cached_feeds, &mut cached_spots)
+                .await?;
         }
         Ok(())
     }
