@@ -177,6 +177,19 @@ pub struct ArkInfo {
 /// The dispute is about the manifest's Arkade server, and its checkpoint leaf is that server's own.
 /// The leaf holds the server's forfeit key, which differs from the key that signs.
 pub fn check_ark_info(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
+    check_ark_server(req, info)?;
+    ensure!(
+        info.checkpoint_tapscript
+            .trim()
+            .eq_ignore_ascii_case(req.checkpoint_tapscript_hex.trim()),
+        "the checkpoint leaf is not the one this Arkade server uses"
+    );
+    Ok(())
+}
+
+/// The coin's Arkade server is the manifest's. A v6 exit request (Phase 1) has no transaction
+/// yet, so no checkpoint leaf: the leaf is checked when the exit is signed (Phase 2).
+pub fn check_ark_server(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
     let signer = info.signer_pubkey.trim().to_lowercase();
     let xonly = if signer.len() == 66 {
         &signer[2..]
@@ -186,12 +199,6 @@ pub fn check_ark_info(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
     ensure!(
         xonly == req.ark_server_pubkey_hex.trim().to_lowercase(),
         "this Arkade server is not the manifest's"
-    );
-    ensure!(
-        info.checkpoint_tapscript
-            .trim()
-            .eq_ignore_ascii_case(req.checkpoint_tapscript_hex.trim()),
-        "the checkpoint leaf is not the one this Arkade server uses"
     );
     Ok(())
 }
@@ -303,7 +310,7 @@ impl Chain {
         let mut last = String::new();
         for base in &self.ark_urls {
             match self.read::<ArkInfo>(format!("{base}/v1/info")).await {
-                Ok(info) => check_ark_info(req, &info)?,
+                Ok(info) => check_ark_server(req, &info)?,
                 Err(e) => {
                     last = format!("{e:#}");
                     continue;
@@ -622,6 +629,16 @@ mod tests {
         other.ark_server_pubkey_hex = "ab".repeat(32);
         assert!(format!("{:#}", check_ark_info(&other, &info).unwrap_err())
             .contains("not the manifest's"));
+        // a v6 exit request has no transaction yet: only the server is checked, and still refused
+        let mut phase1 = r.clone();
+        phase1.checkpoint_tapscript_hex = String::new();
+        check_ark_server(&phase1, &info).unwrap();
+        assert!(check_ark_info(&phase1, &info).is_err());
+        phase1.ark_server_pubkey_hex = "ab".repeat(32);
+        assert!(
+            format!("{:#}", check_ark_server(&phase1, &info).unwrap_err())
+                .contains("not the manifest's")
+        );
     }
 
     #[test]
