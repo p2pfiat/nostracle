@@ -1161,7 +1161,39 @@ impl Service {
                 }
                 _ => None,
             };
-            let coin_res = if existing.is_some() && existing_quorum_reached != Some(false) {
+            // A lock on a slot this Nostracle never priced can never settle with it.
+            let existing_unpriced = match existing.as_ref() {
+                Some(ex)
+                    if ex.target_slot_epoch != rpc.params.target_slot_epoch
+                        && rpc.params.slot_interval_secs > 0
+                        && now()
+                            >= ex
+                                .target_slot_epoch
+                                .saturating_add(rpc.params.slot_interval_secs) =>
+                {
+                    !self
+                        .slot_price_state(&cur_code, ex.target_slot_epoch)
+                        .await
+                        .1
+                }
+                _ => false,
+            };
+            let new_slot = existing
+                .as_ref()
+                .is_none_or(|ex| ex.target_slot_epoch != rpc.params.target_slot_epoch);
+            let announced = self
+                .slot_price_state(&cur_code, rpc.params.target_slot_epoch)
+                .await
+                .0;
+            let coin_res = if new_slot && !announced {
+                Err(anyhow!(
+                    "this Nostracle publishes no price for slot {}",
+                    rpc.params.target_slot_epoch
+                ))
+            } else if existing.is_some()
+                && existing_quorum_reached != Some(false)
+                && !existing_unpriced
+            {
                 Ok(None)
             } else if crate::offchain::is_ark(&view) {
                 self.chain.check_ark_expiry(&view).await
@@ -1176,6 +1208,7 @@ impl Service {
                     ark_exp,
                     &self.oracle.storage,
                     existing_quorum_reached,
+                    existing_unpriced,
                 ) {
                     Ok(lock) => blind::ExitRequestRpcResponse {
                         msg_type: "p2pfiat-rpc-res".into(),
@@ -1197,6 +1230,18 @@ impl Service {
             self.publish_exit_request(client, &rpc.params, lock).await;
         }
         Ok(())
+    }
+
+    /// Whether this Nostracle announced a price event for `slot` (so it will attest it at the
+    /// slot), and whether it has attested it.
+    async fn slot_price_state(&self, currency: &str, slot: u64) -> (bool, bool) {
+        let Some(fiat) = Fiat::from_code(currency.trim()) else {
+            return (false, false);
+        };
+        match self.oracle.storage.get_event(event_id(fiat, slot)).await {
+            Ok(Some(d)) => (true, !d.signatures.is_empty()),
+            _ => (false, false),
+        }
     }
 
     /// Count how many distinct quorum oracles published a valid `kind: 8882` lock for `locked_slot`.
@@ -1235,8 +1280,14 @@ impl Service {
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.content) {
-                let op = v.get("vtxo_outpoint").and_then(|x| x.as_str()).unwrap_or("");
-                let slot = v.get("target_slot_epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+                let op = v
+                    .get("vtxo_outpoint")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let slot = v
+                    .get("target_slot_epoch")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
                 let opk = ev.pubkey.to_hex().to_lowercase();
                 if op.trim().eq_ignore_ascii_case(&outpoint)
                     && slot == locked_slot
@@ -1286,10 +1337,14 @@ impl Service {
             .kind(Kind::Custom(nip88::KIND_ANNOUNCEMENT))
             .authors(missing_pks)
             .limit(100);
-        let Ok(ann_events) = client.fetch_events(ann_filter, Duration::from_secs(2)).await else {
+        let Ok(ann_events) = client
+            .fetch_events(ann_filter, Duration::from_secs(2))
+            .await
+        else {
             return proofs;
         };
-        let mut matched_anns: HashMap<EventId, (Event, kormir::OracleAnnouncement)> = HashMap::new();
+        let mut matched_anns: HashMap<EventId, (Event, kormir::OracleAnnouncement)> =
+            HashMap::new();
         for ev in ann_events.into_iter() {
             if let Ok(ann) = nip88::verify_announcement(&ev) {
                 if ann.oracle_event.event_id == expected_event_id
@@ -1306,7 +1361,10 @@ impl Service {
             .kind(Kind::Custom(nip88::KIND_ATTESTATION))
             .events(matched_anns.keys().copied())
             .limit(50);
-        let Ok(att_events) = client.fetch_events(att_filter, Duration::from_secs(2)).await else {
+        let Ok(att_events) = client
+            .fetch_events(att_filter, Duration::from_secs(2))
+            .await
+        else {
             return proofs;
         };
         for att_ev in att_events.into_iter() {

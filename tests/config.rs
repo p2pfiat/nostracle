@@ -63,3 +63,24 @@ fn min_sources_is_checked_per_currency() {
     cfg.nostr_feeds.orderbook_enabled = true;
     assert!(ok(&cfg));
 }
+
+#[test]
+fn explicit_series_still_get_the_blind_slot_series() {
+    // The example config lists only hourly and daily series, like the live configs.
+    let mut cfg = example();
+    assert!(!cfg.series.iter().any(|s| s.interval_secs == 600));
+    cfg.add_blind_slots();
+    assert_eq!(
+        cfg.series
+            .iter()
+            .filter(|s| s.interval_secs == nostracle::config::BLIND_SLOT_SECS)
+            .count(),
+        1
+    );
+    cfg.add_blind_slots();
+    assert_eq!(
+        cfg.series.iter().filter(|s| s.interval_secs == 600).count(),
+        1
+    );
+    cfg.check().unwrap();
+}
