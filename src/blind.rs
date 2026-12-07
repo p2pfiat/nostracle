@@ -249,12 +249,17 @@ pub fn evaluate_and_lock_exit_request(
         ark_expires_at,
         storage,
         None,
+        false,
     )
 }
 
 /// Same as `evaluate_and_lock_exit_request`, additionally allowing the counterparty to replace an
 /// expired, abandoned sub-quorum lock (`< k` peer oracles locked it and no Phase-2 signature was
 /// ever issued) when `existing_lock_quorum_reached == Some(false)`.
+///
+/// `existing_slot_unpriced`: this Nostracle never published a price for the existing lock's slot,
+/// so no exit can ever settle there with it. Once a slot interval has passed, either party may then
+/// lock a new slot (no Phase-2 signature exists for the coin), whatever the peers did.
 pub fn evaluate_and_lock_exit_request_with_peer_state(
     oracle_sk: &SecretKey,
     req: &ExitRequest,
@@ -262,6 +267,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     ark_expires_at: Option<u64>,
     storage: &FileStorage,
     existing_lock_quorum_reached: Option<bool>,
+    existing_slot_unpriced: bool,
 ) -> Result<ExitRequestLock> {
     ensure!(
         req.manifest_version == 6,
@@ -324,11 +330,16 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         {
             return Ok(existing);
         }
-        let can_replace = existing_lock_quorum_reached == Some(false)
-            && requester != existing.requester_pubkey_hex
-            && storage.get_dispute_lock(&req.vtxo_outpoint).is_none()
+        let slot_over = storage.get_dispute_lock(&req.vtxo_outpoint).is_none()
             && req.slot_interval_secs > 0
-            && now >= existing.target_slot_epoch.saturating_add(req.slot_interval_secs);
+            && now
+                >= existing
+                    .target_slot_epoch
+                    .saturating_add(req.slot_interval_secs);
+        let can_replace = slot_over
+            && ((existing_lock_quorum_reached == Some(false)
+                && requester != existing.requester_pubkey_hex)
+                || existing_slot_unpriced);
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -902,11 +913,16 @@ mod tests {
         with_fee.early_exit_fee_bps = 25;
         with_fee.dispute_timestamp = slot;
         let (u_fee, _, _) = crate::dispute::compute_dispute_payouts(&with_fee, 60_000.0).unwrap();
-        let (u_nofee, _, _) = crate::dispute::compute_dispute_payouts(&lp_finish, 60_000.0).unwrap();
-        assert!(u_fee < u_nofee, "early exit fee must reduce short target fiat before ends_at");
+        let (u_nofee, _, _) =
+            crate::dispute::compute_dispute_payouts(&lp_finish, 60_000.0).unwrap();
+        assert!(
+            u_fee < u_nofee,
+            "early exit fee must reduce short target fiat before ends_at"
+        );
         let mut at_end = with_fee.clone();
         at_end.dispute_timestamp = ends_at;
-        let (u_end, _, accrued_end) = crate::dispute::compute_dispute_payouts(&at_end, 60_000.0).unwrap();
+        let (u_end, _, accrued_end) =
+            crate::dispute::compute_dispute_payouts(&at_end, 60_000.0).unwrap();
         let expected_end = (((100.0 + accrued_end) / 60_000.0) * 1e8).round() as u64;
         assert_eq!(u_end, expected_end);
         let mut over_cap = with_fee;
@@ -916,11 +932,13 @@ mod tests {
         // 5. Abandoned sub-quorum lock can be replaced by counterparty after expiry, never by requester or if quorum reached.
         let (short_lock_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
         let storage3 = FileStorage::open(dir.join("events3.json")).unwrap();
-        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage3).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage3)
+            .unwrap();
         let replace_now = ends_at; // expired old lock & LP allowed
         let new_slot = ((replace_now / 600) + 1) * 600;
         let (lp_replace, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, new_slot);
-        let (short_replace, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, new_slot);
+        let (short_replace, _) =
+            make_v6_exit_request("short", "USD", 0x33, opened, ends_at, new_slot);
         // Same requester cannot replace own lock even when sub-quorum
         assert!(evaluate_and_lock_exit_request_with_peer_state(
             &sk(0x21),
@@ -928,7 +946,8 @@ mod tests {
             replace_now,
             None,
             &storage3,
-            Some(false)
+            Some(false),
+            false,
         )
         .is_err());
         // Counterparty cannot replace if quorum already reached
@@ -938,7 +957,8 @@ mod tests {
             replace_now,
             None,
             &storage3,
-            Some(true)
+            Some(true),
+            false,
         )
         .is_err());
         // Counterparty CAN replace when confirmed sub-quorum after old slot expiry
@@ -949,10 +969,54 @@ mod tests {
             None,
             &storage3,
             Some(false),
+            false,
         )
         .unwrap();
         assert_eq!(replaced.target_slot_epoch, new_slot);
         assert_eq!(replaced.requester_pubkey_hex, xhex(0x44));
+
+        // A full-quorum lock on a slot this Nostracle never priced: nobody can settle it, so
+        // the requester itself may lock a new slot once a slot interval has passed.
+        let storage4 = FileStorage::open(dir.join("events4.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage4)
+            .unwrap();
+        assert!(evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &short_replace,
+            replace_now,
+            None,
+            &storage4,
+            Some(true),
+            false,
+        )
+        .is_err());
+        let relocked = evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &short_replace,
+            replace_now,
+            None,
+            &storage4,
+            Some(true),
+            true,
+        )
+        .unwrap();
+        assert_eq!(relocked.target_slot_epoch, new_slot);
+        assert_eq!(relocked.requester_pubkey_hex, xhex(0x33));
+        // ... but not before a slot interval has passed since the old slot
+        let storage5 = FileStorage::open(dir.join("events5.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage5)
+            .unwrap();
+        let (early, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot + 600);
+        assert!(evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &early,
+            slot + 100,
+            None,
+            &storage5,
+            Some(true),
+            true,
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

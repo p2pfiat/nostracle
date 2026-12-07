@@ -234,12 +234,16 @@ fn d_rebroadcast() -> u64 {
 fn d_pairs() -> Vec<Fiat> {
     vec![Fiat::Usd, Fiat::Eur]
 }
+/// v6 exits are priced at a 10-minute slot: every Nostracle must publish those prices.
+pub const BLIND_SLOT_SECS: u64 = 600;
+const BLIND_SLOT_HORIZON_SECS: u64 = 2 * 3600;
+
 fn d_series() -> Vec<Series> {
     vec![
         // blind-oracle slots: every 10 minutes, 2 hours ahead
         Series {
-            interval_secs: 600,
-            horizon_secs: 2 * 3600,
+            interval_secs: BLIND_SLOT_SECS,
+            horizon_secs: BLIND_SLOT_HORIZON_SECS,
         },
         // short-term: hourly, 2 days ahead
         Series {
@@ -284,9 +288,29 @@ fn d_tick() -> u64 {
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let s = std::fs::read_to_string(path).with_context(|| format!("read {path:?}"))?;
-        let cfg: Config = toml::from_str(&s).with_context(|| format!("parse {path:?}"))?;
+        let mut cfg: Config = toml::from_str(&s).with_context(|| format!("parse {path:?}"))?;
+        cfg.add_blind_slots();
         cfg.check()?;
         Ok(cfg)
+    }
+
+    /// A config that lists its own `[[series]]` replaces the default list. Without the 10-minute
+    /// series no v6 exit could ever be priced, and a coin locked to a slot would stay locked, so
+    /// that series is added when it is missing.
+    pub fn add_blind_slots(&mut self) {
+        if !self
+            .series
+            .iter()
+            .any(|s| s.interval_secs == BLIND_SLOT_SECS)
+        {
+            self.series.insert(
+                0,
+                Series {
+                    interval_secs: BLIND_SLOT_SECS,
+                    horizon_secs: BLIND_SLOT_HORIZON_SECS,
+                },
+            );
+        }
     }
 
     pub fn check(&self) -> Result<()> {
