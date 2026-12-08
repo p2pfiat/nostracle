@@ -12,13 +12,19 @@ use kormir::bitcoin::consensus::deserialize;
 use kormir::bitcoin::transaction::Version;
 use kormir::bitcoin::{OutPoint, ScriptBuf, Transaction};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Enough for the transaction (about 270 vB) to be relayed by itself.
 const MIN_MINER_FEE_SATS: u64 = 300;
 const DUST_SATS: u64 = 330;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_MAX_ATTEMPTS: usize = 3;
+const HTTP_RETRY_BACKOFFS_MS: [u64; 2] = [400, 1_200];
+const ARK_INFO_CACHE_TTL: Duration = Duration::from_secs(600);
+const ARK_INFO_STALE_MAX_AGE: Duration = Duration::from_secs(86_400);
 /// BIP-68: the delay counts in units of 512 s.
 const TYPE_FLAG: u32 = 1 << 22;
 const DISABLE_FLAG: u32 = 1 << 31;
@@ -130,6 +136,7 @@ pub struct Chain {
     http: reqwest::Client,
     urls: Vec<String>,
     ark_urls: Vec<String>,
+    ark_info_cache: Mutex<HashMap<String, (Instant, ArkInfo)>>,
 }
 
 /// An Arkade coin as the indexer shows it (`GET /v1/indexer/vtxos?outpoints=txid:vout`).
@@ -280,6 +287,44 @@ impl Chain {
             http,
             urls: clean(urls),
             ark_urls: clean(ark_urls),
+            ark_info_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn ark_info_at(&self, base: &str, force_refresh: bool) -> Result<(ArkInfo, bool)> {
+        let cached = {
+            let guard = self
+                .ark_info_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.get(base).cloned()
+        };
+        if !force_refresh {
+            if let Some((at, ref info)) = cached {
+                if at.elapsed() < ARK_INFO_CACHE_TTL {
+                    return Ok((info.clone(), true));
+                }
+            }
+        }
+        match self.read::<ArkInfo>(format!("{base}/v1/info")).await {
+            Ok(info) => {
+                let mut guard = self
+                    .ark_info_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.insert(base.to_string(), (Instant::now(), info.clone()));
+                Ok((info, false))
+            }
+            Err(e) => {
+                if !force_refresh {
+                    if let Some((at, info)) = cached {
+                        if at.elapsed() < ARK_INFO_STALE_MAX_AGE {
+                            return Ok((info, true));
+                        }
+                    }
+                }
+                Err(e)
+            }
         }
     }
 
@@ -297,23 +342,49 @@ impl Chain {
     /// Refuses unless the coin of an offchain (v5/v6) dispute is an unspent Arkade coin with the
     /// manifest's amount and script. Without any server configured nothing is looked up.
     pub async fn check_ark(&self, req: &DisputeRequest) -> Result<()> {
-        let _ = self.check_ark_expiry(req).await?;
+        let _ = self.check_ark_inner(req, true).await?;
         Ok(())
     }
 
-    /// Same checks as `check_ark`, also returning the coin's `expires_at` unix seconds if reported.
+    /// Same server/coin checks as `check_ark`, without requiring `checkpoint_tapscript_hex`
+    /// (Phase-1 exit requests have no transaction yet), returning `expires_at` unix seconds.
     pub async fn check_ark_expiry(&self, req: &DisputeRequest) -> Result<Option<u64>> {
+        self.check_ark_inner(req, false).await
+    }
+
+    async fn check_ark_inner(
+        &self,
+        req: &DisputeRequest,
+        check_checkpoint: bool,
+    ) -> Result<Option<u64>> {
         if self.ark_urls.is_empty() {
             return Ok(None);
         }
         let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
+        let verify = |info: &ArkInfo| {
+            if check_checkpoint {
+                check_ark_info(req, info)
+            } else {
+                check_ark_server(req, info)
+            }
+        };
         let mut last = String::new();
         for base in &self.ark_urls {
-            match self.read::<ArkInfo>(format!("{base}/v1/info")).await {
-                Ok(info) => check_ark_server(req, &info)?,
+            let (info, from_cache) = match self.ark_info_at(base, false).await {
+                Ok(pair) => pair,
                 Err(e) => {
                     last = format!("{e:#}");
                     continue;
+                }
+            };
+            if let Err(err) = verify(&info) {
+                if from_cache {
+                    match self.ark_info_at(base, true).await {
+                        Ok((fresh, _)) => verify(&fresh)?,
+                        Err(_) => return Err(err),
+                    }
+                } else {
+                    return Err(err);
                 }
             }
             match self.ark_coin_at(base, &op).await {
@@ -367,7 +438,30 @@ impl Chain {
     }
 
     async fn get(&self, url: String) -> Result<reqwest::Response> {
-        Ok(self.http.get(&url).timeout(REQUEST_TIMEOUT).send().await?)
+        let mut attempt = 0;
+        loop {
+            match self.http.get(&url).timeout(REQUEST_TIMEOUT).send().await {
+                Ok(res) => {
+                    let status = res.status();
+                    let transient = status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error();
+                    if !transient || attempt + 1 >= HTTP_MAX_ATTEMPTS {
+                        return Ok(res);
+                    }
+                }
+                Err(err) => {
+                    if attempt + 1 >= HTTP_MAX_ATTEMPTS {
+                        return Err(err.into());
+                    }
+                }
+            }
+            let wait_ms = HTTP_RETRY_BACKOFFS_MS
+                .get(attempt)
+                .copied()
+                .unwrap_or(1_200);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            attempt += 1;
+        }
     }
 
     async fn read<T: serde::de::DeserializeOwned>(&self, url: String) -> Result<T> {
@@ -671,5 +765,144 @@ mod tests {
             }
             assert!(check_ark_coin(&r, &c).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn caches_ark_info_and_retries_transient_errors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let info_hits = Arc::new(AtomicUsize::new(0));
+        let vtxo_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let signer_pk = "03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a";
+        let ck_leaf =
+            "03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac";
+        let pk_script = format!("5120{}", "ab".repeat(32));
+
+        let info_hits_t = Arc::clone(&info_hits);
+        let vtxo_hits_t = Arc::clone(&vtxo_hits);
+        let stop_t = Arc::clone(&stop);
+        let ck_leaf_t = ck_leaf.to_string();
+        let pk_script_t = pk_script.clone();
+
+        let server_handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let mut total = 0;
+                        while total < buf.len() {
+                            match stream.read(&mut buf[total..]) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    total += n;
+                                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..total]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, body) = if path.starts_with("/v1/info") {
+                            let n = info_hits_t.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                ("503 Service Unavailable", "busy".to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "signerPubkey": signer_pk,
+                                        "checkpointTapscript": ck_leaf_t,
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        } else if path.starts_with("/v1/indexer/vtxos") {
+                            let n = vtxo_hits_t.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                ("503 Service Unavailable", "busy".to_string())
+                            } else {
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "vtxos": [{
+                                            "amount": "10000",
+                                            "script": pk_script_t,
+                                            "isSpent": false,
+                                            "isSwept": false,
+                                            "isUnrolled": false,
+                                            "expiresAt": 1800000000u64,
+                                        }]
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        } else {
+                            ("404 Not Found", "not found".to_string())
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let chain = Chain::new(reqwest::Client::new(), &[], &[format!("http://{addr}")]);
+        let mut phase1 = req(&tx());
+        phase1.vtxo_outpoint = format!("{}:0", "ab".repeat(32));
+        phase1.vtxo_pk_script_hex = pk_script.clone();
+        phase1.ark_server_pubkey_hex = signer_pk[2..].to_string();
+        phase1.checkpoint_tapscript_hex = String::new();
+
+        // First call: /v1/info 503->200 (2 hits), /v1/indexer/vtxos 503->200 (2 hits)
+        let exp1 = chain.check_ark_expiry(&phase1).await.unwrap();
+        assert_eq!(exp1, Some(1_800_000_000));
+        // Second Phase-1 call: /v1/info comes from cache (0 new hits), vtxos fetched fresh (+1 hit)
+        let exp2 = chain.check_ark_expiry(&phase1).await.unwrap();
+        assert_eq!(exp2, Some(1_800_000_000));
+
+        // Phase-2 check_ark requires matching checkpoint_tapscript_hex
+        let mut wrong_ck = phase1.clone();
+        wrong_ck.checkpoint_tapscript_hex = "00".repeat(20);
+        // Cached /v1/info fails check -> force-refreshes once (+1 hit) -> still refuses
+        let err = format!("{:#}", chain.check_ark(&wrong_ck).await.unwrap_err());
+        assert!(err.contains("checkpoint leaf"), "{err}");
+
+        let mut phase2 = phase1.clone();
+        phase2.checkpoint_tapscript_hex = ck_leaf.to_string();
+        chain.check_ark(&phase2).await.unwrap();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
+
+        // 2 hits on initial 503->200 + 1 hit on force_refresh when wrong_ck failed = 3 total
+        assert_eq!(info_hits.load(Ordering::SeqCst), 3);
+        // 2 hits on first call (503->200) + 1 on second Phase-1 + 1 on Phase-2 = 4 total
+        assert_eq!(vtxo_hits.load(Ordering::SeqCst), 4);
     }
 }
