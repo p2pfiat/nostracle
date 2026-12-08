@@ -16,7 +16,8 @@
 //!    verified `kind: 88` + `kind: 89` slot attestations (zero ±1% drift band; ±1 sat rounding).
 
 use crate::dispute::{
-    compute_manifest_hash_v6_fields, oracle_xonly, verify_v6_manifest_fields, DisputeRequest,
+    compute_manifest_hash_v6_fields, oracle_xonly, verify_v6_manifest_fields,
+    verify_v7_manifest_fields, DisputeRequest, OraclePayoutScript, DEFAULT_WIPEOUT_THRESHOLD_BPS,
 };
 use crate::nip88;
 use crate::price::Fiat;
@@ -95,10 +96,30 @@ pub struct ExitRequest {
     pub dispute_mode: String,
     #[serde(default)]
     pub early_exit_fee_bps: u16,
+    #[serde(default)]
+    pub opening_fee_bps: u16,
+    #[serde(default = "default_fee_payer_role")]
+    pub fee_payer_role: String,
+    #[serde(default)]
+    pub exit_reserve_sats: u64,
+    #[serde(default)]
+    pub oracle_fee_sats: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracle_payout_scripts: Vec<OraclePayoutScript>,
+    #[serde(default = "default_wipeout_threshold_bps")]
+    pub wipeout_threshold_bps: u16,
 }
 
 fn default_side() -> String {
     "short".to_string()
+}
+
+fn default_fee_payer_role() -> String {
+    "user".to_string()
+}
+
+fn default_wipeout_threshold_bps() -> u16 {
+    DEFAULT_WIPEOUT_THRESHOLD_BPS
 }
 
 /// Persistent single-slot lock per `vtxo_outpoint` recorded during Phase 1.
@@ -114,6 +135,8 @@ pub struct ExitRequestLock {
     pub locked_at: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dispute_mode: String,
+    #[serde(default)]
+    pub near_ark_expiry: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +253,13 @@ pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
         target_slot_epoch: 0,
         slot_attestations: Vec::new(),
         early_exit_fee_bps: req.early_exit_fee_bps,
+        opening_fee_bps: req.opening_fee_bps,
+        fee_payer_role: req.fee_payer_role.clone(),
+        exit_reserve_sats: req.exit_reserve_sats,
+        oracle_fee_sats: req.oracle_fee_sats,
+        oracle_payout_scripts: req.oracle_payout_scripts.clone(),
+        wipeout_threshold_bps: req.wipeout_threshold_bps,
+        near_ark_expiry: false,
     }
 }
 
@@ -270,14 +300,18 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     existing_slot_unpriced: bool,
 ) -> Result<ExitRequestLock> {
     ensure!(
-        req.manifest_version == 6,
-        "request_exit requires manifest_version 6 (got {})",
+        matches!(req.manifest_version, 6 | 7),
+        "request_exit requires manifest_version 6 or 7 (got {})",
         req.manifest_version
     );
     let view = manifest_view(req);
     let own_xonly = oracle_xonly(oracle_sk);
     let own_hex = hex::encode(own_xonly.serialize());
-    verify_v6_manifest_fields(&view, Some(&own_xonly))?;
+    if req.manifest_version >= 7 {
+        verify_v7_manifest_fields(&view, Some(&own_xonly))?;
+    } else {
+        verify_v6_manifest_fields(&view, Some(&own_xonly))?;
+    }
     crate::dispute::verify_manifest_signatures(&view)?;
     ensure!(
         req.ends_at >= req.opened_at,
@@ -296,11 +330,11 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     );
 
     // Side-based authorization:
-    // - Short side may exit at any time (USD/EUR spending wallet).
-    // - Long side may exit from `ends_at` onwards, or <24h before Ark expiry.
-    if requester == long_pk && now < req.ends_at {
-        let near_ark_expiry =
-            ark_expires_at.is_some_and(|exp| exp <= now.saturating_add(ARK_EXPIRY_GRACE_SECS));
+    // - v6: Short side may exit at any time; Long side only >= ends_at or <24h before Ark expiry.
+    // - v7 (Measure #3): Symmetrical early exit — both short and long (user and LP) may exit any time.
+    let near_ark_expiry =
+        ark_expires_at.is_some_and(|exp| exp <= now.saturating_add(ARK_EXPIRY_GRACE_SECS));
+    if req.manifest_version == 6 && requester == long_pk && now < req.ends_at {
         ensure!(
             near_ark_expiry,
             "the term ends at {} (oracle time {now}); before that only the short side may request an exit",
@@ -381,6 +415,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         exit_request_sig_hex: req.exit_request_sig_hex.trim().to_lowercase(),
         locked_at: now,
         dispute_mode: req.dispute_mode.trim().to_lowercase(),
+        near_ark_expiry,
     };
     if replacing_abandoned {
         storage.replace_exit_lock(&req.vtxo_outpoint, lock)
@@ -632,6 +667,12 @@ mod tests {
             exit_request_sig_hex: String::new(),
             dispute_mode: String::new(),
             early_exit_fee_bps: 0,
+            opening_fee_bps: 0,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 0,
+            oracle_fee_sats: 0,
+            oracle_payout_scripts: Vec::new(),
+            wipeout_threshold_bps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
         };
         let view = manifest_view(&req);
         let mhash = compute_manifest_hash(&view);
@@ -725,6 +766,13 @@ mod tests {
             target_slot_epoch: 0,
             slot_attestations: Vec::new(),
             early_exit_fee_bps: 0,
+            opening_fee_bps: 0,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 0,
+            oracle_fee_sats: 0,
+            oracle_payout_scripts: Vec::new(),
+            wipeout_threshold_bps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
+            near_ark_expiry: false,
         };
         let digest = hex::encode(compute_manifest_hash_v6_fields(&m));
         assert_eq!(
@@ -1017,6 +1065,226 @@ mod tests {
             true,
         )
         .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_v7_exit_request(
+        side: &str,
+        currency: &str,
+        requester: u8,
+        opened_at: u64,
+        ends_at: u64,
+        target_slot_epoch: u64,
+    ) -> (ExitRequest, Vec<ScriptBuf>) {
+        let (mut req, leaves) = make_v6_exit_request(
+            side,
+            currency,
+            requester,
+            opened_at,
+            ends_at,
+            target_slot_epoch,
+        );
+        req.manifest_version = 7;
+        req.opening_fee_bps = 10;
+        req.fee_payer_role = "user".into();
+        req.exit_reserve_sats = 5_000;
+        req.oracle_fee_sats = 500;
+        req.oracle_payout_scripts = vec![0x21u8, 0x22u8, 0x23u8]
+            .into_iter()
+            .map(|b| crate::dispute::OraclePayoutScript {
+                pubkey_hex: xhex(b),
+                l1_script_hex: hex::encode(p2tr_script(0x90 + b).as_bytes()),
+                ark_script_hex: hex::encode(p2tr_script(0xc0 + b).as_bytes()),
+            })
+            .collect();
+        req.wipeout_threshold_bps = 1_000;
+        let view = manifest_view(&req);
+        let mhash = compute_manifest_hash(&view);
+        req.user_manifest_sig_hex = sign_digest(0x33, mhash);
+        req.lp_manifest_sig_hex = sign_digest(0x44, mhash);
+        let ehash = compute_exit_request_hash(&mhash, &req.requester_pubkey_hex, target_slot_epoch);
+        req.exit_request_sig_hex = sign_digest(requester, ehash);
+        (req, leaves)
+    }
+
+    #[test]
+    fn phase1_v7_symmetrical_early_exit_and_near_ark_expiry_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("nostracle-blind-v7-p1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = FileStorage::open(dir.join("events.json")).unwrap();
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let now = opened + 600;
+        let slot = ((now / 600) + 1) * 600;
+
+        // Symmetrical early exit (Measure #3): Long side (LP 0x44 when side="short") CAN request early exit in v7 even far from Ark expiry.
+        let (long_early, _) = make_v7_exit_request("short", "USD", 0x44, opened, ends_at, slot);
+        let lock_non_exp = evaluate_and_lock_exit_request(
+            &sk(0x21),
+            &long_early,
+            now,
+            Some(now + 48 * 3600),
+            &storage,
+        )
+        .unwrap();
+        assert!(!lock_non_exp.near_ark_expiry);
+
+        // Fresh coin with Ark expiry < 24h away records near_ark_expiry = true in lock.
+        let (mut short_exp, _) = make_v7_exit_request("short", "USD", 0x33, opened, ends_at, slot);
+        short_exp.vtxo_outpoint = format!("{}:1", "cc".repeat(32));
+        let view = manifest_view(&short_exp);
+        let mh = compute_manifest_hash(&view);
+        short_exp.user_manifest_sig_hex = sign_digest(0x33, mh);
+        short_exp.lp_manifest_sig_hex = sign_digest(0x44, mh);
+        short_exp.exit_request_sig_hex =
+            sign_digest(0x33, compute_exit_request_hash(&mh, &xhex(0x33), slot));
+        let lock_exp =
+            evaluate_and_lock_exit_request(&sk(0x21), &short_exp, now, Some(now + 3_600), &storage)
+                .unwrap();
+        assert!(lock_exp.near_ark_expiry);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2_v7_oracle_fees_fallback_leaf_and_spoof_guards() {
+        let dir =
+            std::env::temp_dir().join(format!("nostracle-blind-v7-p2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = FileStorage::open(dir.join("events.json")).unwrap();
+        let opened = 1_796_000_200u64;
+        let ends_at = opened + 86_400;
+        let now_p1 = opened + 43_200 - 300;
+        let slot = ((now_p1 / 600) + 1) * 600;
+
+        // Lock Phase 1 as User (0x33) with Ark expiry far away (> 24h) => lock.near_ark_expiry = false.
+        let (exit_req, leaves) = make_v7_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let lock = evaluate_and_lock_exit_request(
+            &sk(0x21),
+            &exit_req,
+            now_p1,
+            Some(now_p1 + 72 * 3600),
+            &storage,
+        )
+        .unwrap();
+        assert!(!lock.near_ark_expiry);
+
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_000).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 60_000).await;
+
+        let mut dreq = manifest_view(&exit_req);
+        dreq.dispute_timestamp = slot;
+        dreq.target_slot_epoch = slot;
+        dreq.miner_fee_sats = 350;
+        dreq.slot_attestations = vec![p1.clone(), p2.clone(), p3.clone()];
+
+        let (u_sats, l_sats, _) =
+            crate::dispute::compute_dispute_payouts_v7(&dreq, 60_000.0, &xhex(0x33), 2, false)
+                .unwrap();
+
+        let build_l1_v7_tx = |leaf_idx: usize,
+                              party_byte: u8,
+                              oracle_bytes: [u8; 2],
+                              oracle_amt: u64,
+                              u_val: u64,
+                              l_val: u64|
+         -> DisputeRequest {
+            let mut r = dreq.clone();
+            let leaf = &leaves[leaf_idx];
+            r.dispute_script_hex = hex::encode(leaf.as_bytes());
+            let mut sorted_oracles = oracle_bytes;
+            sorted_oracles.sort_by_key(|b| xhex(*b));
+            let mut outputs = vec![
+                TxOut {
+                    value: Amount::from_sat(u_val),
+                    script_pubkey: p2tr_script(0x11),
+                },
+                TxOut {
+                    value: Amount::from_sat(l_val),
+                    script_pubkey: p2tr_script(0x22),
+                },
+            ];
+            for b in sorted_oracles {
+                outputs.push(TxOut {
+                    value: Amount::from_sat(oracle_amt),
+                    script_pubkey: p2tr_script(0x90 + b),
+                });
+            }
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::all_zeros(), 0),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::from_consensus((1 << 22) | 4),
+                    witness: Witness::new(),
+                }],
+                output: outputs,
+            };
+            r.raw_tx_hex = hex::encode(serialize(&tx));
+            let prev = TxOut {
+                value: Amount::from_sat(333_334),
+                script_pubkey: p2tr_script(0xaa),
+            };
+            let lh = TapLeafHash::from_script(leaf, LeafVersion::TapScript);
+            let sh = SighashCache::new(&tx)
+                .taproot_script_spend_signature_hash(
+                    0,
+                    &Prevouts::All(&[prev]),
+                    lh,
+                    TapSighashType::Default,
+                )
+                .unwrap();
+            r.party_sig_hex = Some(sign_digest(party_byte, sh.to_byte_array()));
+            r
+        };
+
+        // Negative 1: Client spoofing `req.near_ark_expiry = true` cannot bypass `lock.near_ark_expiry = false`.
+        let (u_spoof, l_spoof, _) =
+            crate::dispute::compute_dispute_payouts_v7(&dreq, 60_000.0, &xhex(0x33), 2, true)
+                .unwrap();
+        let mut spoofed_req = build_l1_v7_tx(0, 0x33, [0x21, 0x22], 500, u_spoof, l_spoof);
+        spoofed_req.near_ark_expiry = true;
+        let err =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &spoofed_req, 0.0, 0, slot + 10, &storage)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("v7 exact payout mismatch"),
+            "{err:#}"
+        );
+
+        // Negative 2: Underpaid oracle fee output (499 instead of 500) rejected.
+        let bad_fee = build_l1_v7_tx(0, 0x33, [0x21, 0x22], 499, u_sats, l_sats + 2);
+        assert!(
+            evaluate_and_sign_dispute_locked(&sk(0x21), &bad_fee, 0.0, 0, slot + 10, &storage)
+                .is_err()
+        );
+
+        // Positive 1: Sign primary leaf 0 (User + 0x21 + 0x22).
+        let primary = build_l1_v7_tx(0, 0x33, [0x21, 0x22], 500, u_sats, l_sats);
+        let res1 =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &primary, 0.0, 0, slot + 10, &storage)
+                .unwrap();
+        assert_eq!(res1.user_payout_sats, u_sats);
+
+        // Positive 2: Round-2 fallback leaf signing after 60s grace using leaf 1 (User + 0x21 + 0x23) with same payouts!
+        let mut fallback = build_l1_v7_tx(1, 0x33, [0x21, 0x23], 500, u_sats, l_sats);
+        fallback.slot_attestations = vec![p1.clone(), p3.clone()];
+        let res2 =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &fallback, 0.0, 0, slot + 65, &storage)
+                .unwrap();
+        assert_ne!(res2.sighash_hex, res1.sighash_hex);
+        assert_eq!(res2.user_payout_sats, u_sats);
+
+        // Negative 3: Cherry-picking a different user/LP payout on fallback leaf is refused.
+        let mut cherry = build_l1_v7_tx(1, 0x33, [0x21, 0x23], 500, u_sats + 10, l_sats - 10);
+        cherry.slot_attestations = vec![p1, p3];
+        let err = evaluate_and_sign_dispute_locked(&sk(0x21), &cherry, 0.0, 0, slot + 65, &storage)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("already signed"), "{err:#}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

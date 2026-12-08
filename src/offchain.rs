@@ -15,8 +15,9 @@
 //! the term on, and the party of the leaf signs both transactions first.
 
 use crate::dispute::{
-    check_dispute_leaf, check_exact_payout, compute_dispute_payouts, oracle_xonly, sign_sighash,
-    DisputeRequest, DisputeResponse, MAX_SPOT_DRIFT_RATIO, PAYOUT_TOLERANCE_SATS,
+    check_dispute_leaf, check_exact_payout_ctx, compute_dispute_payouts, oracle_xonly,
+    resolve_v7_oracle_outputs, sign_sighash, DisputeRequest, DisputeResponse, MAX_SPOT_DRIFT_RATIO,
+    PAYOUT_TOLERANCE_SATS,
 };
 use anyhow::{bail, ensure, Context, Result};
 use kormir::bitcoin::absolute::LockTime;
@@ -184,9 +185,12 @@ pub struct ArkDispute {
     pub ck_sighash: [u8; 32],
     pub user_sats: u64,
     pub lp_sats: u64,
+    pub party_hex: String,
+    pub oracle_count: usize,
+    pub total_oracle_fees: u64,
 }
 
-/// Every check of an offchain dispute but the price: the manifest's v5 fields, the leaf, who asks,
+/// Every check of an offchain dispute but the price: the manifest's v5+ fields, the leaf, who asks,
 /// the shape of both transactions, and the party's signatures on both. Call after the manifest
 /// signatures are verified.
 pub fn check_ark_dispute(
@@ -195,8 +199,8 @@ pub fn check_ark_dispute(
     now: u64,
 ) -> Result<ArkDispute> {
     ensure!(
-        matches!(req.manifest_version, 5 | 6),
-        "an offchain dispute needs a v5 or v6 manifest"
+        matches!(req.manifest_version, 5..=7),
+        "an offchain dispute needs a v5, v6 or v7 manifest"
     );
     ensure!(req.bounty_sats == 0, "an offchain dispute pays no bounty");
     ensure!(
@@ -207,7 +211,10 @@ pub fn check_ark_dispute(
     // the leaf: committed, with this oracle's key, the server of the manifest last
     let leaf_hash = check_dispute_leaf(req, oracle)?;
     let leaf = hex_script("dispute_script_hex", &req.dispute_script_hex)?;
-    let (party, _oracles, server) = ark_leaf_keys(&leaf)?;
+    let (party, leaf_oracles, server) = ark_leaf_keys(&leaf)?;
+    let oracle_outs = resolve_v7_oracle_outputs(req, &leaf_oracles, true)?;
+    let oracle_count = oracle_outs.len();
+    let total_oracle_fees: u64 = oracle_outs.iter().map(|(_, a)| *a).sum();
     ensure!(
         hex::encode(server).eq_ignore_ascii_case(req.ark_server_pubkey_hex.trim()),
         "the dispute leaf does not end with the manifest's Arkade server key"
@@ -287,9 +294,10 @@ pub fn check_ark_dispute(
         ark.input[0].previous_output == OutPoint::new(ck.compute_txid(), 0),
         "the Ark transaction does not spend the checkpoint"
     );
+    let expected_ark_outs = 2 + oracle_count + 1;
     ensure!(
-        ark.output.len() == 3,
-        "the Ark transaction must have 3 outputs (got {})",
+        ark.output.len() == expected_ark_outs,
+        "the Ark transaction must have {expected_ark_outs} outputs (got {})",
         ark.output.len()
     );
     let user_script = hex_script("user_ark_script_hex", &req.user_ark_script_hex)?;
@@ -302,15 +310,28 @@ pub fn check_ark_dispute(
         ark.output[1].script_pubkey == lp_script,
         "output[1] is not the manifest's LP Ark script"
     );
+    for (idx, (exp_script, exp_amt)) in oracle_outs.iter().enumerate() {
+        let out = &ark.output[2 + idx];
+        ensure!(
+            out.script_pubkey == *exp_script && out.value.to_sat() == *exp_amt,
+            "Ark output[{}] oracle fee mismatch: got {} sats, expected {exp_amt} sats",
+            2 + idx,
+            out.value.to_sat()
+        );
+    }
     ensure!(
-        is_anchor(&ark.output[2]),
-        "Ark output[2] is not a zero-value P2A anchor"
+        is_anchor(&ark.output[2 + oracle_count]),
+        "Ark output[{}] is not a zero-value P2A anchor",
+        2 + oracle_count
     );
     let user_sats = ark.output[0].value.to_sat();
     let lp_sats = ark.output[1].value.to_sat();
     ensure!(
-        user_sats.checked_add(lp_sats) == Some(req.total_collateral_sats),
-        "the payouts ({user_sats} + {lp_sats}) must add up to the coin ({})",
+        user_sats
+            .checked_add(lp_sats)
+            .and_then(|s| s.checked_add(total_oracle_fees))
+            == Some(req.total_collateral_sats),
+        "the payouts ({user_sats} + {lp_sats} + {total_oracle_fees}) must add up to the coin ({})",
         req.total_collateral_sats
     );
 
@@ -345,6 +366,9 @@ pub fn check_ark_dispute(
         ck_sighash,
         user_sats,
         lp_sats,
+        party_hex: hex::encode(party),
+        oracle_count,
+        total_oracle_fees,
     })
 }
 
@@ -437,15 +461,35 @@ pub fn evaluate_and_sign(
     sign_both(oracle_sk, req, &d, base)
 }
 
-/// First signature (v6 Blind Oracle): exact slot price (±1 sat rounding, zero 1% band), then both sigs.
+/// First signature (v6/v7 Blind Oracle): exact slot price (±1 sat rounding, zero 1% band), then both sigs.
 pub fn evaluate_and_sign_exact(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
     exact_spot_price: f64,
     now: u64,
 ) -> Result<DisputeResponse> {
+    evaluate_and_sign_exact_ctx(oracle_sk, req, exact_spot_price, now, None, None)
+}
+
+pub(crate) fn evaluate_and_sign_exact_ctx(
+    oracle_sk: &SecretKey,
+    req: &DisputeRequest,
+    exact_spot_price: f64,
+    now: u64,
+    forcing_party_override: Option<&str>,
+    near_ark_expiry_override: Option<bool>,
+) -> Result<DisputeResponse> {
     let d = check_ark_dispute(req, &oracle_xonly(oracle_sk), now)?;
-    let accrued_fiat = check_exact_payout(req, d.user_sats, exact_spot_price)?;
+    let forcing_hex = forcing_party_override.unwrap_or(&d.party_hex);
+    let near_expiry = near_ark_expiry_override.unwrap_or(req.near_ark_expiry);
+    let accrued_fiat = check_exact_payout_ctx(
+        req,
+        d.user_sats,
+        exact_spot_price,
+        forcing_hex,
+        d.oracle_count,
+        near_expiry,
+    )?;
     let base = DisputeResponse {
         contract_id: req.contract_id.clone(),
         oracle_pubkey_hex: String::new(),
@@ -468,6 +512,8 @@ pub fn evaluate_and_sign_exact(
 
 /// The coin is locked to an earlier signature: only the same Ark transaction (which also fixes the
 /// checkpoint) is signed again, for any committed leaf with this oracle's key, without re-pricing.
+/// In v7 with oracle fees, a Round-2 fallback leaf changes the oracle outputs & txid while preserving
+/// exact user and LP payouts.
 pub fn resign_locked(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
@@ -475,8 +521,14 @@ pub fn resign_locked(
     now: u64,
 ) -> Result<DisputeResponse> {
     let d = check_ark_dispute(req, &oracle_xonly(oracle_sk), now)?;
+    let allow_v7_fallback = req.manifest_version >= 7
+        && req.oracle_fee_sats > 0
+        && d.leaf_hash.to_string() != existing.leaf_hash_hex
+        && d.user_sats == existing.user_payout_sats
+        && d.lp_sats == existing.lp_payout_sats
+        && d.total_oracle_fees > 0;
     ensure!(
-        existing.txid_hex == d.ark_txid,
+        existing.txid_hex == d.ark_txid || allow_v7_fallback,
         "vtxo_outpoint {} already signed for dispute tx {} (sighash {}); single-sign lock prevents cherry-picking",
         req.vtxo_outpoint,
         if existing.txid_hex.is_empty() { "(pre-v2 lock)" } else { existing.txid_hex.as_str() },
@@ -738,5 +790,303 @@ mod tests {
             hex::decode(f["manifest"]["dispute_script_hex"].as_str().unwrap()).unwrap(),
         );
         assert!(ark_leaf_keys(&l1).is_err());
+    }
+
+    #[tokio::test]
+    async fn v7_offchain_oracle_fees_fallback_leaf_and_tamper_guards() {
+        use kormir::bitcoin::blockdata::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY};
+        use kormir::bitcoin::blockdata::script::Builder;
+        use nostr_sdk::prelude::JsonUtil;
+
+        let f = fixture();
+        let dir =
+            std::env::temp_dir().join(format!("nostracle-v7-offchain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = crate::storage::FileStorage::open(dir.join("events.json")).unwrap();
+
+        let secp = Secp256k1::new();
+        let xhex = |b: u8| -> String {
+            let kp = Keypair::from_secret_key(&secp, &sk(b));
+            hex::encode(kp.x_only_public_key().0.serialize())
+        };
+        let oracle_xbytes = |b: u8| -> [u8; 32] {
+            Keypair::from_secret_key(&secp, &sk(b))
+                .x_only_public_key()
+                .0
+                .serialize()
+        };
+        let p2tr = |b: u8| -> ScriptBuf {
+            ScriptBuf::from_bytes(vec![0x51, 0x20].into_iter().chain([b; 32]).collect())
+        };
+        let build_ark_leaf = |party: u8, o1: u8, o2: u8, server_hex: &str| -> ScriptBuf {
+            let srv: [u8; 32] = hex::decode(server_hex).unwrap().try_into().unwrap();
+            let pb = oracle_xbytes(party);
+            let mut ob = [oracle_xbytes(o1), oracle_xbytes(o2)];
+            ob.sort();
+            Builder::new()
+                .push_slice(pb)
+                .push_opcode(OP_CHECKSIGVERIFY)
+                .push_slice(ob[0])
+                .push_opcode(OP_CHECKSIGVERIFY)
+                .push_slice(ob[1])
+                .push_opcode(OP_CHECKSIGVERIFY)
+                .push_slice(srv)
+                .push_opcode(OP_CHECKSIG)
+                .into_script()
+        };
+
+        let server_hex = f["manifest"]["ark_server_pubkey_hex"].as_str().unwrap();
+        let ck_leaf = ScriptBuf::from_bytes(
+            hex::decode(f["checkpoint_tapscript_hex"].as_str().unwrap()).unwrap(),
+        );
+        let leaf0 = build_ark_leaf(0x33, 0x21, 0x22, server_hex);
+        let leaf1 = build_ark_leaf(0x33, 0x22, 0x23, server_hex);
+        let leaf_hashes: Vec<String> = [&leaf0, &leaf1]
+            .iter()
+            .map(|l| {
+                TapLeafHash::from_script(l, kormir::bitcoin::taproot::LeafVersion::TapScript)
+                    .to_string()
+            })
+            .collect();
+
+        let opened = 1_795_000_200u64;
+        let ends_at = opened + 86_400;
+        let slot = opened + 43_200;
+        let mut req = request();
+        req.manifest_version = 7;
+        req.opened_at = opened;
+        req.ends_at = ends_at;
+        req.dispute_timestamp = slot;
+        req.target_slot_epoch = slot;
+        req.slot_interval_secs = 600;
+        req.oracle_quorum_threshold = 2;
+        let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
+        opks.sort();
+        req.oracle_pubkeys_hex = opks;
+        req.user_pubkey_hex = xhex(0x33);
+        req.lp_pubkey_hex = xhex(0x44);
+        req.dispute_leaf_hashes_hex = leaf_hashes;
+        req.opening_fee_bps = 10;
+        req.fee_payer_role = "user".into();
+        req.exit_reserve_sats = 5_000;
+        req.oracle_fee_sats = 500;
+        req.oracle_payout_scripts = vec![0x21u8, 0x22, 0x23]
+            .into_iter()
+            .map(|b| crate::dispute::OraclePayoutScript {
+                pubkey_hex: xhex(b),
+                l1_script_hex: hex::encode(p2tr(0x90 + b).as_bytes()),
+                ark_script_hex: hex::encode(p2tr(0xc0 + b).as_bytes()),
+            })
+            .collect();
+        req.wipeout_threshold_bps = 1_000;
+
+        // Re-sign manifest with user (0x33) and lp (0x44).
+        let msg = Message::from_digest(compute_manifest_hash(&req));
+        let u_kp = Keypair::from_secret_key(&secp, &sk(0x33));
+        let l_kp = Keypair::from_secret_key(&secp, &sk(0x44));
+        req.user_manifest_sig_hex =
+            hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &u_kp).as_ref());
+        req.lp_manifest_sig_hex = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &l_kp).as_ref());
+
+        // Create slot proofs and lock Phase 1 (User 0x33)
+        let mk_proof = |b: u8, price: i64| {
+            let pdir = dir.join(format!("p-{b}"));
+            async move {
+                let _ = std::fs::remove_dir_all(&pdir);
+                let st = crate::storage::FileStorage::open(pdir.join("events.json")).unwrap();
+                let o = kormir::Oracle::from_signing_key(st, sk(b)).unwrap();
+                let ev_id = format!("btcusd-{slot}");
+                let ann = o
+                    .create_numeric_event(ev_id.clone(), 20, false, 0, "USD".into(), slot as u32)
+                    .await
+                    .unwrap();
+                let att = o.sign_numeric_event(ev_id, price).await.unwrap();
+                let keys = nostr_sdk::Keys::parse(&hex::encode(sk(b).secret_bytes())).unwrap();
+                let ann_ev = crate::nip88::announcement_event(
+                    &keys,
+                    &ann,
+                    &["wss://relay.example".into()],
+                    None,
+                )
+                .unwrap();
+                let att_ev =
+                    crate::nip88::attestation_event(&keys, &att, "USD", ann_ev.id).unwrap();
+                crate::blind::SlotAttestationProof {
+                    announcement_event_json: ann_ev.as_json(),
+                    attestation_event_json: att_ev.as_json(),
+                }
+            }
+        };
+        let p1 = mk_proof(0x21, 100_000).await;
+        let p2 = mk_proof(0x22, 100_000).await;
+        let p3 = mk_proof(0x23, 100_000).await;
+
+        let exit_req = crate::blind::ExitRequest {
+            contract_id: req.contract_id.clone(),
+            vtxo_outpoint: req.vtxo_outpoint.clone(),
+            currency: req.currency.clone(),
+            side: req.side.clone(),
+            total_collateral_sats: req.total_collateral_sats,
+            notional_fiat: req.notional_fiat,
+            opened_at: req.opened_at,
+            funding_rate_bps_per_day: req.funding_rate_bps_per_day,
+            user_pubkey_hex: req.user_pubkey_hex.clone(),
+            lp_pubkey_hex: req.lp_pubkey_hex.clone(),
+            user_manifest_sig_hex: req.user_manifest_sig_hex.clone(),
+            lp_manifest_sig_hex: req.lp_manifest_sig_hex.clone(),
+            vtxo_pk_script_hex: req.vtxo_pk_script_hex.clone(),
+            dispute_script_hex: req.dispute_script_hex.clone(),
+            user_payout_script_hex: req.user_payout_script_hex.clone(),
+            lp_payout_script_hex: req.lp_payout_script_hex.clone(),
+            manifest_version: 7,
+            dispute_leaf_hashes_hex: req.dispute_leaf_hashes_hex.clone(),
+            ends_at: req.ends_at,
+            user_ark_script_hex: req.user_ark_script_hex.clone(),
+            lp_ark_script_hex: req.lp_ark_script_hex.clone(),
+            ark_server_pubkey_hex: req.ark_server_pubkey_hex.clone(),
+            slot_interval_secs: req.slot_interval_secs,
+            oracle_quorum_threshold: req.oracle_quorum_threshold,
+            oracle_pubkeys_hex: req.oracle_pubkeys_hex.clone(),
+            requester_pubkey_hex: xhex(0x33),
+            target_slot_epoch: slot,
+            exit_request_sig_hex: {
+                let eh = crate::blind::compute_exit_request_hash(
+                    &compute_manifest_hash(&req),
+                    &xhex(0x33),
+                    slot,
+                );
+                hex::encode(
+                    secp.sign_schnorr_no_aux_rand(&Message::from_digest(eh), &u_kp)
+                        .as_ref(),
+                )
+            },
+            dispute_mode: "ark".into(),
+            early_exit_fee_bps: req.early_exit_fee_bps,
+            opening_fee_bps: req.opening_fee_bps,
+            fee_payer_role: req.fee_payer_role.clone(),
+            exit_reserve_sats: req.exit_reserve_sats,
+            oracle_fee_sats: req.oracle_fee_sats,
+            oracle_payout_scripts: req.oracle_payout_scripts.clone(),
+            wipeout_threshold_bps: req.wipeout_threshold_bps,
+        };
+        crate::blind::evaluate_and_lock_exit_request(
+            &sk(0x22),
+            &exit_req,
+            opened + 43_000,
+            None,
+            &storage,
+        )
+        .unwrap();
+
+        let (u_sats, l_sats, _) =
+            crate::dispute::compute_dispute_payouts_v7(&req, 100_000.0, &xhex(0x33), 2, false)
+                .unwrap();
+
+        let build_offchain = |leaf: &ScriptBuf,
+                              obytes: [u8; 2],
+                              oracle_amt: u64,
+                              u_val: u64,
+                              l_val: u64,
+                              proofs: Vec<crate::blind::SlotAttestationProof>|
+         -> DisputeRequest {
+            let mut r = req.clone();
+            r.slot_attestations = proofs;
+            r.dispute_script_hex = hex::encode(leaf.as_bytes());
+            let ck_spk = checkpoint_output_script(&ck_leaf, leaf).unwrap();
+            r.raw_ck_tx_hex = edit_tx(&r.raw_ck_tx_hex, |tx| {
+                tx.output[0].value = Amount::from_sat(r.total_collateral_sats);
+                tx.output[0].script_pubkey = ck_spk;
+            });
+            let ck_tx: Transaction = deserialize(&hex::decode(&r.raw_ck_tx_hex).unwrap()).unwrap();
+            let ck_txid = ck_tx.compute_txid();
+            let mut sorted = obytes;
+            sorted.sort_by_key(|b| xhex(*b));
+            let u_ark = ScriptBuf::from_bytes(hex::decode(&r.user_ark_script_hex).unwrap());
+            let l_ark = ScriptBuf::from_bytes(hex::decode(&r.lp_ark_script_hex).unwrap());
+            r.raw_tx_hex = edit_tx(&r.raw_tx_hex, |tx| {
+                tx.input[0].previous_output.txid = ck_txid;
+                tx.input[0].previous_output.vout = 0;
+                let anchor = tx.output.last().unwrap().clone();
+                tx.output = vec![
+                    TxOut {
+                        value: Amount::from_sat(u_val),
+                        script_pubkey: u_ark,
+                    },
+                    TxOut {
+                        value: Amount::from_sat(l_val),
+                        script_pubkey: l_ark,
+                    },
+                ];
+                for b in sorted {
+                    tx.output.push(TxOut {
+                        value: Amount::from_sat(oracle_amt),
+                        script_pubkey: p2tr(0xc0 + b),
+                    });
+                }
+                tx.output.push(anchor);
+            });
+            sign_as_party(&mut r);
+            r
+        };
+
+        // Negative: tampered oracle script rejected.
+        let mut bad_oracle_spk = build_offchain(
+            &leaf0,
+            [0x21, 0x22],
+            500,
+            u_sats,
+            l_sats,
+            vec![p1.clone(), p2.clone(), p3.clone()],
+        );
+        bad_oracle_spk.raw_tx_hex = edit_tx(&bad_oracle_spk.raw_tx_hex, |tx| {
+            tx.output[2].script_pubkey = p2tr(0xff);
+        });
+        sign_as_party(&mut bad_oracle_spk);
+        let err = crate::dispute::evaluate_and_sign_dispute_locked(
+            &sk(0x22),
+            &bad_oracle_spk,
+            0.0,
+            0,
+            slot + 10,
+            &storage,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("oracle fee"), "{err:#}");
+
+        // Positive 1: Sign primary leaf0 (0x21 + 0x22)
+        let primary = build_offchain(
+            &leaf0,
+            [0x21, 0x22],
+            500,
+            u_sats,
+            l_sats,
+            vec![p1, p2.clone(), p3.clone()],
+        );
+        let res1 = crate::dispute::evaluate_and_sign_dispute_locked(
+            &sk(0x22),
+            &primary,
+            0.0,
+            0,
+            slot + 10,
+            &storage,
+        )
+        .unwrap();
+        assert_eq!(res1.user_payout_sats, u_sats);
+
+        // Positive 2: Round-2 fallback leaf1 (0x22 + 0x23) with same payouts succeeds after grace!
+        let fallback = build_offchain(&leaf1, [0x22, 0x23], 500, u_sats, l_sats, vec![p2, p3]);
+        let res2 = crate::dispute::evaluate_and_sign_dispute_locked(
+            &sk(0x22),
+            &fallback,
+            0.0,
+            0,
+            slot + 65,
+            &storage,
+        )
+        .unwrap();
+        assert_ne!(res2.ark_signature_hex, res1.ark_signature_hex);
+        assert_eq!(res2.user_payout_sats, u_sats);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
