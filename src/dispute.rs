@@ -80,11 +80,25 @@ const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
 const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
 const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
 const MANIFEST_TAG_V6: &[u8] = b"p2pfiat/dispute-manifest/v6";
+const MANIFEST_TAG_V7: &[u8] = b"p2pfiat/dispute-manifest/v7";
 /// The user's consent to a forced exit before `ends_at`, over the manifest hash.
 const EXIT_CONSENT_TAG: &[u8] = b"p2pfiat/exit-consent/v1";
 /// Upper bound on committed dispute leaves (C(10,5) = 252), so a request cannot make the
 /// oracle hash an unbounded list.
 const MAX_DISPUTE_LEAVES: usize = 256;
+pub const MAX_OPENING_FEE_BPS: u16 = 200;
+pub const MAX_EXIT_RESERVE_BPS: u16 = 500;
+pub const MIN_ORACLE_FEE_SATS: u64 = 350;
+pub const MAX_ORACLE_FEE_SATS: u64 = 2_000;
+pub const DEFAULT_WIPEOUT_THRESHOLD_BPS: u16 = 1_000;
+pub const MAX_WIPEOUT_THRESHOLD_BPS: u16 = 2_500;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OraclePayoutScript {
+    pub pubkey_hex: String,
+    pub l1_script_hex: String,
+    pub ark_script_hex: String,
+}
 
 /// The largest bounty a dispute of a pool this size may pay.
 pub fn max_bounty_sats(total_collateral_sats: u64) -> u64 {
@@ -200,10 +214,39 @@ pub struct DisputeRequest {
     /// v6 Blind Oracles: optional early forced-exit fee (0..=100 bps of notional) before `ends_at`.
     #[serde(default)]
     pub early_exit_fee_bps: u16,
+    /// v7 Measure #3: maker-set opening fee (0..=200 bps of notional), vests over the term.
+    #[serde(default)]
+    pub opening_fee_bps: u16,
+    /// v7 Measure #3: which role paid the opening fee (`"user"` or `"lp"`).
+    #[serde(default = "default_fee_payer_role")]
+    pub fee_payer_role: String,
+    /// v7 Measure #8: symmetric per-party exit reserve locked inside `total_collateral_sats`.
+    #[serde(default)]
+    pub exit_reserve_sats: u64,
+    /// v7 Measure #2: fixed fee per signing oracle included inside the settlement payout tx.
+    #[serde(default)]
+    pub oracle_fee_sats: u64,
+    /// v7 Measure #2: committed L1 & Ark payout scripts per oracle pubkey.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oracle_payout_scripts: Vec<OraclePayoutScript>,
+    /// v7 Measure #3/#8: equity threshold (bps of base pool) below which counterparty exit is exempt (E7).
+    #[serde(default = "default_wipeout_threshold_bps")]
+    pub wipeout_threshold_bps: u16,
+    /// Optional non-manifest flag indicating Ark expiry grace for direct evaluation paths.
+    #[serde(default)]
+    pub near_ark_expiry: bool,
 }
 
 /// Hard cap on optional manifest-committed early forced-exit fee (1.00% of notional).
 pub const MAX_EARLY_EXIT_FEE_BPS: u16 = 100;
+
+fn default_fee_payer_role() -> String {
+    "user".to_string()
+}
+
+fn default_wipeout_threshold_bps() -> u16 {
+    DEFAULT_WIPEOUT_THRESHOLD_BPS
+}
 
 fn default_side() -> String {
     "short".to_string()
@@ -265,11 +308,37 @@ fn canonical_oracle_pubkeys(req: &DisputeRequest) -> String {
     keys.join(",")
 }
 
+/// Canonical v7 oracle payout scripts: `pubkey:l1_script:ark_script` sorted by pubkey.
+fn canonical_oracle_payout_scripts(req: &DisputeRequest) -> String {
+    if req.oracle_fee_sats == 0 {
+        return String::new();
+    }
+    let mut entries: Vec<(String, String, String)> = req
+        .oracle_payout_scripts
+        .iter()
+        .map(|e| {
+            (
+                e.pubkey_hex.trim().to_lowercase(),
+                e.l1_script_hex.trim().to_lowercase(),
+                e.ark_script_hex.trim().to_lowercase(),
+            )
+        })
+        .filter(|(pk, _, _)| !pk.is_empty())
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(pk, l1, ark)| format!("{pk}:{l1}:{ark}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Compute the deterministic BIP-340 tagged hash binding all immutable contract terms and
 /// payout scripts so neither party can spoof outputs: `p2pfiat/dispute-manifest/v1` over the
-/// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2..=v6` over all committed leaf hashes.
+/// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2..=v7` over all committed leaf hashes.
 pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     let (tag, dispute_field) = match req.manifest_version {
+        7 => (MANIFEST_TAG_V7, canonical_leaf_hashes(req)),
         6 => (MANIFEST_TAG_V6, canonical_leaf_hashes(req)),
         5 => (MANIFEST_TAG_V5, canonical_leaf_hashes(req)),
         4 => (MANIFEST_TAG_V4, canonical_leaf_hashes(req)),
@@ -314,6 +383,22 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
             req.oracle_quorum_threshold,
             canonical_oracle_pubkeys(req),
             req.early_exit_fee_bps,
+        ));
+    }
+    if req.manifest_version >= 7 {
+        let role = if req.fee_payer_role.trim().is_empty() {
+            "user".to_string()
+        } else {
+            req.fee_payer_role.trim().to_lowercase()
+        };
+        canonical.push_str(&format!(
+            "|{}|{}|{}|{}|{}|{}",
+            req.opening_fee_bps,
+            role,
+            req.exit_reserve_sats,
+            req.oracle_fee_sats,
+            canonical_oracle_payout_scripts(req),
+            req.wipeout_threshold_bps,
         ));
     }
     tagged_hash(tag, canonical.as_bytes())
@@ -361,6 +446,73 @@ pub(crate) fn verify_v6_manifest_fields(
             seen.contains(&own_hex),
             "oracle {own_hex} is not in v6 manifest oracle_pubkeys_hex"
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v7_manifest_fields(
+    req: &DisputeRequest,
+    own_xonly: Option<&XOnlyPublicKey>,
+) -> Result<()> {
+    verify_v6_manifest_fields(req, own_xonly)?;
+    let role = if req.fee_payer_role.trim().is_empty() {
+        "user".to_string()
+    } else {
+        req.fee_payer_role.trim().to_lowercase()
+    };
+    ensure!(
+        req.opening_fee_bps <= MAX_OPENING_FEE_BPS,
+        "v7 manifest opening_fee_bps {} exceeds cap {}",
+        req.opening_fee_bps,
+        MAX_OPENING_FEE_BPS
+    );
+    ensure!(
+        !(req.opening_fee_bps > 0 && req.early_exit_fee_bps > 0),
+        "v7 manifest cannot combine opening_fee_bps with legacy early_exit_fee_bps"
+    );
+    ensure!(
+        role == "user" || role == "lp",
+        "v7 manifest fee_payer_role must be 'user' or 'lp'"
+    );
+    let max_reserve = (req.total_collateral_sats / 20).saturating_add(2);
+    ensure!(
+        req.exit_reserve_sats <= max_reserve,
+        "v7 manifest exit_reserve_sats {} exceeds per-side cap {max_reserve}",
+        req.exit_reserve_sats
+    );
+    ensure!(
+        req.oracle_fee_sats == 0
+            || (MIN_ORACLE_FEE_SATS..=MAX_ORACLE_FEE_SATS).contains(&req.oracle_fee_sats),
+        "v7 manifest oracle_fee_sats {} must be 0 or {}..={}",
+        req.oracle_fee_sats,
+        MIN_ORACLE_FEE_SATS,
+        MAX_ORACLE_FEE_SATS
+    );
+    ensure!(
+        req.wipeout_threshold_bps <= MAX_WIPEOUT_THRESHOLD_BPS,
+        "v7 manifest wipeout_threshold_bps {} exceeds cap {}",
+        req.wipeout_threshold_bps,
+        MAX_WIPEOUT_THRESHOLD_BPS
+    );
+    if req.oracle_fee_sats > 0 {
+        for raw_pk in &req.oracle_pubkeys_hex {
+            let pk = raw_pk.trim().to_lowercase();
+            let entry = req
+                .oracle_payout_scripts
+                .iter()
+                .find(|e| e.pubkey_hex.trim().eq_ignore_ascii_case(&pk));
+            let e = entry.with_context(|| {
+                format!("v7 manifest with oracle_fee_sats > 0 lacks payout scripts for oracle {pk}")
+            })?;
+            let l1_bytes =
+                hex::decode(e.l1_script_hex.trim()).context("invalid v7 oracle l1_script_hex")?;
+            let ark_bytes =
+                hex::decode(e.ark_script_hex.trim()).context("invalid v7 oracle ark_script_hex")?;
+            ensure!(
+                !l1_bytes.is_empty() && !ark_bytes.is_empty(),
+                "v7 oracle payout scripts for {pk} must be non-empty"
+            );
+        }
     }
     Ok(())
 }
@@ -413,7 +565,7 @@ fn check_exit_allowed(req: &DisputeRequest, now: u64) -> Result<()> {
 
 pub(crate) fn verify_manifest_signatures(req: &DisputeRequest) -> Result<()> {
     ensure!(
-        matches!(req.manifest_version, 1..=6),
+        matches!(req.manifest_version, 1..=7),
         "unsupported manifest_version {}",
         req.manifest_version
     );
@@ -422,10 +574,12 @@ pub(crate) fn verify_manifest_signatures(req: &DisputeRequest) -> Result<()> {
             !req.user_ark_script_hex.trim().is_empty()
                 && !req.lp_ark_script_hex.trim().is_empty()
                 && req.ark_server_pubkey_hex.trim().len() == 64,
-            "a v5 or v6 manifest needs user_ark_script_hex, lp_ark_script_hex and ark_server_pubkey_hex"
+            "a v5+ manifest needs user_ark_script_hex, lp_ark_script_hex and ark_server_pubkey_hex"
         );
     }
-    if req.manifest_version >= 6 {
+    if req.manifest_version >= 7 {
+        verify_v7_manifest_fields(req, None)?;
+    } else if req.manifest_version >= 6 {
         verify_v6_manifest_fields(req, None)?;
     }
     ensure!(
@@ -515,9 +669,9 @@ pub(crate) fn check_dispute_leaf(
     Ok(leaf_hash)
 }
 
-/// The party key of a v4 dispute leaf, which must be exactly
+/// The party key and oracle keys of a v4+ L1 dispute leaf:
 /// `<csv> CSV DROP <party> CHECKSIGVERIFY (<oracle> CHECKSIGVERIFY)* <oracle> CHECKSIG`.
-fn leaf_party_key(script: &ScriptBuf) -> Result<[u8; 32]> {
+pub(crate) fn l1_leaf_keys(script: &ScriptBuf) -> Result<([u8; 32], Vec<[u8; 32]>)> {
     use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CSV, OP_DROP};
     let ins: Vec<Instruction> = script
         .instructions()
@@ -540,18 +694,53 @@ fn leaf_party_key(script: &ScriptBuf) -> Result<[u8; 32]> {
         op(1) == Some(OP_CSV) && op(2) == Some(OP_DROP),
         "dispute leaf is not a v4 leaf"
     );
+    let mut all_keys = Vec::with_capacity((ins.len() - 3) / 2);
     for i in (3..ins.len()).step_by(2) {
         let want = if i + 2 == ins.len() {
             OP_CHECKSIG
         } else {
             OP_CHECKSIGVERIFY
         };
-        ensure!(
-            key(i).is_some() && op(i + 1) == Some(want),
-            "dispute leaf is not a v4 leaf"
-        );
+        let k = key(i).context("dispute leaf is not a v4 leaf")?;
+        ensure!(op(i + 1) == Some(want), "dispute leaf is not a v4 leaf");
+        all_keys.push(k);
     }
-    key(3).context("dispute leaf is not a v4 leaf")
+    let party = all_keys.remove(0);
+    Ok((party, all_keys))
+}
+
+fn leaf_party_key(script: &ScriptBuf) -> Result<[u8; 32]> {
+    l1_leaf_keys(script).map(|(party, _)| party)
+}
+
+/// Resolve sorted per-oracle fee `(script_pubkey, oracle_fee_sats)` outputs for a v7 manifest.
+pub(crate) fn resolve_v7_oracle_outputs(
+    req: &DisputeRequest,
+    leaf_oracles: &[[u8; 32]],
+    is_ark: bool,
+) -> Result<Vec<(ScriptBuf, u64)>> {
+    if req.manifest_version < 7 || req.oracle_fee_sats == 0 {
+        return Ok(Vec::new());
+    }
+    let mut pub_hexes: Vec<String> = leaf_oracles.iter().map(hex::encode).collect();
+    pub_hexes.sort();
+    let mut outs = Vec::with_capacity(pub_hexes.len());
+    for pk in pub_hexes {
+        let entry = req
+            .oracle_payout_scripts
+            .iter()
+            .find(|e| e.pubkey_hex.trim().eq_ignore_ascii_case(&pk))
+            .with_context(|| format!("v7 manifest lacks payout scripts for oracle {pk}"))?;
+        let raw = if is_ark {
+            &entry.ark_script_hex
+        } else {
+            &entry.l1_script_hex
+        };
+        let bytes = hex::decode(raw.trim()).context("invalid v7 oracle payout script hex")?;
+        ensure!(!bytes.is_empty(), "empty v7 oracle payout script for {pk}");
+        outs.push((ScriptBuf::from_bytes(bytes), req.oracle_fee_sats));
+    }
+    Ok(outs)
 }
 
 /// v4 and v5 onchain: the leaf holds the key of the user or the LP, and that party signed exactly
@@ -660,11 +849,190 @@ fn compute_fiat_payout_sats(target_fiat: f64, spot_price: f64, distributable: u6
     raw.clamp(DUST_SATS, max_out.max(DUST_SATS))
 }
 
+fn deduct_fee_waterfall(
+    fee_sats: u64,
+    bearer_is_user: bool,
+    mut user_res: u64,
+    mut lp_res: u64,
+    mut user_base: u64,
+    mut lp_base: u64,
+) -> Result<(u64, u64, u64, u64)> {
+    let mut rem = fee_sats;
+    let take_res = |rem: &mut u64, res: &mut u64| {
+        let t = (*rem).min(*res);
+        *res -= t;
+        *rem -= t;
+    };
+    let take_base = |rem: &mut u64, base: &mut u64| {
+        let room = base.saturating_sub(DUST_SATS);
+        let t = (*rem).min(room);
+        *base -= t;
+        *rem -= t;
+    };
+    if bearer_is_user {
+        take_res(&mut rem, &mut user_res);
+        take_base(&mut rem, &mut user_base);
+        take_res(&mut rem, &mut lp_res);
+        take_base(&mut rem, &mut lp_base);
+    } else {
+        take_res(&mut rem, &mut lp_res);
+        take_base(&mut rem, &mut lp_base);
+        take_res(&mut rem, &mut user_res);
+        take_base(&mut rem, &mut user_base);
+    }
+    ensure!(
+        rem == 0,
+        "insufficient collateral to cover {fee_sats} sats exit fees above dust"
+    );
+    Ok((user_res, lp_res, user_base, lp_base))
+}
+
+/// Exact v7 payout computation (Measures #2, #3, #8) matching `p2pFiat/mvp/web/src/dispute-exit.js`.
+pub(crate) fn compute_dispute_payouts_v7(
+    req: &DisputeRequest,
+    live_spot_price: f64,
+    forcing_party_hex: &str,
+    oracle_count: usize,
+    near_ark_expiry: bool,
+) -> Result<(u64, u64, f64)> {
+    ensure!(
+        live_spot_price.is_finite() && live_spot_price > 0.0,
+        "live_spot_price must be > 0"
+    );
+    ensure!(
+        req.dispute_timestamp >= req.opened_at,
+        "dispute_timestamp precedes opened_at"
+    );
+    ensure!(
+        req.miner_fee_sats <= MAX_MINER_FEE_SATS,
+        "miner_fee_sats {} exceeds maximum allowed {}",
+        req.miner_fee_sats,
+        MAX_MINER_FEE_SATS
+    );
+    let total = req.total_collateral_sats;
+    let res = req.exit_reserve_sats;
+    let two_res = res.checked_mul(2).context("exit_reserve_sats overflow")?;
+    ensure!(
+        total >= two_res + DUST_SATS * 2,
+        "v7 contract pool too small after exit reserves"
+    );
+    let base_pool = total - two_res;
+    let k = if req.oracle_fee_sats > 0 {
+        oracle_count.max(usize::from(req.oracle_quorum_threshold.max(2))) as u64
+    } else {
+        0
+    };
+    let k_actual = if req.oracle_fee_sats > 0 {
+        if oracle_count > 0 {
+            oracle_count as u64
+        } else {
+            k
+        }
+    } else {
+        0
+    };
+    let total_oracle_fees = req.oracle_fee_sats.saturating_mul(k_actual);
+    let total_exit_fees = req.miner_fee_sats.saturating_add(total_oracle_fees);
+    ensure!(
+        total >= DUST_SATS * 2 + total_exit_fees,
+        "total_collateral_sats too small for miner + oracle fees above 2*dust"
+    );
+
+    let until = req.dispute_timestamp.min(req.ends_at);
+    let elapsed_secs = until.saturating_sub(req.opened_at) as f64;
+    let accrued_fiat =
+        req.notional_fiat * (req.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
+
+    let (raw_user_base, raw_lp_base) = if req.side.eq_ignore_ascii_case("long") {
+        let lp_target = (req.notional_fiat - accrued_fiat).max(0.01);
+        let lp = compute_fiat_payout_sats(lp_target, live_spot_price, base_pool);
+        (base_pool - lp, lp)
+    } else {
+        let user_target = (req.notional_fiat + accrued_fiat).max(0.01);
+        let user = compute_fiat_payout_sats(user_target, live_spot_price, base_pool);
+        (user, base_pool - user)
+    };
+
+    let fp = forcing_party_hex.trim().to_lowercase();
+    let lp_pk = req.lp_pubkey_hex.trim().to_lowercase();
+    let forcing_is_lp = fp == lp_pk || fp == "lp";
+    let counterparty_is_lp = !forcing_is_lp;
+
+    let post_term = req.dispute_timestamp >= req.ends_at;
+    let counterparty_base = if forcing_is_lp {
+        raw_user_base
+    } else {
+        raw_lp_base
+    };
+    let near_wipeout = req.wipeout_threshold_bps > 0
+        && u128::from(counterparty_base) * 10_000
+            < u128::from(base_pool) * u128::from(req.wipeout_threshold_bps);
+    let exempt = post_term || near_ark_expiry || near_wipeout;
+
+    let mut user_base = raw_user_base;
+    let mut lp_base = raw_lp_base;
+    let role = if req.fee_payer_role.trim().is_empty() {
+        "user".to_string()
+    } else {
+        req.fee_payer_role.trim().to_lowercase()
+    };
+    let maker_is_lp = role != "lp"; // payer == "user" => maker is "lp"
+    let term_secs = req.ends_at.saturating_sub(req.opened_at).max(1);
+    let elapsed = req
+        .dispute_timestamp
+        .saturating_sub(req.opened_at)
+        .min(term_secs);
+    if !exempt && req.opening_fee_bps > 0 && forcing_is_lp == maker_is_lp && elapsed < term_secs {
+        let remaining_frac = (term_secs - elapsed) as f64 / term_secs as f64;
+        let refund_fiat =
+            req.notional_fiat * (f64::from(req.opening_fee_bps) / 10_000.0) * remaining_frac;
+        let raw_refund = ((refund_fiat.max(0.0) / live_spot_price) * 1e8).round() as u64;
+        if maker_is_lp {
+            let refund = raw_refund.min(lp_base.saturating_sub(DUST_SATS));
+            user_base += refund;
+            lp_base -= refund;
+        } else {
+            let refund = raw_refund.min(user_base.saturating_sub(DUST_SATS));
+            lp_base += refund;
+            user_base -= refund;
+        }
+    }
+
+    let bearer_is_user = if exempt {
+        !counterparty_is_lp
+    } else {
+        !forcing_is_lp
+    };
+    let (user_res, lp_res, user_b, lp_b) = deduct_fee_waterfall(
+        total_exit_fees,
+        bearer_is_user,
+        res,
+        res,
+        user_base,
+        lp_base,
+    )?;
+    Ok((user_b + user_res, lp_b + lp_res, accrued_fiat))
+}
+
 /// Independently compute fair `(user_payout_sats, lp_payout_sats, accrued_fiat)` at `live_spot_price`.
 pub fn compute_dispute_payouts(
     req: &DisputeRequest,
     live_spot_price: f64,
 ) -> Result<(u64, u64, f64)> {
+    if req.manifest_version >= 7 {
+        let party = dispute_script(req)
+            .ok()
+            .and_then(|s| leaf_party_key(&s).ok())
+            .map(hex::encode)
+            .unwrap_or_else(|| req.user_pubkey_hex.clone());
+        return compute_dispute_payouts_v7(
+            req,
+            live_spot_price,
+            &party,
+            usize::from(req.oracle_quorum_threshold),
+            req.near_ark_expiry,
+        );
+    }
     if !live_spot_price.is_finite() || live_spot_price <= 0.0 {
         bail!("live_spot_price must be > 0");
     }
@@ -691,12 +1059,14 @@ pub fn compute_dispute_payouts(
     let elapsed_secs = until.saturating_sub(req.opened_at) as f64;
     let accrued_fiat =
         req.notional_fiat * (req.funding_rate_bps_per_day / 10_000.0) * (elapsed_secs / 86_400.0);
-    let early_exit_fee_fiat =
-        if req.manifest_version >= 6 && req.early_exit_fee_bps > 0 && req.dispute_timestamp < req.ends_at {
-            req.notional_fiat * (f64::from(req.early_exit_fee_bps) / 10_000.0)
-        } else {
-            0.0
-        };
+    let early_exit_fee_fiat = if req.manifest_version >= 6
+        && req.early_exit_fee_bps > 0
+        && req.dispute_timestamp < req.ends_at
+    {
+        req.notional_fiat * (f64::from(req.early_exit_fee_bps) / 10_000.0)
+    } else {
+        0.0
+    };
 
     let (user_sats, lp_sats) = if req.side.eq_ignore_ascii_case("long") {
         let lp_target = (req.notional_fiat - accrued_fiat - early_exit_fee_fiat).max(0.01);
@@ -710,24 +1080,38 @@ pub fn compute_dispute_payouts(
     Ok((user_sats, lp_sats, accrued_fiat))
 }
 
-/// Enforce exact v6 payout (`±PAYOUT_TOLERANCE_SATS` rounding, zero ±1% band) at `slot_price`.
-pub(crate) fn check_exact_payout(
+/// Enforce exact v6/v7 payout (`±PAYOUT_TOLERANCE_SATS` rounding, zero ±1% band) at `slot_price`.
+pub(crate) fn check_exact_payout_ctx(
     req: &DisputeRequest,
     actual_user: u64,
     slot_price: f64,
+    forcing_party_hex: &str,
+    oracle_count: usize,
+    near_ark_expiry: bool,
 ) -> Result<f64> {
-    let (expected_user, _expected_lp, accrued_fiat) = compute_dispute_payouts(req, slot_price)?;
+    let (expected_user, _expected_lp, accrued_fiat) = if req.manifest_version >= 7 {
+        compute_dispute_payouts_v7(
+            req,
+            slot_price,
+            forcing_party_hex,
+            oracle_count,
+            near_ark_expiry,
+        )?
+    } else {
+        compute_dispute_payouts(req, slot_price)?
+    };
     let min_user = expected_user.saturating_sub(PAYOUT_TOLERANCE_SATS);
     let max_user = expected_user.saturating_add(PAYOUT_TOLERANCE_SATS);
     ensure!(
         actual_user >= min_user && actual_user <= max_user,
-        "v6 exact payout mismatch: tx has {actual_user} sats, expected {expected_user} sats (+/- {PAYOUT_TOLERANCE_SATS}) at slot price {slot_price:.2}"
+        "v{} exact payout mismatch: tx has {actual_user} sats, expected {expected_user} sats (+/- {PAYOUT_TOLERANCE_SATS}) at slot price {slot_price:.2}",
+        req.manifest_version
     );
     Ok(accrued_fiat)
 }
 
 /// Independently verify the 2-party signed Contract Manifest, verify tx outputs against
-/// the live fair payout (±1% volatility band for v1..=v5, or exact ±1 sat for v6), recompute
+/// the live fair payout (±1% volatility band for v1..=v5, or exact ±1 sat for v6/v7), recompute
 /// the BIP-342 Tapscript sighash, and sign with BIP-340 Schnorr.
 pub fn evaluate_and_sign_dispute(
     oracle_sk: &SecretKey,
@@ -735,6 +1119,26 @@ pub fn evaluate_and_sign_dispute(
     live_spot_price: f64,
     min_fee_sats: u64,
     now: u64,
+) -> Result<DisputeResponse> {
+    evaluate_and_sign_dispute_ctx(
+        oracle_sk,
+        req,
+        live_spot_price,
+        min_fee_sats,
+        now,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn evaluate_and_sign_dispute_ctx(
+    oracle_sk: &SecretKey,
+    req: &DisputeRequest,
+    live_spot_price: f64,
+    min_fee_sats: u64,
+    now: u64,
+    forcing_party_override: Option<&str>,
+    near_ark_expiry_override: Option<bool>,
 ) -> Result<DisputeResponse> {
     ensure!(
         req.dispute_timestamp <= now.saturating_add(MAX_FUTURE_SECS),
@@ -753,8 +1157,8 @@ pub fn evaluate_and_sign_dispute(
         req.bounty_sats
     );
     ensure!(
-        !matches!(req.manifest_version, 4..=6) || req.bounty_sats == 0,
-        "a v4, v5 or v6 dispute pays no bounty"
+        !matches!(req.manifest_version, 4..=7) || req.bounty_sats == 0,
+        "a v4+ dispute pays no bounty"
     );
     if req.fee_paid_sats < min_fee_sats {
         bail!(
@@ -770,15 +1174,30 @@ pub fn evaluate_and_sign_dispute(
     check_exit_allowed(req, now)?;
     if crate::offchain::is_ark(req) {
         if req.manifest_version >= 6 {
-            return crate::offchain::evaluate_and_sign_exact(oracle_sk, req, live_spot_price, now);
+            return crate::offchain::evaluate_and_sign_exact_ctx(
+                oracle_sk,
+                req,
+                live_spot_price,
+                now,
+                forcing_party_override,
+                near_ark_expiry_override,
+            );
         }
         return crate::offchain::evaluate_and_sign(oracle_sk, req, live_spot_price, now);
     }
     let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
     check_party(req, &parse_dispute_tx(req)?, leaf_hash, now)?;
 
-    let (expected_user, _expected_lp, accrued_fiat) =
-        compute_dispute_payouts(req, live_spot_price)?;
+    let (leaf_party_hex, oracle_outs) = if req.manifest_version >= 4 {
+        let (party, leaf_oracles) = l1_leaf_keys(&dispute_script(req)?)?;
+        let outs = resolve_v7_oracle_outputs(req, &leaf_oracles, false)?;
+        (hex::encode(party), outs)
+    } else {
+        (req.user_pubkey_hex.clone(), Vec::new())
+    };
+    let forcing_hex = forcing_party_override.unwrap_or(&leaf_party_hex);
+    let effective_near_expiry = near_ark_expiry_override.unwrap_or(req.near_ark_expiry);
+    let total_oracle_fees: u64 = oracle_outs.iter().map(|(_, a)| *a).sum();
 
     // 2. Deserialize and validate the Bitcoin transaction structure & spent outpoint
     let tx = parse_dispute_tx(req)?;
@@ -795,19 +1214,27 @@ pub fn evaluate_and_sign_dispute(
         tx.input[0].previous_output,
         expected_outpoint
     );
-    let expected_outs = if req.bounty_sats > 0 { 3 } else { 2 };
+    let expected_outs = 2 + usize::from(req.bounty_sats > 0) + oracle_outs.len();
     ensure!(
         tx.output.len() == expected_outs,
         "dispute tx must have exactly {expected_outs} outputs (got {})",
         tx.output.len()
     );
 
-    // 3. Verify output amounts: exact (±1 sat) for v6 Blind Oracles, ±1% band for v1..=v5.
+    // 3. Verify output amounts: exact (±1 sat) for v6/v7, ±1% band for v1..=v5.
     let actual_user = tx.output[0].value.to_sat();
     let actual_lp = tx.output[1].value.to_sat();
-    if req.manifest_version >= 6 {
-        check_exact_payout(req, actual_user, live_spot_price)?;
+    let accrued_fiat = if req.manifest_version >= 6 {
+        check_exact_payout_ctx(
+            req,
+            actual_user,
+            live_spot_price,
+            forcing_hex,
+            oracle_outs.len(),
+            effective_near_expiry,
+        )?
     } else {
+        let (expected_user, _expected_lp, accrued) = compute_dispute_payouts(req, live_spot_price)?;
         let (user_lo, _, _) =
             compute_dispute_payouts(req, live_spot_price * (1.0 - MAX_SPOT_DRIFT_RATIO))?;
         let (user_hi, _, _) =
@@ -818,7 +1245,8 @@ pub fn evaluate_and_sign_dispute(
             actual_user >= min_user && actual_user <= max_user,
             "output[0] user payout mismatch: tx has {actual_user} sats, fair band is [{min_user}..={max_user}] (center {expected_user}) at spot {live_spot_price:.2}"
         );
-    }
+        accrued
+    };
     if req.bounty_sats > 0 {
         let actual_bounty = tx.output[2].value.to_sat();
         ensure!(
@@ -827,10 +1255,24 @@ pub fn evaluate_and_sign_dispute(
             req.bounty_sats
         );
     }
+    let oracle_start = 2 + usize::from(req.bounty_sats > 0);
+    for (idx, (exp_script, exp_amt)) in oracle_outs.iter().enumerate() {
+        let out = &tx.output[oracle_start + idx];
+        ensure!(
+            out.script_pubkey == *exp_script && out.value.to_sat() == *exp_amt,
+            "output[{}] oracle fee mismatch: got {} sats / {}, expected {} sats / {}",
+            oracle_start + idx,
+            out.value.to_sat(),
+            hex::encode(out.script_pubkey.as_bytes()),
+            exp_amt,
+            hex::encode(exp_script.as_bytes())
+        );
+    }
     ensure!(
-        actual_user + actual_lp + req.bounty_sats + req.miner_fee_sats == req.total_collateral_sats,
-        "dispute tx outputs + miner_fee ({}) must exactly equal total_collateral_sats ({})",
-        actual_user + actual_lp + req.bounty_sats + req.miner_fee_sats,
+        actual_user + actual_lp + req.bounty_sats + total_oracle_fees + req.miner_fee_sats
+            == req.total_collateral_sats,
+        "dispute tx outputs + fees ({}) must exactly equal total_collateral_sats ({})",
+        actual_user + actual_lp + req.bounty_sats + total_oracle_fees + req.miner_fee_sats,
         req.total_collateral_sats
     );
 
@@ -948,11 +1390,47 @@ pub fn evaluate_and_sign_dispute_locked(
         check_party(req, &tx, leaf_hash, now)?;
         let sighash_bytes = dispute_sighash(req, &tx, leaf_hash)?;
         let txid = tx.compute_txid().to_string();
-        let same_tx = if existing.txid_hex.is_empty() {
+        let mut same_tx = if existing.txid_hex.is_empty() {
             hex::encode(sighash_bytes) == existing.sighash_hex
         } else {
             txid == existing.txid_hex
         };
+        if !same_tx
+            && req.manifest_version >= 7
+            && req.oracle_fee_sats > 0
+            && leaf_hash.to_string() != existing.leaf_hash_hex
+        {
+            // v7 Round-2 fallback: a fallback leaf pays a different k-subset of oracles, changing
+            // output[2..] scripts and txid, while preserving exact user & LP payouts.
+            let expected_outpoint = OutPoint::from_str(req.vtxo_outpoint.trim())
+                .context("invalid vtxo_outpoint (expected txid:vout)")?;
+            let (_party, leaf_oracles) = l1_leaf_keys(&dispute_script(req)?)?;
+            let oracle_outs = resolve_v7_oracle_outputs(req, &leaf_oracles, false)?;
+            let total_oracle_fees: u64 = oracle_outs.iter().map(|(_, a)| *a).sum();
+            let u_bytes = hex::decode(req.user_payout_script_hex.trim())
+                .context("invalid user_payout_script_hex")?;
+            let l_bytes = hex::decode(req.lp_payout_script_hex.trim())
+                .context("invalid lp_payout_script_hex")?;
+            let valid_fallback = tx.input.len() == 1
+                && tx.input[0].previous_output == expected_outpoint
+                && req.bounty_sats == 0
+                && tx.output.len() == 2 + oracle_outs.len()
+                && tx.output[0].script_pubkey.as_bytes() == u_bytes.as_slice()
+                && tx.output[1].script_pubkey.as_bytes() == l_bytes.as_slice()
+                && tx.output[0].value.to_sat() == existing.user_payout_sats
+                && tx.output[1].value.to_sat() == existing.lp_payout_sats
+                && oracle_outs.iter().enumerate().all(|(i, (s, amt))| {
+                    tx.output[2 + i].script_pubkey == *s && tx.output[2 + i].value.to_sat() == *amt
+                })
+                && existing.user_payout_sats
+                    + existing.lp_payout_sats
+                    + total_oracle_fees
+                    + req.miner_fee_sats
+                    == req.total_collateral_sats;
+            if valid_fallback {
+                same_tx = true;
+            }
+        }
         if !same_tx {
             let locked_tx = if existing.txid_hex.is_empty() {
                 "(pre-v2 lock)"
@@ -978,21 +1456,30 @@ pub fn evaluate_and_sign_dispute_locked(
     }
 
     // 3. Evaluate, sign, and atomically persist the lock before returning the signature.
-    //    For v6 Blind Oracles, require the Phase-1 ExitRequestLock and derive the exact slot price
+    //    For v6/v7 Blind Oracles, require the Phase-1 ExitRequestLock and derive the exact slot price
     //    from the quorum's published kind:88/89 attestations rather than live spot.
+    let mut forcing_override: Option<String> = None;
+    let mut near_expiry_override: Option<bool> = None;
     let effective_price = if req.manifest_version >= 6 {
         let own = oracle_xonly(oracle_sk);
-        verify_v6_manifest_fields(req, Some(&own))?;
+        if req.manifest_version >= 7 {
+            verify_v7_manifest_fields(req, Some(&own))?;
+        } else {
+            verify_v6_manifest_fields(req, Some(&own))?;
+        }
         let lock = storage.get_exit_lock(&req.vtxo_outpoint).with_context(|| {
             format!(
-                "v6 blind oracle dispute for {} requires a locked Phase-1 exit request first",
-                req.vtxo_outpoint
+                "v{} blind oracle dispute for {} requires a locked Phase-1 exit request first",
+                req.manifest_version, req.vtxo_outpoint
             )
         })?;
+        forcing_override = Some(lock.requester_pubkey_hex.clone());
+        near_expiry_override = Some(lock.near_ark_expiry);
         ensure!(
             req.target_slot_epoch == lock.target_slot_epoch
                 && req.dispute_timestamp == lock.target_slot_epoch,
-            "v6 dispute timestamp ({}) and target_slot_epoch ({}) must match locked slot {}",
+            "v{} dispute timestamp ({}) and target_slot_epoch ({}) must match locked slot {}",
+            req.manifest_version,
             req.dispute_timestamp,
             req.target_slot_epoch,
             lock.target_slot_epoch
@@ -1020,7 +1507,15 @@ pub fn evaluate_and_sign_dispute_locked(
         live_spot_price
     };
 
-    let resp = evaluate_and_sign_dispute(oracle_sk, req, effective_price, min_fee_sats, now)?;
+    let resp = evaluate_and_sign_dispute_ctx(
+        oracle_sk,
+        req,
+        effective_price,
+        min_fee_sats,
+        now,
+        forcing_override.as_deref(),
+        near_expiry_override,
+    )?;
     storage.record_dispute_lock(&req.vtxo_outpoint, resp)
 }
 
@@ -1035,7 +1530,11 @@ pub fn is_first_signature(
     verify_manifest_signatures(req)?;
     check_exit_allowed(req, now)?;
     if req.manifest_version >= 6 {
-        verify_v6_manifest_fields(req, Some(&oracle_xonly(oracle_sk)))?;
+        if req.manifest_version >= 7 {
+            verify_v7_manifest_fields(req, Some(&oracle_xonly(oracle_sk)))?;
+        } else {
+            verify_v6_manifest_fields(req, Some(&oracle_xonly(oracle_sk)))?;
+        }
         let lock = storage
             .get_exit_lock(&req.vtxo_outpoint)
             .context("v6 blind oracle dispute requires a locked Phase-1 exit request first")?;
@@ -1259,6 +1758,13 @@ mod tests {
             target_slot_epoch: 0,
             slot_attestations: Vec::new(),
             early_exit_fee_bps: 0,
+            opening_fee_bps: 0,
+            fee_payer_role: "user".into(),
+            exit_reserve_sats: 0,
+            oracle_fee_sats: 0,
+            oracle_payout_scripts: Vec::new(),
+            wipeout_threshold_bps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
+            near_ark_expiry: false,
         };
         sign_manifest(&mut req);
         let (u_sats, l_sats, _) = compute_dispute_payouts(&req, live_spot).unwrap();
@@ -1582,7 +2088,7 @@ mod tests {
         );
 
         let mut unknown = build_v2_req(72_000.0, &leaf_of([0, 2, 4]));
-        unknown.manifest_version = 7;
+        unknown.manifest_version = 8;
         let err =
             evaluate_and_sign_dispute(&oracle_sk(), &unknown, 72_000.0, 100, NOW).unwrap_err();
         assert!(
@@ -2207,5 +2713,194 @@ mod tests {
             hex::encode(compute_manifest_hash(&req)),
             "f0ad3dc1ff9de0156c0ebe1b5610967fc5e2930c3563ecce34406b33743d01bf"
         );
+    }
+
+    fn build_v7_req_base() -> DisputeRequest {
+        let mut req = build_valid_req("short", 3.0, 72_000.0, 0);
+        req.manifest_version = 7;
+        req.contract_id = "pos-vector-1".into();
+        req.vtxo_outpoint = format!("{}:0", "aa".repeat(32));
+        req.user_pubkey_hex = "11".repeat(32);
+        req.lp_pubkey_hex = "22".repeat(32);
+        req.vtxo_pk_script_hex = format!("5120{}", "33".repeat(32));
+        req.user_payout_script_hex = format!("5120{}", "44".repeat(32));
+        req.lp_payout_script_hex = format!("5120{}", "55".repeat(32));
+        req.dispute_script_hex = "51".into();
+        req.dispute_leaf_hashes_hex = vec!["bb".repeat(32), "aa".repeat(32), "CC".repeat(32)];
+        req.ends_at = 1_795_086_400;
+        req.user_ark_script_hex = format!("5120{}", "66".repeat(32));
+        req.lp_ark_script_hex = format!("5120{}", "77".repeat(32));
+        req.ark_server_pubkey_hex = "88".repeat(32);
+        req.slot_interval_secs = 600;
+        req.oracle_quorum_threshold = 2;
+        req.oracle_pubkeys_hex = vec!["cc".repeat(32), "aa".repeat(32), "BB".repeat(32)];
+        req.early_exit_fee_bps = 0;
+        req.opening_fee_bps = 10;
+        req.fee_payer_role = "user".into();
+        req.exit_reserve_sats = 6_667;
+        req.oracle_fee_sats = 500;
+        req.oracle_payout_scripts = vec![
+            OraclePayoutScript {
+                pubkey_hex: "cc".repeat(32),
+                l1_script_hex: format!("5120{}", "c1".repeat(32)),
+                ark_script_hex: format!("5120{}", "c2".repeat(32)),
+            },
+            OraclePayoutScript {
+                pubkey_hex: "aa".repeat(32),
+                l1_script_hex: format!("5120{}", "a1".repeat(32)),
+                ark_script_hex: format!("5120{}", "a2".repeat(32)),
+            },
+            OraclePayoutScript {
+                pubkey_hex: "BB".repeat(32),
+                l1_script_hex: format!("5120{}", "b1".repeat(32)),
+                ark_script_hex: format!("5120{}", "b2".repeat(32)),
+            },
+        ];
+        req.wipeout_threshold_bps = 1_000;
+        req
+    }
+
+    /// Cross-language vector shared with p2pFiat (`manifest-v7.test.mjs`, watchtower).
+    #[test]
+    fn manifest_v7_hash_matches_cross_language_vector() {
+        let req = build_v7_req_base();
+        let expected = "f3eb88ee9c0a297acc22ae74c8783006b9fe693fecf6009a0b13b3a69aec2c41";
+        assert_eq!(hex::encode(compute_manifest_hash(&req)), expected);
+
+        // Canonicalization: permuting oracle_payout_scripts, oracle_pubkeys_hex, and leaf hashes
+        // must produce the identical hash.
+        let mut permuted = req;
+        permuted.dispute_leaf_hashes_hex.reverse();
+        permuted.oracle_pubkeys_hex.reverse();
+        permuted.oracle_payout_scripts.reverse();
+        assert_eq!(hex::encode(compute_manifest_hash(&permuted)), expected);
+    }
+
+    fn xonly_hex(b: u8) -> String {
+        let secp = Secp256k1::new();
+        let kp = Keypair::from_secret_key(&secp, &SecretKey::from_slice(&[b; 32]).unwrap());
+        hex::encode(kp.x_only_public_key().0.serialize())
+    }
+
+    fn build_v7_req_valid_keys() -> DisputeRequest {
+        let mut req = build_v7_req_base();
+        let mut opks = vec![xonly_hex(0x21), xonly_hex(0x22), xonly_hex(0x23)];
+        opks.sort();
+        req.oracle_pubkeys_hex = opks;
+        req.oracle_payout_scripts = vec![0x21u8, 0x22, 0x23]
+            .into_iter()
+            .map(|b| OraclePayoutScript {
+                pubkey_hex: xonly_hex(b),
+                l1_script_hex: hex::encode(p2tr_script(0x90 + b).as_bytes()),
+                ark_script_hex: hex::encode(p2tr_script(0xc0 + b).as_bytes()),
+            })
+            .collect();
+        req
+    }
+
+    #[test]
+    fn v7_manifest_field_validation_and_caps() {
+        let base = build_v7_req_valid_keys();
+        verify_v7_manifest_fields(&base, None).unwrap();
+
+        // Double-charge: opening_fee_bps > 0 and early_exit_fee_bps > 0 rejected.
+        let mut dbl = base.clone();
+        dbl.early_exit_fee_bps = 10;
+        let err = verify_v7_manifest_fields(&dbl, None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot combine opening_fee_bps"),
+            "{err:#}"
+        );
+
+        // Over-cap opening fee (> 200 bps).
+        let mut over_open = base.clone();
+        over_open.opening_fee_bps = MAX_OPENING_FEE_BPS + 1;
+        assert!(verify_v7_manifest_fields(&over_open, None).is_err());
+
+        // Invalid fee_payer_role.
+        let mut bad_role = base.clone();
+        bad_role.fee_payer_role = "oracle".into();
+        assert!(verify_v7_manifest_fields(&bad_role, None).is_err());
+
+        // Over-cap exit reserve (> 5% + 2 sats slack of pool).
+        let mut over_res = base.clone();
+        over_res.exit_reserve_sats = (over_res.total_collateral_sats / 20) + 3;
+        assert!(verify_v7_manifest_fields(&over_res, None).is_err());
+
+        // Sub-dust or over-cap oracle_fee_sats (when non-zero).
+        let mut sub_dust = base.clone();
+        sub_dust.oracle_fee_sats = MIN_ORACLE_FEE_SATS - 1;
+        assert!(verify_v7_manifest_fields(&sub_dust, None).is_err());
+        let mut over_oracle = base.clone();
+        over_oracle.oracle_fee_sats = MAX_ORACLE_FEE_SATS + 1;
+        assert!(verify_v7_manifest_fields(&over_oracle, None).is_err());
+
+        // Zero oracle_fee_sats with empty oracle_payout_scripts is valid; non-zero with missing entry fails.
+        let mut missing_script = base.clone();
+        missing_script.oracle_payout_scripts.pop();
+        assert!(verify_v7_manifest_fields(&missing_script, None).is_err());
+
+        // Wipeout threshold cap (> 2500 bps).
+        let mut over_wipe = base;
+        over_wipe.wipeout_threshold_bps = MAX_WIPEOUT_THRESHOLD_BPS + 1;
+        assert!(verify_v7_manifest_fields(&over_wipe, None).is_err());
+    }
+
+    #[test]
+    fn v7_payout_math_opening_fee_vesting_reserve_and_exemptions() {
+        let mut req = build_v7_req_valid_keys();
+        req.fee_paid_sats = 0;
+        req.miner_fee_sats = 0;
+        req.exit_reserve_sats = 5_000;
+        req.oracle_fee_sats = 500; // 2 signing oracles => 1000 sats oracle fee
+        req.opening_fee_bps = 100; // 1.00 USD opening fee
+        req.fee_payer_role = "user".into(); // User = taker, LP = maker -> LP refunds if LP forces early
+        req.total_collateral_sats = 300_000;
+        req.ends_at = req.opened_at + 86_400;
+        let spot = 100_000.0; // pool = 290_000 sats (290 USD) after 2*5000 reserves
+
+        // 1. Midpoint early exit (t = T/2):
+        //    - LP forces (maker): refunds 50% of opening fee = 0.50 USD (500 sats) to User + LP pays 1000 sats oracle fee from LP reserve.
+        //    - User forces (taker): no vesting refund + User pays 1000 sats oracle fee from User reserve.
+        req.dispute_timestamp = req.opened_at + 43_200;
+        let (u_lp_force, l_lp_force, _) =
+            compute_dispute_payouts_v7(&req, spot, &req.lp_pubkey_hex, 2, false).unwrap();
+        let (u_user_force, l_user_force, _) =
+            compute_dispute_payouts_v7(&req, spot, &req.user_pubkey_hex, 2, false).unwrap();
+        assert_eq!(u_lp_force + l_lp_force + 1_000, 300_000);
+        assert_eq!(u_user_force + l_user_force + 1_000, 300_000);
+        assert_eq!(u_lp_force - u_user_force, 1_500);
+
+        // 2. If fee_payer_role = "lp" (User is maker), User refunds 500 sats to LP when User forces early exit.
+        let mut user_maker = req.clone();
+        user_maker.fee_payer_role = "lp".into();
+        let (u_user_maker_force, _, _) =
+            compute_dispute_payouts_v7(&user_maker, spot, &req.user_pubkey_hex, 2, false).unwrap();
+        assert_eq!(u_user_force - u_user_maker_force, 500);
+
+        // 3. E8 near_ark_expiry exempts forcing party (User): no vesting check & refuser (LP) pays 1000 sats oracle fee from LP reserve!
+        let (u_near_exp, l_near_exp, _) =
+            compute_dispute_payouts_v7(&req, spot, &req.user_pubkey_hex, 2, true).unwrap();
+        assert_eq!(u_near_exp + l_near_exp + 1_000, 300_000);
+        // Same as u_user_force + 1_000 (User keeps full 5,000 sats reserve instead of paying 1,000 sats oracle fee).
+        assert_eq!(u_near_exp - u_user_force, 1_000);
+
+        // 4. E7 wipe-out (< 10% counterparty equity): at spot = 36_000, pool = 290_000 sats (104.40 USD),
+        //    Short (User) needs ~100.015 USD (~277_819 sats) => LP equity = ~12_181 sats (~4.2% < 10%).
+        //    When User forces against near-wipeout LP, User is EXEMPT, so refuser LP pays 1000 sats oracle fee!
+        let mut user_maker_wipe = req.clone();
+        user_maker_wipe.fee_payer_role = "lp".into(); // would penalize User 1389 sats + 1000 fee if NOT exempt!
+        let (u_wipe_u_force, l_wipe_u_force, _) =
+            compute_dispute_payouts_v7(&user_maker_wipe, 36_000.0, &req.user_pubkey_hex, 2, false)
+                .unwrap();
+        assert_eq!(u_wipe_u_force + l_wipe_u_force + 1_000, 300_000);
+        // Because wipeout exempts User, compare against wipeout disabled (`wipeout_threshold_bps = 0`):
+        let mut no_wipe_exempt = user_maker_wipe.clone();
+        no_wipe_exempt.wipeout_threshold_bps = 0;
+        let (u_no_exempt, _, _) =
+            compute_dispute_payouts_v7(&no_wipe_exempt, 36_000.0, &req.user_pubkey_hex, 2, false)
+                .unwrap();
+        // Without wipeout exemption, User loses 1000 sats oracle fee + ~1389 sats vesting refund!
+        assert!(u_wipe_u_force - u_no_exempt > 2_000);
     }
 }
