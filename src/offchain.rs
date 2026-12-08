@@ -19,21 +19,28 @@ use crate::dispute::{
     DisputeRequest, DisputeResponse, MAX_SPOT_DRIFT_RATIO, PAYOUT_TOLERANCE_SATS,
 };
 use anyhow::{bail, ensure, Context, Result};
+use base64::Engine as _;
 use kormir::bitcoin::absolute::LockTime;
 use kormir::bitcoin::consensus::deserialize;
 use kormir::bitcoin::hashes::Hash;
 use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CSV, OP_DROP};
+use kormir::bitcoin::psbt::Psbt;
 use kormir::bitcoin::script::Instruction;
 use kormir::bitcoin::secp256k1::schnorr::Signature as SchnorrSig;
 use kormir::bitcoin::secp256k1::{Message, Secp256k1, SecretKey, XOnlyPublicKey};
 use kormir::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
-use kormir::bitcoin::taproot::{TapLeafHash, TaprootBuilder};
+use kormir::bitcoin::taproot::{LeafVersion, TapLeafHash, TaprootBuilder};
 use kormir::bitcoin::transaction::Version;
 use kormir::bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut};
 use std::str::FromStr;
 
 /// The request asks for an offchain (Arkade) dispute.
 pub const ARK_MODE: &str = "ark";
+/// Two-phase offchain signing Stage 1: oracle returns only `ark_signature_hex`.
+pub const ARK_STAGE_ARK: &str = "ark";
+/// Two-phase offchain signing Stage 2: caller presents server-signed `final_ark_tx_b64` PSBT,
+/// oracle publishes it in `kind: 8881`, and releases `ck_signature_hex`.
+pub const ARK_STAGE_CHECKPOINT: &str = "checkpoint";
 /// Pay-to-anchor (`OP_1 <0x4e73>`): the zero-value output every Arkade transaction ends with.
 const P2A_SCRIPT: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
 /// BIP-341 NUMS point Arkade uses as the internal key of every VTXO and checkpoint script.
@@ -45,6 +52,14 @@ pub type ArkLeafKeys = ([u8; 32], Vec<[u8; 32]>, [u8; 32]);
 
 pub fn is_ark(req: &DisputeRequest) -> bool {
     req.dispute_mode.trim().eq_ignore_ascii_case(ARK_MODE)
+}
+
+pub fn is_ark_checkpoint_stage(req: &DisputeRequest) -> bool {
+    is_ark(req)
+        && req
+            .ark_stage
+            .trim()
+            .eq_ignore_ascii_case(ARK_STAGE_CHECKPOINT)
 }
 
 fn instructions(script: &ScriptBuf) -> Result<Vec<Instruction<'_>>> {
@@ -184,6 +199,11 @@ pub struct ArkDispute {
     pub ck_sighash: [u8; 32],
     pub user_sats: u64,
     pub lp_sats: u64,
+    pub party: [u8; 32],
+    pub leaf_oracles: Vec<[u8; 32]>,
+    pub server: [u8; 32],
+    pub dispute_leaf: ScriptBuf,
+    pub ck_output0: TxOut,
 }
 
 /// Every check of an offchain dispute but the price: the manifest's v5 fields, the leaf, who asks,
@@ -207,7 +227,7 @@ pub fn check_ark_dispute(
     // the leaf: committed, with this oracle's key, the server of the manifest last
     let leaf_hash = check_dispute_leaf(req, oracle)?;
     let leaf = hex_script("dispute_script_hex", &req.dispute_script_hex)?;
-    let (party, _oracles, server) = ark_leaf_keys(&leaf)?;
+    let (party, leaf_oracles, server) = ark_leaf_keys(&leaf)?;
     ensure!(
         hex::encode(server).eq_ignore_ascii_case(req.ark_server_pubkey_hex.trim()),
         "the dispute leaf does not end with the manifest's Arkade server key"
@@ -345,6 +365,11 @@ pub fn check_ark_dispute(
         ck_sighash,
         user_sats,
         lp_sats,
+        party,
+        leaf_oracles,
+        server,
+        dispute_leaf: leaf,
+        ck_output0: ck.output[0].clone(),
     })
 }
 
@@ -375,8 +400,91 @@ fn check_claim(field: &str, claimed: Option<&str>, computed: [u8; 32]) -> Result
     Ok(())
 }
 
-/// Sign both transactions of a checked dispute. `base` carries the price fields of the response.
-fn sign_both(
+/// Verify that `req.final_ark_tx_b64` is a self-contained PSBT for `d.ark_txid` carrying the
+/// exact verified checkpoint prevout, Taproot control block commitment, and valid BIP-342
+/// `SigHash::DEFAULT` Schnorr signatures from `party`, all `k` leaf oracles, and the Arkade server.
+fn verify_final_ark_tx_psbt(req: &DisputeRequest, d: &ArkDispute) -> Result<()> {
+    let b64 = req.final_ark_tx_b64.trim();
+    ensure!(
+        !b64.is_empty(),
+        "final_ark_tx_b64 is required for ark_stage=\"checkpoint\""
+    );
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .context("invalid final_ark_tx_b64 base64")?;
+    let psbt = Psbt::deserialize(&raw).context("invalid final_ark_tx_b64 PSBT")?;
+    let txid = psbt.unsigned_tx.compute_txid().to_string();
+    ensure!(
+        txid == d.ark_txid,
+        "final_ark_tx_b64 txid {txid} does not match expected {}",
+        d.ark_txid
+    );
+    ensure!(
+        psbt.inputs.len() == 1,
+        "final_ark_tx_b64 must have exactly 1 input (got {})",
+        psbt.inputs.len()
+    );
+    let inp = &psbt.inputs[0];
+    ensure!(
+        inp.witness_utxo.as_ref() == Some(&d.ck_output0),
+        "final_ark_tx_b64 input[0] witness_utxo does not match verified checkpoint output"
+    );
+    let spk_bytes = d.ck_output0.script_pubkey.as_bytes();
+    ensure!(
+        spk_bytes.len() == 34 && spk_bytes[0] == 0x51 && spk_bytes[1] == 0x20,
+        "checkpoint output is not P2TR"
+    );
+    let ck_output_key =
+        XOnlyPublicKey::from_slice(&spk_bytes[2..34]).context("invalid checkpoint P2TR key")?;
+    let secp = Secp256k1::verification_only();
+    let has_valid_tap_script = inp.tap_scripts.iter().any(|(cb, (script, ver))| {
+        *ver == LeafVersion::TapScript
+            && *script == d.dispute_leaf
+            && cb.verify_taproot_commitment(&secp, ck_output_key, script)
+    });
+    ensure!(
+        has_valid_tap_script,
+        "final_ark_tx_b64 input[0] lacks valid tap_scripts control block for the dispute leaf"
+    );
+
+    let msg = Message::from_digest(d.ark_sighash);
+    let mut required_keys: Vec<(&str, [u8; 32])> = Vec::with_capacity(2 + d.leaf_oracles.len());
+    required_keys.push(("party", d.party));
+    for ok in &d.leaf_oracles {
+        required_keys.push(("oracle", *ok));
+    }
+    required_keys.push(("server", d.server));
+    for (role, key_bytes) in required_keys {
+        let pk = XOnlyPublicKey::from_slice(&key_bytes).context("invalid leaf public key")?;
+        let sig = inp
+            .tap_script_sigs
+            .get(&(pk, d.leaf_hash))
+            .with_context(|| {
+                format!(
+                    "final_ark_tx_b64 lacks {role} signature for key {}",
+                    hex::encode(key_bytes)
+                )
+            })?;
+        ensure!(
+            sig.sighash_type == TapSighashType::Default,
+            "final_ark_tx_b64 {role} signature must use SigHash::DEFAULT"
+        );
+        secp.verify_schnorr(&sig.signature, &msg, &pk)
+            .with_context(|| {
+                format!(
+                    "final_ark_tx_b64 {role} signature verification failed for key {}",
+                    hex::encode(key_bytes)
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// Sign an offchain dispute according to `req.ark_stage`:
+/// - `""` or `"ark"`: returns only `ark_signature_hex` (withholding `ck_signature_hex`).
+/// - `"checkpoint"`: verifies `req.final_ark_tx_b64` (including Arkade server signature) and
+///   releases both `ark_signature_hex` and `ck_signature_hex`.
+fn sign_ark_stage(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
     d: &ArkDispute,
@@ -392,20 +500,44 @@ fn sign_both(
         req.ck_sighash_hex.as_deref(),
         d.ck_sighash,
     )?;
-    // `sign_sighash` also compares `sighash_hex`, which an offchain request leaves empty
-    let (ark_sighash_hex, ark_sig, xonly) = sign_sighash(oracle_sk, req, d.ark_sighash)?;
-    let (ck_sighash_hex, ck_sig, _) = sign_sighash(oracle_sk, req, d.ck_sighash)?;
-    Ok(DisputeResponse {
-        oracle_pubkey_hex: hex::encode(xonly.serialize()),
-        sighash_hex: ark_sighash_hex,
-        signature_hex: ark_sig.clone(),
-        txid_hex: d.ark_txid.clone(),
-        leaf_hash_hex: d.leaf_hash.to_string(),
-        ark_signature_hex: ark_sig,
-        ck_sighash_hex,
-        ck_signature_hex: ck_sig,
-        ..base
-    })
+    let stage = req.ark_stage.trim().to_ascii_lowercase();
+    match stage.as_str() {
+        "" | ARK_STAGE_ARK => {
+            // `sign_sighash` also compares `sighash_hex`, which an offchain request leaves empty
+            let (ark_sighash_hex, ark_sig, xonly) = sign_sighash(oracle_sk, req, d.ark_sighash)?;
+            Ok(DisputeResponse {
+                oracle_pubkey_hex: hex::encode(xonly.serialize()),
+                sighash_hex: ark_sighash_hex,
+                signature_hex: ark_sig.clone(),
+                txid_hex: d.ark_txid.clone(),
+                leaf_hash_hex: d.leaf_hash.to_string(),
+                ark_signature_hex: ark_sig,
+                ck_sighash_hex: hex::encode(d.ck_sighash),
+                ck_signature_hex: String::new(),
+                ..base
+            })
+        }
+        ARK_STAGE_CHECKPOINT => {
+            verify_final_ark_tx_psbt(req, d)?;
+            let (ark_sighash_hex, ark_sig, xonly) = sign_sighash(oracle_sk, req, d.ark_sighash)?;
+            let (ck_sighash_hex, ck_sig, _) = sign_sighash(oracle_sk, req, d.ck_sighash)?;
+            Ok(DisputeResponse {
+                oracle_pubkey_hex: hex::encode(xonly.serialize()),
+                sighash_hex: ark_sighash_hex,
+                signature_hex: ark_sig.clone(),
+                txid_hex: d.ark_txid.clone(),
+                leaf_hash_hex: d.leaf_hash.to_string(),
+                ark_signature_hex: ark_sig,
+                ck_sighash_hex,
+                ck_signature_hex: ck_sig,
+                ..base
+            })
+        }
+        _ => bail!(
+            "unsupported ark_stage {:?} (expected \"ark\" or \"checkpoint\")",
+            req.ark_stage
+        ),
+    }
 }
 
 /// First signature (v5): every check, the price included (±1% band), then both signatures.
@@ -434,10 +566,10 @@ pub fn evaluate_and_sign(
         ck_sighash_hex: String::new(),
         ck_signature_hex: String::new(),
     };
-    sign_both(oracle_sk, req, &d, base)
+    sign_ark_stage(oracle_sk, req, &d, base)
 }
 
-/// First signature (v6 Blind Oracle): exact slot price (±1 sat rounding, zero 1% band), then both sigs.
+/// First signature (v6 Blind Oracle): exact slot price (±1 sat rounding, zero 1% band), staged per `ark_stage`.
 pub fn evaluate_and_sign_exact(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
@@ -463,7 +595,7 @@ pub fn evaluate_and_sign_exact(
         ck_sighash_hex: String::new(),
         ck_signature_hex: String::new(),
     };
-    sign_both(oracle_sk, req, &d, base)
+    sign_ark_stage(oracle_sk, req, &d, base)
 }
 
 /// The coin is locked to an earlier signature: only the same Ark transaction (which also fixes the
@@ -482,7 +614,7 @@ pub fn resign_locked(
         if existing.txid_hex.is_empty() { "(pre-v2 lock)" } else { existing.txid_hex.as_str() },
         existing.sighash_hex
     );
-    sign_both(oracle_sk, req, &d, existing)
+    sign_ark_stage(oracle_sk, req, &d, existing)
 }
 
 /// The party check for an offchain request, used where a dispute is only screened (no signing).
@@ -550,24 +682,39 @@ mod tests {
     fn signs_the_dispute_p2pfiat_builds() {
         let f = fixture();
         let req = request();
-        // the LP's manifest signature from JavaScript verifies: both compute the same v5 hash
+        // Stage 1 (""): returns ark_signature_hex and withholds ck_signature_hex
         let res = evaluate_and_sign_dispute(&sk(0x22), &req, SPOT, 0, NOW).unwrap();
         assert_eq!(res.sighash_hex, f["ark_sighash_hex"].as_str().unwrap());
         assert_eq!(res.ck_sighash_hex, f["ck_sighash_hex"].as_str().unwrap());
         assert_eq!(res.signature_hex, res.ark_signature_hex);
+        assert!(res.ck_signature_hex.is_empty());
         assert_eq!(res.user_payout_sats, f["user_sats"].as_u64().unwrap());
         assert_eq!(res.lp_payout_sats, f["lp_sats"].as_u64().unwrap());
         let secp = Secp256k1::verification_only();
         let oracle = oracle_xonly(&sk(0x22));
-        for (sig, hash) in [
-            (&res.ark_signature_hex, &res.sighash_hex),
-            (&res.ck_signature_hex, &res.ck_sighash_hex),
-        ] {
-            let sig = SchnorrSig::from_slice(&hex::decode(sig).unwrap()).unwrap();
-            let msg =
-                Message::from_digest(<[u8; 32]>::try_from(hex::decode(hash).unwrap()).unwrap());
-            secp.verify_schnorr(&sig, &msg, &oracle).unwrap();
-        }
+        let sig = SchnorrSig::from_slice(&hex::decode(&res.ark_signature_hex).unwrap()).unwrap();
+        let msg = Message::from_digest(
+            <[u8; 32]>::try_from(hex::decode(&res.sighash_hex).unwrap()).unwrap(),
+        );
+        secp.verify_schnorr(&sig, &msg, &oracle).unwrap();
+
+        let (_outpoint, rec_json) = crate::dispute::signature_record(&req, &res);
+        let rec: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
+        assert!(rec.get("final_ark_tx_b64").is_none());
+
+        // Explicit ark_stage = "ark" behaves identically and refuses unsupported stage values
+        let mut explicit = req.clone();
+        explicit.ark_stage = "ark".into();
+        let res_explicit = evaluate_and_sign_dispute(&sk(0x22), &explicit, SPOT, 0, NOW).unwrap();
+        assert!(res_explicit.ck_signature_hex.is_empty());
+
+        let mut bad_stage = req;
+        bad_stage.ark_stage = "both".into();
+        let e = format!(
+            "{:#}",
+            evaluate_and_sign_dispute(&sk(0x22), &bad_stage, SPOT, 0, NOW).unwrap_err()
+        );
+        assert!(e.contains("unsupported ark_stage"), "{e}");
     }
 
     #[test]
@@ -693,10 +840,12 @@ mod tests {
         let req = request();
         let first =
             evaluate_and_sign_dispute_locked(&sk(0x22), &req, SPOT, 0, NOW, &storage).unwrap();
-        // the same request again, even at another price: the same transaction, signed again
+        assert!(first.ck_signature_hex.is_empty());
+        // the same request again, even at another price: the same transaction, Stage 1 still withholds ck_signature_hex
         let again = evaluate_and_sign_dispute_locked(&sk(0x22), &req, SPOT * 1.2, 0, NOW, &storage)
             .unwrap();
-        assert_eq!(again.ck_signature_hex, first.ck_signature_hex);
+        assert_eq!(again.ark_signature_hex, first.ark_signature_hex);
+        assert!(again.ck_signature_hex.is_empty());
         // a different offchain payout for the coin: refused
         let mut other = request();
         other.raw_tx_hex = edit_tx(&other.raw_tx_hex, |tx| {
@@ -738,5 +887,430 @@ mod tests {
             hex::decode(f["manifest"]["dispute_script_hex"].as_str().unwrap()).unwrap(),
         );
         assert!(ark_leaf_keys(&l1).is_err());
+    }
+
+    struct TwoPhaseFixture {
+        req: DisputeRequest,
+        o1: SecretKey,
+        o2: SecretKey,
+        server: SecretKey,
+        party: SecretKey,
+        dispute_leaf: ScriptBuf,
+        ck_leaf: ScriptBuf,
+        ck_output0: TxOut,
+        ark_tx: Transaction,
+        ark_sighash: [u8; 32],
+    }
+
+    fn build_two_phase_fixture() -> TwoPhaseFixture {
+        use kormir::bitcoin::blockdata::script::Builder;
+        use kormir::bitcoin::taproot::ControlBlock;
+        use kormir::bitcoin::Sequence;
+
+        let party = sk(0x33);
+        let lp = sk(0x44);
+        let o1 = sk(0x22);
+        let o2 = sk(0x66);
+        let server = sk(0x55);
+        let xof = |k: &SecretKey| oracle_xonly(k);
+
+        let dispute_leaf = Builder::new()
+            .push_x_only_key(&xof(&party))
+            .push_opcode(OP_CHECKSIGVERIFY)
+            .push_x_only_key(&xof(&o1))
+            .push_opcode(OP_CHECKSIGVERIFY)
+            .push_x_only_key(&xof(&o2))
+            .push_opcode(OP_CHECKSIGVERIFY)
+            .push_x_only_key(&xof(&server))
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+        let ck_leaf = Builder::new()
+            .push_int(0x40_0002)
+            .push_opcode(OP_CSV)
+            .push_opcode(OP_DROP)
+            .push_x_only_key(&xof(&server))
+            .push_opcode(OP_CHECKSIG)
+            .into_script();
+
+        let secp = Secp256k1::new();
+        let internal = XOnlyPublicKey::from_str(NUMS_INTERNAL_KEY_HEX).unwrap();
+        let vtxo_spend = TaprootBuilder::new()
+            .add_leaf(0, dispute_leaf.clone())
+            .unwrap()
+            .finalize(&secp, internal)
+            .unwrap();
+        let vtxo_spk =
+            ScriptBuf::new_p2tr(&secp, vtxo_spend.internal_key(), vtxo_spend.merkle_root());
+
+        let total = 333_334u64;
+        let user_sats = 100_050u64;
+        let lp_sats = total - user_sats;
+        let user_ark = ScriptBuf::from_bytes(
+            hex::decode("5120da962d821fa18ba6bb39a49fc5b40b767bd68a6718d298e480b27faf5ebd85c1")
+                .unwrap(),
+        );
+        let lp_ark = ScriptBuf::from_bytes(
+            hex::decode("512099dcfa545038cc2c3ca601c668411085c928192a1d7735e9037f7b8aac6e2e39")
+                .unwrap(),
+        );
+        let ck_spk = checkpoint_output_script(&ck_leaf, &dispute_leaf).unwrap();
+        let ck_output0 = TxOut {
+            value: Amount::from_sat(total),
+            script_pubkey: ck_spk,
+        };
+        let p2a = TxOut {
+            value: Amount::ZERO,
+            script_pubkey: ScriptBuf::from_bytes(P2A_SCRIPT.to_vec()),
+        };
+        let outpoint_str = format!("{}:0", "ab".repeat(32));
+        let ck_tx = Transaction {
+            version: Version(3),
+            lock_time: LockTime::ZERO,
+            input: vec![kormir::bitcoin::TxIn {
+                previous_output: OutPoint::from_str(&outpoint_str).unwrap(),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: kormir::bitcoin::Witness::new(),
+            }],
+            output: vec![ck_output0.clone(), p2a.clone()],
+        };
+        let ark_tx = Transaction {
+            version: Version(3),
+            lock_time: LockTime::ZERO,
+            input: vec![kormir::bitcoin::TxIn {
+                previous_output: OutPoint::new(ck_tx.compute_txid(), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: kormir::bitcoin::Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(user_sats),
+                    script_pubkey: user_ark.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(lp_sats),
+                    script_pubkey: lp_ark.clone(),
+                },
+                p2a,
+            ],
+        };
+
+        let leaf_hash = TapLeafHash::from_script(&dispute_leaf, LeafVersion::TapScript);
+        let ck_sighash = tapscript_sighash(
+            &ck_tx,
+            TxOut {
+                value: Amount::from_sat(total),
+                script_pubkey: vtxo_spk.clone(),
+            },
+            leaf_hash,
+        )
+        .unwrap();
+        let ark_sighash = tapscript_sighash(&ark_tx, ck_output0.clone(), leaf_hash).unwrap();
+        let party_kp = Keypair::from_secret_key(&secp, &party);
+        let lp_kp = Keypair::from_secret_key(&secp, &lp);
+
+        let mut req = request();
+        req.vtxo_outpoint = outpoint_str;
+        req.vtxo_pk_script_hex = hex::encode(vtxo_spk.as_bytes());
+        req.dispute_script_hex = hex::encode(dispute_leaf.as_bytes());
+        req.dispute_leaf_hashes_hex = vec![leaf_hash.to_string()];
+        req.checkpoint_tapscript_hex = hex::encode(ck_leaf.as_bytes());
+        req.raw_ck_tx_hex = hex::encode(kormir::bitcoin::consensus::serialize(&ck_tx));
+        req.raw_tx_hex = hex::encode(kormir::bitcoin::consensus::serialize(&ark_tx));
+        req.ark_sighash_hex = Some(hex::encode(ark_sighash));
+        req.ck_sighash_hex = Some(hex::encode(ck_sighash));
+        req.party_ark_sig_hex = Some(hex::encode(
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(ark_sighash), &party_kp)
+                .as_ref(),
+        ));
+        req.party_ck_sig_hex = Some(hex::encode(
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(ck_sighash), &party_kp)
+                .as_ref(),
+        ));
+        let mhash = Message::from_digest(compute_manifest_hash(&req));
+        req.user_manifest_sig_hex =
+            hex::encode(secp.sign_schnorr_no_aux_rand(&mhash, &party_kp).as_ref());
+        req.lp_manifest_sig_hex =
+            hex::encode(secp.sign_schnorr_no_aux_rand(&mhash, &lp_kp).as_ref());
+
+        // Verify ControlBlock is constructible (used in helper below)
+        let _cb: Option<ControlBlock> = None;
+
+        TwoPhaseFixture {
+            req,
+            o1,
+            o2,
+            server,
+            party,
+            dispute_leaf,
+            ck_leaf,
+            ck_output0,
+            ark_tx,
+            ark_sighash,
+        }
+    }
+
+    fn build_final_ark_psbt_b64(
+        fx: &TwoPhaseFixture,
+        signers: &[(&SecretKey, TapSighashType)],
+        include_tap_script: bool,
+    ) -> String {
+        let secp = Secp256k1::new();
+        let internal = XOnlyPublicKey::from_str(NUMS_INTERNAL_KEY_HEX).unwrap();
+        let ck_spend = TaprootBuilder::new()
+            .add_leaf(1, fx.ck_leaf.clone())
+            .unwrap()
+            .add_leaf(1, fx.dispute_leaf.clone())
+            .unwrap()
+            .finalize(&secp, internal)
+            .unwrap();
+        let cb = ck_spend
+            .control_block(&(fx.dispute_leaf.clone(), LeafVersion::TapScript))
+            .unwrap();
+        let leaf_hash = TapLeafHash::from_script(&fx.dispute_leaf, LeafVersion::TapScript);
+
+        let mut psbt = Psbt::from_unsigned_tx(fx.ark_tx.clone()).unwrap();
+        psbt.inputs[0].witness_utxo = Some(fx.ck_output0.clone());
+        if include_tap_script {
+            psbt.inputs[0]
+                .tap_scripts
+                .insert(cb, (fx.dispute_leaf.clone(), LeafVersion::TapScript));
+        }
+        let msg = Message::from_digest(fx.ark_sighash);
+        for (key, sighash_type) in signers {
+            let kp = Keypair::from_secret_key(&secp, key);
+            let sig = secp.sign_schnorr_no_aux_rand(&msg, &kp);
+            psbt.inputs[0].tap_script_sigs.insert(
+                (oracle_xonly(key), leaf_hash),
+                kormir::bitcoin::taproot::Signature {
+                    signature: sig,
+                    sighash_type: *sighash_type,
+                },
+            );
+        }
+        base64::engine::general_purpose::STANDARD.encode(psbt.serialize())
+    }
+
+    #[test]
+    fn two_phase_checkpoint_stage_verifies_final_ark_tx_and_releases_ck_sig() {
+        let fx = build_two_phase_fixture();
+        let dir = std::env::temp_dir().join(format!("nostracle-v5-2phase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = crate::storage::FileStorage::open(dir.join("events.json")).unwrap();
+
+        // Phase 2a: Stage 1 ("ark") locks outpoint and withholds ck_signature_hex
+        let mut stage1_req = fx.req.clone();
+        stage1_req.ark_stage = "ark".into();
+        let res1 =
+            evaluate_and_sign_dispute_locked(&fx.o1, &stage1_req, SPOT, 0, NOW, &storage).unwrap();
+        assert!(!res1.ark_signature_hex.is_empty());
+        assert!(res1.ck_signature_hex.is_empty());
+
+        // Phase 2b: Stage 2 ("checkpoint") with full server-signed final_ark_tx_b64 releases ck_signature_hex
+        let final_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.o2, TapSighashType::Default),
+                (&fx.server, TapSighashType::Default),
+            ],
+            true,
+        );
+        let mut stage2_req = fx.req.clone();
+        stage2_req.ark_stage = "checkpoint".into();
+        stage2_req.final_ark_tx_b64 = final_b64.clone();
+        let res2 =
+            evaluate_and_sign_dispute_locked(&fx.o1, &stage2_req, SPOT, 0, NOW, &storage).unwrap();
+        assert_eq!(res2.ark_signature_hex, res1.ark_signature_hex);
+        assert!(!res2.ck_signature_hex.is_empty());
+
+        // Verify ck_signature_hex against ck_sighash_hex
+        let secp = Secp256k1::verification_only();
+        let ck_sig = SchnorrSig::from_slice(&hex::decode(&res2.ck_signature_hex).unwrap()).unwrap();
+        let ck_msg = Message::from_digest(
+            <[u8; 32]>::try_from(hex::decode(&res2.ck_sighash_hex).unwrap()).unwrap(),
+        );
+        secp.verify_schnorr(&ck_sig, &ck_msg, &oracle_xonly(&fx.o1))
+            .unwrap();
+
+        // Kind:8881 record carries final_ark_tx_b64 in Stage 2
+        let (_outpoint, rec_json) = crate::dispute::signature_record(&stage2_req, &res2);
+        let rec: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
+        assert_eq!(rec["final_ark_tx_b64"].as_str(), Some(final_b64.as_str()));
+        assert_eq!(
+            rec["ck_signature_hex"].as_str(),
+            Some(res2.ck_signature_hex.as_str())
+        );
+
+        // Replaying Stage 1 after Stage 2 still withholds ck_signature_hex
+        let replay1 =
+            evaluate_and_sign_dispute_locked(&fx.o1, &stage1_req, SPOT, 0, NOW, &storage).unwrap();
+        assert!(replay1.ck_signature_hex.is_empty());
+
+        // Stage 2 with a different ark txid is still rejected by the single-sign lock
+        let mut cherry = stage2_req;
+        cherry.raw_tx_hex = edit_tx(&cherry.raw_tx_hex, |tx| {
+            tx.output[0].value += Amount::from_sat(10);
+            tx.output[1].value -= Amount::from_sat(10);
+        });
+        cherry.ark_sighash_hex = None;
+        cherry.ck_sighash_hex = None;
+        let cherry_ark: Transaction =
+            deserialize(&hex::decode(&cherry.raw_tx_hex).unwrap()).unwrap();
+        let cherry_sh = tapscript_sighash(
+            &cherry_ark,
+            fx.ck_output0.clone(),
+            TapLeafHash::from_script(&fx.dispute_leaf, LeafVersion::TapScript),
+        )
+        .unwrap();
+        let party_kp = Keypair::from_secret_key(&Secp256k1::new(), &fx.party);
+        cherry.party_ark_sig_hex = Some(hex::encode(
+            Secp256k1::new()
+                .sign_schnorr_no_aux_rand(&Message::from_digest(cherry_sh), &party_kp)
+                .as_ref(),
+        ));
+        let err = format!(
+            "{:#}",
+            evaluate_and_sign_dispute_locked(&fx.o1, &cherry, SPOT, 0, NOW, &storage).unwrap_err()
+        );
+        assert!(err.contains("already signed"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_invalid_checkpoint_stage_final_ark_tx_psbt() {
+        let fx = build_two_phase_fixture();
+        let eval_ckpt = |req: &DisputeRequest| -> String {
+            format!(
+                "{:#}",
+                evaluate_and_sign_dispute(&fx.o1, req, SPOT, 0, NOW).unwrap_err()
+            )
+        };
+
+        // 1. Missing final_ark_tx_b64
+        let mut r1 = fx.req.clone();
+        r1.ark_stage = "checkpoint".into();
+        let e1 = eval_ckpt(&r1);
+        assert!(e1.contains("final_ark_tx_b64 is required"), "{e1}");
+
+        // 2. Missing server signature
+        let mut r2 = r1.clone();
+        r2.final_ark_tx_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.o2, TapSighashType::Default),
+            ],
+            true,
+        );
+        let e2 = eval_ckpt(&r2);
+        assert!(e2.contains("lacks server signature"), "{e2}");
+
+        // 3. Forged server signature (signed with wrong secret key placed under server pubkey)
+        let mut forged_psbt = Psbt::deserialize(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&r2.final_ark_tx_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        let leaf_hash = TapLeafHash::from_script(&fx.dispute_leaf, LeafVersion::TapScript);
+        let secp = Secp256k1::new();
+        let wrong_kp = Keypair::from_secret_key(&secp, &sk(0x99));
+        let forged_sig =
+            secp.sign_schnorr_no_aux_rand(&Message::from_digest(fx.ark_sighash), &wrong_kp);
+        forged_psbt.inputs[0].tap_script_sigs.insert(
+            (oracle_xonly(&fx.server), leaf_hash),
+            kormir::bitcoin::taproot::Signature {
+                signature: forged_sig,
+                sighash_type: TapSighashType::Default,
+            },
+        );
+        let mut r3 = r1.clone();
+        r3.final_ark_tx_b64 =
+            base64::engine::general_purpose::STANDARD.encode(forged_psbt.serialize());
+        let e3 = eval_ckpt(&r3);
+        assert!(e3.contains("server signature verification failed"), "{e3}");
+
+        // 4. Missing peer oracle signature
+        let mut r4 = r1.clone();
+        r4.final_ark_tx_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.server, TapSighashType::Default),
+            ],
+            true,
+        );
+        let e4 = eval_ckpt(&r4);
+        assert!(e4.contains("lacks oracle signature"), "{e4}");
+
+        // 5. Non-DEFAULT sighash type on server signature
+        let mut r5 = r1.clone();
+        r5.final_ark_tx_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.o2, TapSighashType::Default),
+                (&fx.server, TapSighashType::AllPlusAnyoneCanPay),
+            ],
+            true,
+        );
+        let e5 = eval_ckpt(&r5);
+        assert!(e5.contains("SigHash::DEFAULT"), "{e5}");
+
+        // 6. Tampered witness_utxo inside PSBT
+        let valid_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.o2, TapSighashType::Default),
+                (&fx.server, TapSighashType::Default),
+            ],
+            true,
+        );
+        let mut bad_w = Psbt::deserialize(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&valid_b64)
+                .unwrap(),
+        )
+        .unwrap();
+        bad_w.inputs[0].witness_utxo.as_mut().unwrap().value = Amount::from_sat(999_999);
+        let mut r6 = r1.clone();
+        r6.final_ark_tx_b64 = base64::engine::general_purpose::STANDARD.encode(bad_w.serialize());
+        let e6 = eval_ckpt(&r6);
+        assert!(e6.contains("witness_utxo does not match"), "{e6}");
+
+        // 7. Wrong unsigned txid in PSBT (redirected output)
+        let mut bad_tx = fx.ark_tx.clone();
+        bad_tx.output[0].value -= Amount::from_sat(500);
+        bad_tx.output[1].value += Amount::from_sat(500);
+        let bad_psbt = Psbt::from_unsigned_tx(bad_tx).unwrap();
+        let mut r7 = r1.clone();
+        r7.final_ark_tx_b64 =
+            base64::engine::general_purpose::STANDARD.encode(bad_psbt.serialize());
+        let e7 = eval_ckpt(&r7);
+        assert!(e7.contains("does not match expected"), "{e7}");
+
+        // 8. Missing tap_scripts control block
+        let mut r8 = r1;
+        r8.final_ark_tx_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.o2, TapSighashType::Default),
+                (&fx.server, TapSighashType::Default),
+            ],
+            false,
+        );
+        let e8 = eval_ckpt(&r8);
+        assert!(e8.contains("tap_scripts control block"), "{e8}");
     }
 }
