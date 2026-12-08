@@ -1478,12 +1478,39 @@ pub struct Status {
     pub announced_not_published: usize,
     pub overdue_unattested: Vec<String>,
     pub attested_not_published: Vec<String>,
+    /// Every event missed in the archive window (kept for a week), for the record.
     pub missed: Vec<String>,
+    /// Missed events that matured within [`RECENT_MISS_SECS`]: only these make it unhealthy.
+    pub missed_recent: Vec<String>,
     pub latest_announced_maturity: Option<u64>,
     pub payments_pending: usize,
     pub deliveries_overdue: Vec<String>,
     /// Paid, but rejected or undeliverable: consider refunding these.
     pub refunds_to_review: Vec<String>,
+}
+
+/// A missed event marks the oracle unhealthy only this long after its maturity. Misses stay in
+/// `missed` for the whole archive window, but an outage that is over should not keep the
+/// container's healthcheck failing for a week.
+pub const RECENT_MISS_SECS: u64 = 3600;
+
+/// The missed events whose maturity is within [`RECENT_MISS_SECS`] of `now`. The maturity comes
+/// from the stored event, else from a `<series>-<unix time>` id; a miss of unknown age is not
+/// counted (it is still listed in `missed`).
+pub fn recent_misses(
+    missed: &[String],
+    maturity_of: &dyn Fn(&str) -> Option<u64>,
+    now: u64,
+) -> Vec<String> {
+    missed
+        .iter()
+        .filter(|id| {
+            let m = maturity_of(id)
+                .or_else(|| id.rsplit_once('-').and_then(|(_, t)| t.parse::<u64>().ok()));
+            m.is_some_and(|m| m <= now && now - m <= RECENT_MISS_SECS)
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn status(cfg: &Config) -> Result<Status> {
@@ -1503,6 +1530,7 @@ pub fn status(cfg: &Config) -> Result<Status> {
         overdue_unattested: vec![],
         attested_not_published: vec![],
         missed: st.missed(),
+        missed_recent: vec![],
         latest_announced_maturity: events.iter().map(maturity).max(),
         payments_pending: 0,
         deliveries_overdue: vec![],
@@ -1583,11 +1611,16 @@ pub fn status(cfg: &Config) -> Result<Status> {
             s.deliveries_overdue.len()
         ));
     }
-    if !s.missed.is_empty() {
+    s.missed_recent = recent_misses(
+        &s.missed,
+        &|id| events.iter().find(|e| e.event_id == id).map(maturity),
+        t,
+    );
+    if !s.missed_recent.is_empty() {
         s.problems.push(format!(
             "{} missed events in the last {}s",
-            s.missed.len(),
-            cfg.archive_after_secs
+            s.missed_recent.len(),
+            RECENT_MISS_SECS
         ));
     }
     let max_h = cfg.series.iter().map(|x| x.horizon_secs).max().unwrap_or(0);
@@ -1609,6 +1642,28 @@ pub fn status(cfg: &Config) -> Result<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_recent_misses_count_against_health() {
+        let now = 1_796_760_000;
+        let missed: Vec<String> = vec![
+            "btcusd-1796744400".into(),      // 4.4 h ago: listed, not counted
+            format!("btcusd-{}", now - 600), // 10 min ago: counted
+            format!("btceur-{}", now - RECENT_MISS_SECS), // exactly 1 h ago: counted
+            "custom-event".into(),           // unknown age: not counted
+            "stored".into(),                 // age from the stored event
+        ];
+        let stored = |id: &str| (id == "stored").then_some(now - 60);
+        assert_eq!(
+            recent_misses(&missed, &stored, now),
+            vec![
+                format!("btcusd-{}", now - 600),
+                format!("btceur-{}", now - RECENT_MISS_SECS),
+                "stored".to_string()
+            ]
+        );
+        assert!(recent_misses(&missed, &|_| None, now + 2 * RECENT_MISS_SECS).is_empty());
+    }
 
     #[test]
     fn maturities_are_aligned_and_future() {

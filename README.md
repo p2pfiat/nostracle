@@ -200,6 +200,8 @@ Deployment files: [`Dockerfile`](Dockerfile) (with a `status` healthcheck),
 - **Monitoring:** `nostracle status` reports a stale heartbeat, events overdue
   for attestation, attestations or near-term announcements not yet on enough
   relays, and missed events. `deploy/healthcheck.sh` turns that into an alert.
+  A miss makes `status` unhealthy for an hour after its maturity; after that it
+  stays listed in `missed` (for `archive_after_secs`) but no longer fails the check.
 - **Missed events:** without a reliable price within `max_attest_delay_secs`, an
   event is marked MISSED and never attested; contracts on it refund. Avoid
   downtime around maturities (default daily series: 00:00 UTC).
