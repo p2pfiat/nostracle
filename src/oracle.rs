@@ -35,6 +35,11 @@ const ZAP_SCAN_WINDOW: u64 = 7 * 86400;
 const PAYMENT_RETENTION: u64 = 30 * 86400;
 /// Cap the in-memory GiftWrap deduplication set so long-lived daemons stay bounded.
 const MAX_SEEN_DISPUTE_WRAPS: usize = 10_000;
+/// Stored gift wraps a relay may replay when the dispute subscription (re)opens. Without a limit,
+/// a relay replays every wrap of the last 48 hours on each reconnect: on relay.snort.social that
+/// was over 4,000 wraps (more than 230 MB) per oracle. New wraps still arrive live, and
+/// `scan_incoming` polls the latest ones as a safety net.
+const STORED_GIFT_WRAPS: usize = 50;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -303,7 +308,8 @@ impl Service {
         let dispute_filter = Filter::new()
             .kind(Kind::GiftWrap)
             .pubkey(own_pk)
-            .since(Timestamp::from(t.saturating_sub(172_800 + 600)));
+            .since(Timestamp::from(t.saturating_sub(172_800 + 600)))
+            .limit(STORED_GIFT_WRAPS);
         client.subscribe(dispute_filter, None).await?;
 
         if let Some(zapper) = self.zapper {
@@ -1087,7 +1093,7 @@ impl Service {
             .kind(Kind::GiftWrap)
             .pubkey(own_pk)
             .since(Timestamp::from(t.saturating_sub(172_800 + 600)))
-            .limit(50);
+            .limit(STORED_GIFT_WRAPS);
         let events = client
             .fetch_events(filter, Duration::from_secs(4))
             .await
