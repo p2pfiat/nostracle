@@ -180,7 +180,7 @@ async fn main() -> Result<()> {
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // The subscription replaces the old 30 s polling; this slow scan only catches
             // what it missed. The first scan runs one period after start, since the
-            // subscription already reads the last 48 h of requests at start.
+            // subscription already reads the latest stored requests at start.
             let mut fallback_interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + FALLBACK_SCAN,
                 FALLBACK_SCAN,
