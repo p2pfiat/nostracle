@@ -4,6 +4,9 @@
 //! be a price the holder may use later or never, and no other transaction could be signed any more.
 //! So the coin must be onchain, unspent and past the contract's delay, and the transaction must be
 //! one the network accepts now.
+//!
+//! A v8 contract also pays the watchtower, but only when it did the work: its wallet must have paid
+//! the fee of the transaction that put the coin onchain. The chain shows that, see `paid_by`.
 
 use crate::dispute::DisputeRequest;
 use anyhow::{bail, ensure, Context, Result};
@@ -20,6 +23,8 @@ use std::time::{Duration, Instant};
 /// Enough for the transaction (about 270 vB) to be relayed by itself.
 const MIN_MINER_FEE_SATS: u64 = 300;
 const DUST_SATS: u64 = 330;
+/// Pay-to-Anchor: the output through which a child pays the fee of an Arkade transaction.
+const P2A_SCRIPT_HEX: &str = "51024e73";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_MAX_ATTEMPTS: usize = 3;
 const HTTP_RETRY_BACKOFFS_MS: [u64; 2] = [400, 1_200];
@@ -268,6 +273,64 @@ struct EsploraTx {
 #[derive(Deserialize)]
 struct EsploraOutspend {
     spent: bool,
+    #[serde(default)]
+    txid: Option<String>,
+}
+#[derive(Deserialize)]
+struct EsploraIn {
+    txid: String,
+    vout: u32,
+    prevout: Option<EsploraOut>,
+}
+/// The transaction that spends an anchor.
+#[derive(Deserialize)]
+struct EsploraChild {
+    vin: Vec<EsploraIn>,
+    status: EsploraStatus,
+}
+
+/// Whether `child` paid the fee of the transaction `parent` from the wallet with `fee_script_hex`:
+/// it spends the anchor and a coin of that wallet, and is in the same block. The parent pays no fee
+/// itself, so it is mined only together with the child that pays; an anchor spent in a later block
+/// proves nothing.
+fn paid_by(
+    parent: &OutPoint,
+    parent_height: Option<u32>,
+    child: &EsploraChild,
+    fee_script_hex: &str,
+) -> bool {
+    let spends_anchor = child
+        .vin
+        .iter()
+        .any(|i| i.vout == parent.vout && i.txid.eq_ignore_ascii_case(&parent.txid.to_string()));
+    let from_wallet = child.vin.iter().any(|i| {
+        i.prevout
+            .as_ref()
+            .is_some_and(|p| p.scriptpubkey.eq_ignore_ascii_case(fee_script_hex.trim()))
+    });
+    spends_anchor
+        && from_wallet
+        && child.status.confirmed
+        && parent_height.is_some()
+        && child.status.block_height == parent_height
+}
+
+/// The bounty in `req` is the one that is due: the manifest's when the watchtower put the coin
+/// onchain, none otherwise.
+fn check_bounty_due(req: &DisputeRequest, by_watchtower: bool) -> Result<()> {
+    if by_watchtower {
+        ensure!(
+            req.bounty_sats == req.watchtower_bounty_sats,
+            "the watchtower put this coin onchain: the dispute must pay its bounty of {} sats",
+            req.watchtower_bounty_sats
+        );
+    } else {
+        ensure!(
+            req.bounty_sats == 0,
+            "the watchtower did not put this coin onchain: the dispute pays no bounty"
+        );
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 struct EsploraBlock {
@@ -508,6 +571,40 @@ impl Chain {
         }))
     }
 
+    /// Whether the wallet with `fee_script_hex` paid to put the transaction of `op` onchain.
+    async fn put_onchain_by(
+        &self,
+        base: &str,
+        op: &OutPoint,
+        fee_script_hex: &str,
+    ) -> Result<bool> {
+        let parent: EsploraTx = self.read(format!("{base}/tx/{}", op.txid)).await?;
+        let Some(vout) = parent
+            .vout
+            .iter()
+            .position(|o| o.scriptpubkey.eq_ignore_ascii_case(P2A_SCRIPT_HEX))
+        else {
+            return Ok(false);
+        };
+        let anchor = OutPoint::new(op.txid, vout as u32);
+        let spend: EsploraOutspend = self
+            .read(format!("{base}/tx/{}/outspend/{vout}", op.txid))
+            .await?;
+        if !spend.spent {
+            return Ok(false);
+        }
+        let child = spend
+            .txid
+            .context("the server does not say what spent the anchor")?;
+        let child: EsploraChild = self.read(format!("{base}/tx/{child}")).await?;
+        Ok(paid_by(
+            &anchor,
+            parent.status.block_height,
+            &child,
+            fee_script_hex,
+        ))
+    }
+
     /// Refuses unless the coin of `req` is onchain and the transaction can be broadcast now.
     /// Without any server configured only the transaction is checked.
     pub async fn check(&self, req: &DisputeRequest) -> Result<()> {
@@ -519,7 +616,19 @@ impl Chain {
         let mut last = String::new();
         for base in &self.urls {
             match self.coin_at(base, &op).await {
-                Ok(Some(coin)) => return check_coin(req, &coin, delay),
+                Ok(Some(coin)) => {
+                    check_coin(req, &coin, delay)?;
+                    if req.manifest_version < 8 || req.watchtower_bounty_sats == 0 {
+                        return Ok(());
+                    }
+                    match self
+                        .put_onchain_by(base, &op, &req.watchtower_fee_script_hex)
+                        .await
+                    {
+                        Ok(by_watchtower) => return check_bounty_due(req, by_watchtower),
+                        Err(e) => last = format!("{e:#}"),
+                    }
+                }
                 Ok(None) => {
                     bail!("the coin is not onchain yet; it must be exited from Arkade first")
                 }
@@ -764,6 +873,103 @@ mod tests {
                 _ => c.is_unrolled = true,
             }
             assert!(check_ark_coin(&r, &c).is_err());
+        }
+    }
+
+    /// Serves fixed JSON by path, until the test ends.
+    fn esplora(routes: Vec<(String, String)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, body) = match routes.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", String::new()),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn v8_bounty_is_due_only_to_the_watchtower_that_paid() {
+        let coin = "ab".repeat(32);
+        let child = "cd".repeat(32);
+        let fee = format!("5120{}", "d2".repeat(32));
+        let other = format!("5120{}", "d3".repeat(32));
+        // the last case: an anchor spent by the watchtower only after the coin was onchain
+        for (payer, child_height, spent, due) in [
+            (&fee, 100, true, true),
+            (&other, 100, true, false),
+            (&fee, 101, true, false),
+            (&fee, 100, false, false),
+        ] {
+            let base = esplora(vec![
+                (
+                    format!("/tx/{coin}"),
+                    serde_json::json!({
+                        "vout": [{"scriptpubkey": "51200a", "value": 10_000},
+                                 {"scriptpubkey": "51024e73", "value": 0}],
+                        "status": {"confirmed": true, "block_height": 100, "block_time": 1_000_000},
+                    })
+                    .to_string(),
+                ),
+                (
+                    format!("/tx/{coin}/outspend/0"),
+                    r#"{"spent":false}"#.into(),
+                ),
+                (
+                    format!("/tx/{coin}/outspend/1"),
+                    serde_json::json!({"spent": spent, "txid": child}).to_string(),
+                ),
+                ("/blocks/tip/hash".into(), "ff".into()),
+                (
+                    "/block/ff".into(),
+                    r#"{"height":200,"mediantime":1100000}"#.into(),
+                ),
+                (
+                    format!("/tx/{child}"),
+                    serde_json::json!({
+                        "vin": [
+                            {"txid": coin, "vout": 1, "prevout": {"scriptpubkey": "51024e73", "value": 0}},
+                            {"txid": "ee".repeat(32), "vout": 0, "prevout": {"scriptpubkey": payer, "value": 9_000}},
+                        ],
+                        "status": {"confirmed": true, "block_height": child_height, "block_time": 1_000_000},
+                    })
+                    .to_string(),
+                ),
+            ]);
+            let chain = Chain::new(reqwest::Client::new(), &[base], &[]);
+            let mut r = req(&tx());
+            r.vtxo_outpoint = format!("{coin}:0");
+            r.manifest_version = 8;
+            r.watchtower_bounty_sats = 1_000;
+            r.watchtower_fee_script_hex = fee.clone();
+            r.bounty_sats = if due { 1_000 } else { 0 };
+            chain.check(&r).await.unwrap();
+            r.bounty_sats = if due { 0 } else { 1_000 };
+            refused(
+                chain.check(&r).await,
+                if due {
+                    "must pay its bounty"
+                } else {
+                    "pays no bounty"
+                },
+            );
+            // an older contract is not looked into
+            r.manifest_version = 7;
+            chain.check(&r).await.unwrap();
         }
     }
 

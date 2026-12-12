@@ -108,6 +108,12 @@ pub struct ExitRequest {
     pub oracle_payout_scripts: Vec<OraclePayoutScript>,
     #[serde(default = "default_wipeout_threshold_bps")]
     pub wipeout_threshold_bps: u16,
+    #[serde(default)]
+    pub watchtower_bounty_sats: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub watchtower_bounty_script_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub watchtower_fee_script_hex: String,
 }
 
 fn default_side() -> String {
@@ -259,6 +265,9 @@ pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
         oracle_fee_sats: req.oracle_fee_sats,
         oracle_payout_scripts: req.oracle_payout_scripts.clone(),
         wipeout_threshold_bps: req.wipeout_threshold_bps,
+        watchtower_bounty_sats: req.watchtower_bounty_sats,
+        watchtower_bounty_script_hex: req.watchtower_bounty_script_hex.clone(),
+        watchtower_fee_script_hex: req.watchtower_fee_script_hex.clone(),
         near_ark_expiry: false,
     }
 }
@@ -300,8 +309,8 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     existing_slot_unpriced: bool,
 ) -> Result<ExitRequestLock> {
     ensure!(
-        matches!(req.manifest_version, 6 | 7),
-        "request_exit requires manifest_version 6 or 7 (got {})",
+        matches!(req.manifest_version, 6..=8),
+        "request_exit requires manifest_version 6 to 8 (got {})",
         req.manifest_version
     );
     let view = manifest_view(req);
@@ -673,6 +682,9 @@ mod tests {
             oracle_fee_sats: 0,
             oracle_payout_scripts: Vec::new(),
             wipeout_threshold_bps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
+            watchtower_bounty_sats: 0,
+            watchtower_bounty_script_hex: String::new(),
+            watchtower_fee_script_hex: String::new(),
         };
         let view = manifest_view(&req);
         let mhash = compute_manifest_hash(&view);
@@ -772,6 +784,9 @@ mod tests {
             oracle_fee_sats: 0,
             oracle_payout_scripts: Vec::new(),
             wipeout_threshold_bps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
+            watchtower_bounty_sats: 0,
+            watchtower_bounty_script_hex: String::new(),
+            watchtower_fee_script_hex: String::new(),
             near_ark_expiry: false,
         };
         let digest = hex::encode(compute_manifest_hash_v6_fields(&m));
@@ -1286,6 +1301,145 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("already signed"), "{err:#}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn phase2_v8_pays_the_agreed_bounty_on_every_leaf() {
+        let dir =
+            std::env::temp_dir().join(format!("nostracle-blind-v8-p2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = FileStorage::open(dir.join("events.json")).unwrap();
+        let opened = 1_797_000_000u64;
+        let ends_at = opened + 86_400;
+        let now_p1 = opened + 43_200 - 300;
+        let slot = ((now_p1 / 600) + 1) * 600;
+
+        // Lock Phase 1 as User (0x33) with Ark expiry far away (> 24h) => lock.near_ark_expiry = false.
+        let (mut exit_req, leaves) =
+            make_v7_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        exit_req.manifest_version = 8;
+        exit_req.watchtower_bounty_sats = 3_333;
+        exit_req.watchtower_bounty_script_hex = hex::encode(p2tr_script(0xd1).as_bytes());
+        exit_req.watchtower_fee_script_hex = hex::encode(p2tr_script(0xd2).as_bytes());
+        let mhash = compute_manifest_hash(&manifest_view(&exit_req));
+        exit_req.user_manifest_sig_hex = sign_digest(0x33, mhash);
+        exit_req.lp_manifest_sig_hex = sign_digest(0x44, mhash);
+        exit_req.exit_request_sig_hex =
+            sign_digest(0x33, compute_exit_request_hash(&mhash, &xhex(0x33), slot));
+        let lock = evaluate_and_lock_exit_request(
+            &sk(0x21),
+            &exit_req,
+            now_p1,
+            Some(now_p1 + 72 * 3600),
+            &storage,
+        )
+        .unwrap();
+        assert!(!lock.near_ark_expiry);
+
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_000).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 60_000).await;
+
+        let mut dreq = manifest_view(&exit_req);
+        dreq.dispute_timestamp = slot;
+        dreq.target_slot_epoch = slot;
+        dreq.miner_fee_sats = 350;
+        dreq.bounty_sats = 3_333;
+        dreq.slot_attestations = vec![p1.clone(), p2.clone(), p3.clone()];
+
+        let (u_sats, l_sats, _) =
+            crate::dispute::compute_dispute_payouts_v7(&dreq, 60_000.0, &xhex(0x33), 2, false)
+                .unwrap();
+
+        let build_l1_v7_tx = |leaf_idx: usize,
+                              party_byte: u8,
+                              oracle_bytes: [u8; 2],
+                              bounty_fill: u8,
+                              u_val: u64,
+                              l_val: u64|
+         -> DisputeRequest {
+            let mut r = dreq.clone();
+            let leaf = &leaves[leaf_idx];
+            r.dispute_script_hex = hex::encode(leaf.as_bytes());
+            let mut sorted_oracles = oracle_bytes;
+            sorted_oracles.sort_by_key(|b| xhex(*b));
+            let mut outputs = vec![
+                TxOut {
+                    value: Amount::from_sat(u_val),
+                    script_pubkey: p2tr_script(0x11),
+                },
+                TxOut {
+                    value: Amount::from_sat(l_val),
+                    script_pubkey: p2tr_script(0x22),
+                },
+                TxOut {
+                    value: Amount::from_sat(3_333),
+                    script_pubkey: p2tr_script(bounty_fill),
+                },
+            ];
+            for b in sorted_oracles {
+                outputs.push(TxOut {
+                    value: Amount::from_sat(500),
+                    script_pubkey: p2tr_script(0x90 + b),
+                });
+            }
+            let tx = Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output: OutPoint::new(Txid::all_zeros(), 0),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::from_consensus((1 << 22) | 4),
+                    witness: Witness::new(),
+                }],
+                output: outputs,
+            };
+            r.raw_tx_hex = hex::encode(serialize(&tx));
+            let prev = TxOut {
+                value: Amount::from_sat(333_334),
+                script_pubkey: p2tr_script(0xaa),
+            };
+            let lh = TapLeafHash::from_script(leaf, LeafVersion::TapScript);
+            let sh = SighashCache::new(&tx)
+                .taproot_script_spend_signature_hash(
+                    0,
+                    &Prevouts::All(&[prev]),
+                    lh,
+                    TapSighashType::Default,
+                )
+                .unwrap();
+            r.party_sig_hex = Some(sign_digest(party_byte, sh.to_byte_array()));
+            r
+        };
+
+        // a bounty to another address, or of another size
+        let stolen = build_l1_v7_tx(0, 0x33, [0x21, 0x22], 0xd9, u_sats, l_sats);
+        let mut resized = build_l1_v7_tx(0, 0x33, [0x21, 0x22], 0xd1, u_sats, l_sats);
+        resized.bounty_sats = 3_000;
+        for bad in [stolen, resized] {
+            assert!(
+                evaluate_and_sign_dispute_locked(&sk(0x21), &bad, 0.0, 0, slot + 10, &storage)
+                    .is_err()
+            );
+        }
+        let primary = build_l1_v7_tx(0, 0x33, [0x21, 0x22], 0xd1, u_sats, l_sats);
+        let res =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &primary, 0.0, 0, slot + 10, &storage)
+                .unwrap();
+        assert_eq!(res.bounty_sats, 3_333);
+
+        // another leaf pays other oracles, but the same bounty to the same address
+        let mut stolen = build_l1_v7_tx(1, 0x33, [0x21, 0x23], 0xd9, u_sats, l_sats);
+        stolen.slot_attestations = vec![p1.clone(), p3.clone()];
+        assert!(
+            evaluate_and_sign_dispute_locked(&sk(0x21), &stolen, 0.0, 0, slot + 65, &storage)
+                .is_err()
+        );
+        let mut fallback = build_l1_v7_tx(1, 0x33, [0x21, 0x23], 0xd1, u_sats, l_sats);
+        fallback.slot_attestations = vec![p1, p3];
+        evaluate_and_sign_dispute_locked(&sk(0x21), &fallback, 0.0, 0, slot + 65, &storage)
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
