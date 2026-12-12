@@ -41,6 +41,11 @@
 //!   (`dispute_mode: "ark"`, see `crate::offchain`). The manifest also commits to both parties' Ark
 //!   payout scripts and the Arkade server key. Its onchain leaves are signed as in v4.
 //!
+//! - **v8** (`p2pfiat/dispute-manifest/v8`) is v7 plus a watchtower bounty: its amount, its output
+//!   script and the script of the watchtower's fee wallet. An onchain dispute must pay the bounty
+//!   in `output[2]` when that wallet paid the fee of the transaction that put the coin onchain
+//!   (see `crate::chain`), and may not pay it otherwise. Both parties bear half.
+//!
 //! The single-sign lock binds the unsigned dispute **transaction** (txid) per `vtxo_outpoint`:
 //! once a tx is approved, the oracle signs it for any committed leaf, and refuses every other tx.
 
@@ -81,6 +86,7 @@ const MANIFEST_TAG_V4: &[u8] = b"p2pfiat/dispute-manifest/v4";
 const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
 const MANIFEST_TAG_V6: &[u8] = b"p2pfiat/dispute-manifest/v6";
 const MANIFEST_TAG_V7: &[u8] = b"p2pfiat/dispute-manifest/v7";
+const MANIFEST_TAG_V8: &[u8] = b"p2pfiat/dispute-manifest/v8";
 /// The user's consent to a forced exit before `ends_at`, over the manifest hash.
 const EXIT_CONSENT_TAG: &[u8] = b"p2pfiat/exit-consent/v1";
 /// Upper bound on committed dispute leaves (C(10,5) = 252), so a request cannot make the
@@ -232,6 +238,19 @@ pub struct DisputeRequest {
     /// v7 Measure #3/#8: equity threshold (bps of base pool) below which counterparty exit is exempt (E7).
     #[serde(default = "default_wipeout_threshold_bps")]
     pub wipeout_threshold_bps: u16,
+    /// v8: the bounty of the watchtower when it put the coin onchain (0: none is agreed).
+    #[serde(default)]
+    pub watchtower_bounty_sats: u64,
+    /// v8: the output script the bounty is paid to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub watchtower_bounty_script_hex: String,
+    /// v8: the script of the wallet the watchtower pays its onchain fees from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub watchtower_fee_script_hex: String,
+    /// v8: from when (unix seconds) the watchtower may put the coin onchain for that bounty: shortly
+    /// before the coin's batch expires on Arkade. A coin in an earlier block pays none.
+    #[serde(default)]
+    pub watchtower_start_at: u64,
     /// Optional non-manifest flag indicating Ark expiry grace for direct evaluation paths.
     #[serde(default)]
     pub near_ark_expiry: bool,
@@ -335,9 +354,10 @@ fn canonical_oracle_payout_scripts(req: &DisputeRequest) -> String {
 
 /// Compute the deterministic BIP-340 tagged hash binding all immutable contract terms and
 /// payout scripts so neither party can spoof outputs: `p2pfiat/dispute-manifest/v1` over the
-/// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2..=v7` over all committed leaf hashes.
+/// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2..=v8` over all committed leaf hashes.
 pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     let (tag, dispute_field) = match req.manifest_version {
+        8 => (MANIFEST_TAG_V8, canonical_leaf_hashes(req)),
         7 => (MANIFEST_TAG_V7, canonical_leaf_hashes(req)),
         6 => (MANIFEST_TAG_V6, canonical_leaf_hashes(req)),
         5 => (MANIFEST_TAG_V5, canonical_leaf_hashes(req)),
@@ -399,6 +419,15 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
             req.oracle_fee_sats,
             canonical_oracle_payout_scripts(req),
             req.wipeout_threshold_bps,
+        ));
+    }
+    if req.manifest_version >= 8 {
+        canonical.push_str(&format!(
+            "|{}|{}|{}|{}",
+            req.watchtower_bounty_sats,
+            req.watchtower_bounty_script_hex.trim().to_lowercase(),
+            req.watchtower_fee_script_hex.trim().to_lowercase(),
+            req.watchtower_start_at,
         ));
     }
     tagged_hash(tag, canonical.as_bytes())
@@ -514,6 +543,68 @@ pub(crate) fn verify_v7_manifest_fields(
             );
         }
     }
+    if req.manifest_version >= 8 {
+        verify_v8_bounty_fields(req)?;
+    }
+    Ok(())
+}
+
+/// v8: the bounty is within the cap and both scripts are P2TR, or there is none at all.
+fn verify_v8_bounty_fields(req: &DisputeRequest) -> Result<()> {
+    let bounty = req.watchtower_bounty_script_hex.trim();
+    let fee = req.watchtower_fee_script_hex.trim();
+    if req.watchtower_bounty_sats == 0 {
+        ensure!(
+            bounty.is_empty() && fee.is_empty() && req.watchtower_start_at == 0,
+            "v8 manifest has watchtower terms without a bounty"
+        );
+        return Ok(());
+    }
+    let max = max_bounty_sats(req.total_collateral_sats);
+    ensure!(
+        (DUST_SATS..=max).contains(&req.watchtower_bounty_sats),
+        "v8 manifest watchtower_bounty_sats {} must be 0 or {DUST_SATS}..={max}",
+        req.watchtower_bounty_sats
+    );
+    ensure!(
+        req.watchtower_start_at > req.opened_at,
+        "v8 manifest watchtower_start_at {} is not after the opening",
+        req.watchtower_start_at
+    );
+    for (what, raw) in [("bounty", bounty), ("fee", fee)] {
+        let script = ScriptBuf::from_bytes(
+            hex::decode(raw).with_context(|| format!("invalid v8 watchtower {what} script hex"))?,
+        );
+        ensure!(
+            script.is_p2tr(),
+            "v8 manifest watchtower {what} script is not P2TR"
+        );
+    }
+    Ok(())
+}
+
+/// An onchain dispute pays either no bounty or exactly the one of its v8 manifest. Which of the two
+/// depends on who put the coin onchain, and when: `crate::chain` decides that before the first signature.
+fn check_bounty(req: &DisputeRequest, tx: &Transaction) -> Result<()> {
+    if req.manifest_version < 8 || req.bounty_sats == 0 {
+        return Ok(());
+    }
+    ensure!(
+        req.bounty_sats == req.watchtower_bounty_sats,
+        "bounty_sats {} is not the manifest's watchtower bounty of {} sats",
+        req.bounty_sats,
+        req.watchtower_bounty_sats
+    );
+    let out = tx
+        .output
+        .get(2)
+        .context("the dispute tx has no bounty output")?;
+    ensure!(
+        out.value.to_sat() == req.bounty_sats
+            && hex::encode(out.script_pubkey.as_bytes())
+                .eq_ignore_ascii_case(req.watchtower_bounty_script_hex.trim()),
+        "output[2] is not the manifest's watchtower bounty"
+    );
     Ok(())
 }
 
@@ -565,7 +656,7 @@ fn check_exit_allowed(req: &DisputeRequest, now: u64) -> Result<()> {
 
 pub(crate) fn verify_manifest_signatures(req: &DisputeRequest) -> Result<()> {
     ensure!(
-        matches!(req.manifest_version, 1..=7),
+        matches!(req.manifest_version, 1..=8),
         "unsupported manifest_version {}",
         req.manifest_version
     );
@@ -934,8 +1025,8 @@ pub(crate) fn compute_dispute_payouts_v7(
     let total_oracle_fees = req.oracle_fee_sats.saturating_mul(k_actual);
     let total_exit_fees = req.miner_fee_sats.saturating_add(total_oracle_fees);
     ensure!(
-        total >= DUST_SATS * 2 + total_exit_fees,
-        "total_collateral_sats too small for miner + oracle fees above 2*dust"
+        total >= DUST_SATS * 2 + total_exit_fees + req.bounty_sats,
+        "total_collateral_sats too small for miner + oracle fees and bounty above 2*dust"
     );
 
     let until = req.dispute_timestamp.min(req.ends_at);
@@ -1011,6 +1102,18 @@ pub(crate) fn compute_dispute_payouts_v7(
         user_base,
         lp_base,
     )?;
+    // v8: the watchtower kept the coin of both, so each pays half (the odd sat is the user's)
+    let lp_half = req.bounty_sats / 2;
+    let (user_res, lp_res, user_b, lp_b) = deduct_fee_waterfall(
+        req.bounty_sats - lp_half,
+        true,
+        user_res,
+        lp_res,
+        user_b,
+        lp_b,
+    )?;
+    let (user_res, lp_res, user_b, lp_b) =
+        deduct_fee_waterfall(lp_half, false, user_res, lp_res, user_b, lp_b)?;
     Ok((user_b + user_res, lp_b + lp_res, accrued_fiat))
 }
 
@@ -1158,7 +1261,7 @@ pub(crate) fn evaluate_and_sign_dispute_ctx(
     );
     ensure!(
         !matches!(req.manifest_version, 4..=7) || req.bounty_sats == 0,
-        "a v4+ dispute pays no bounty"
+        "a v4 to v7 dispute pays no bounty"
     );
     if req.fee_paid_sats < min_fee_sats {
         bail!(
@@ -1247,6 +1350,7 @@ pub(crate) fn evaluate_and_sign_dispute_ctx(
         );
         accrued
     };
+    check_bounty(req, &tx)?;
     if req.bounty_sats > 0 {
         let actual_bounty = tx.output[2].value.to_sat();
         ensure!(
@@ -1407,23 +1511,27 @@ pub fn evaluate_and_sign_dispute_locked(
             let (_party, leaf_oracles) = l1_leaf_keys(&dispute_script(req)?)?;
             let oracle_outs = resolve_v7_oracle_outputs(req, &leaf_oracles, false)?;
             let total_oracle_fees: u64 = oracle_outs.iter().map(|(_, a)| *a).sum();
+            let oracle_start = 2 + usize::from(req.bounty_sats > 0);
             let u_bytes = hex::decode(req.user_payout_script_hex.trim())
                 .context("invalid user_payout_script_hex")?;
             let l_bytes = hex::decode(req.lp_payout_script_hex.trim())
                 .context("invalid lp_payout_script_hex")?;
             let valid_fallback = tx.input.len() == 1
                 && tx.input[0].previous_output == expected_outpoint
-                && req.bounty_sats == 0
-                && tx.output.len() == 2 + oracle_outs.len()
+                && req.bounty_sats == existing.bounty_sats
+                && check_bounty(req, &tx).is_ok()
+                && tx.output.len() == oracle_start + oracle_outs.len()
                 && tx.output[0].script_pubkey.as_bytes() == u_bytes.as_slice()
                 && tx.output[1].script_pubkey.as_bytes() == l_bytes.as_slice()
                 && tx.output[0].value.to_sat() == existing.user_payout_sats
                 && tx.output[1].value.to_sat() == existing.lp_payout_sats
                 && oracle_outs.iter().enumerate().all(|(i, (s, amt))| {
-                    tx.output[2 + i].script_pubkey == *s && tx.output[2 + i].value.to_sat() == *amt
+                    let out = &tx.output[oracle_start + i];
+                    out.script_pubkey == *s && out.value.to_sat() == *amt
                 })
                 && existing.user_payout_sats
                     + existing.lp_payout_sats
+                    + req.bounty_sats
                     + total_oracle_fees
                     + req.miner_fee_sats
                     == req.total_collateral_sats;
@@ -1764,6 +1872,10 @@ mod tests {
             oracle_fee_sats: 0,
             oracle_payout_scripts: Vec::new(),
             wipeout_threshold_bps: DEFAULT_WIPEOUT_THRESHOLD_BPS,
+            watchtower_bounty_sats: 0,
+            watchtower_bounty_script_hex: String::new(),
+            watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
             near_ark_expiry: false,
         };
         sign_manifest(&mut req);
@@ -2088,7 +2200,7 @@ mod tests {
         );
 
         let mut unknown = build_v2_req(72_000.0, &leaf_of([0, 2, 4]));
-        unknown.manifest_version = 8;
+        unknown.manifest_version = 9;
         let err =
             evaluate_and_sign_dispute(&oracle_sk(), &unknown, 72_000.0, 100, NOW).unwrap_err();
         assert!(
@@ -2902,5 +3014,111 @@ mod tests {
                 .unwrap();
         // Without wipeout exemption, User loses 1000 sats oracle fee + ~1389 sats vesting refund!
         assert!(u_wipe_u_force - u_no_exempt > 2_000);
+    }
+
+    fn build_v8_req_base() -> DisputeRequest {
+        let mut req = build_v7_req_base();
+        req.manifest_version = 8;
+        req.watchtower_bounty_sats = 3_333;
+        req.watchtower_bounty_script_hex = format!("5120{}", "d1".repeat(32));
+        req.watchtower_fee_script_hex = format!("5120{}", "D2".repeat(32));
+        req.watchtower_start_at = 1_795_300_000;
+        req
+    }
+
+    /// Cross-language vector shared with p2pFiat (`manifest-v8.test.mjs`, watchtower).
+    #[test]
+    fn manifest_v8_hash_matches_cross_language_vector() {
+        let req = build_v8_req_base();
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&req)),
+            "51764a797fd2beda54d098ce5668912749f7f5834722d6a87f1432424b6704a6"
+        );
+        // both parties sign each of the bounty's terms
+        let changes: [fn(&mut DisputeRequest); 4] = [
+            |r| r.watchtower_bounty_sats += 1,
+            |r| r.watchtower_bounty_script_hex = format!("5120{}", "d3".repeat(32)),
+            |r| r.watchtower_fee_script_hex = format!("5120{}", "d3".repeat(32)),
+            |r| r.watchtower_start_at += 1,
+        ];
+        for change in changes {
+            let mut other = req.clone();
+            change(&mut other);
+            assert_ne!(compute_manifest_hash(&other), compute_manifest_hash(&req));
+        }
+    }
+
+    #[test]
+    fn v8_bounty_fields_are_capped_and_complete() {
+        let mut base = build_v7_req_valid_keys();
+        base.manifest_version = 8;
+        verify_v7_manifest_fields(&base, None).unwrap(); // no bounty agreed
+        base.watchtower_bounty_sats = max_bounty_sats(base.total_collateral_sats);
+        base.watchtower_bounty_script_hex = format!("5120{}", "d1".repeat(32));
+        base.watchtower_fee_script_hex = format!("5120{}", "d2".repeat(32));
+        base.watchtower_start_at = base.opened_at + 1;
+        verify_v7_manifest_fields(&base, None).unwrap();
+        let changes: [fn(&mut DisputeRequest); 7] = [
+            |r| r.watchtower_bounty_sats += 1,
+            |r| r.watchtower_bounty_sats = DUST_SATS - 1,
+            |r| r.watchtower_bounty_sats = 0,
+            |r| r.watchtower_bounty_script_hex.clear(),
+            |r| r.watchtower_fee_script_hex = "51024e73".into(),
+            |r| r.watchtower_start_at = 0,
+            |r| r.watchtower_start_at = r.opened_at,
+        ];
+        for change in changes {
+            let mut bad = base.clone();
+            change(&mut bad);
+            assert!(verify_v7_manifest_fields(&bad, None).is_err());
+        }
+    }
+
+    /// Vector shared with p2pFiat (`manifest-v8.test.mjs`).
+    #[test]
+    fn v8_both_parties_bear_half_of_the_bounty() {
+        let mut req = build_v7_req_valid_keys();
+        req.manifest_version = 8;
+        req.total_collateral_sats = 300_000;
+        req.exit_reserve_sats = 5_000;
+        req.oracle_fee_sats = 500;
+        req.miner_fee_sats = 350;
+        req.ends_at = req.opened_at + 86_400;
+        req.dispute_timestamp = req.ends_at;
+        for forcing in [req.user_pubkey_hex.clone(), req.lp_pubkey_hex.clone()] {
+            req.bounty_sats = 0;
+            let (u0, l0, _) =
+                compute_dispute_payouts_v7(&req, 100_000.0, &forcing, 2, false).unwrap();
+            req.bounty_sats = 2_999;
+            let (u, l, _) =
+                compute_dispute_payouts_v7(&req, 100_000.0, &forcing, 2, false).unwrap();
+            assert_eq!((u0 - u, l0 - l), (1_500, 1_499));
+            assert_eq!(u + l + 2_999 + 1_000 + 350, 300_000);
+        }
+    }
+
+    /// The same numbers as in p2pFiat's test of that name (`manifest-v8.test.mjs`).
+    #[test]
+    fn v8_payouts_match_p2pfiat() {
+        let mut req = build_v7_req_valid_keys();
+        req.manifest_version = 8;
+        req.total_collateral_sats = 300_000;
+        req.notional_fiat = 100.0;
+        req.opened_at = 1_795_000_000;
+        req.ends_at = req.opened_at + 86_400;
+        req.exit_reserve_sats = 5_000;
+        req.miner_fee_sats = 350;
+        req.bounty_sats = 2_999;
+        let mut at = |forcing: String, secs: u64| {
+            req.dispute_timestamp = req.opened_at + secs;
+            let (u, l, _) =
+                compute_dispute_payouts_v7(&req, 61_234.56, &forcing, 2, false).unwrap();
+            (u, l)
+        };
+        let (user, lp) = ("11".repeat(32), "22".repeat(32));
+        assert_eq!(at(user.clone(), 86_400), (166_855, 128_796));
+        assert_eq!(at(lp.clone(), 86_400), (165_505, 130_146));
+        assert_eq!(at(user, 43_200), (165_481, 130_170));
+        assert_eq!(at(lp, 43_200), (166_913, 128_738));
     }
 }

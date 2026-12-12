@@ -199,8 +199,8 @@ pub fn check_ark_dispute(
     now: u64,
 ) -> Result<ArkDispute> {
     ensure!(
-        matches!(req.manifest_version, 5..=7),
-        "an offchain dispute needs a v5, v6 or v7 manifest"
+        matches!(req.manifest_version, 5..=8),
+        "an offchain dispute needs a v5 to v8 manifest"
     );
     ensure!(req.bounty_sats == 0, "an offchain dispute pays no bounty");
     ensure!(
@@ -968,6 +968,10 @@ mod tests {
             oracle_fee_sats: req.oracle_fee_sats,
             oracle_payout_scripts: req.oracle_payout_scripts.clone(),
             wipeout_threshold_bps: req.wipeout_threshold_bps,
+            watchtower_bounty_sats: 0,
+            watchtower_bounty_script_hex: String::new(),
+            watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
         };
         crate::blind::evaluate_and_lock_exit_request(
             &sk(0x22),
