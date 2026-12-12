@@ -990,7 +990,7 @@ impl Service {
             result: None,
             error: Some(error),
         };
-        let reply = match fiat_opt {
+        let mut reply = match fiat_opt {
             None => refuse(format!("unsupported currency {cur_code}")),
             Some(fiat) => {
                 if rpc.params.manifest_version >= 6 {
@@ -1067,6 +1067,19 @@ impl Service {
                 }
             }
         };
+        let is_ark_ck_release = reply.result.as_ref().is_some_and(|res| {
+            crate::offchain::is_ark(&rpc.params) && !res.ck_signature_hex.is_empty()
+        });
+        if is_ark_ck_release {
+            if let Some(res) = &reply.result {
+                if !self.publish_signature(client, &rpc.params, res).await {
+                    reply = refuse(
+                        "failed to publish final_ark_tx_b64 to any Nostr relay; withholding ck_signature_hex"
+                            .into(),
+                    );
+                }
+            }
+        }
         let reply_json = serde_json::to_string(&reply).unwrap_or_default();
         if let Err(e) = client
             .send_private_msg(unwrapped.sender, reply_json, [])
@@ -1074,8 +1087,10 @@ impl Service {
         {
             log::warn!("dispute reply to {}: {e:#}", unwrapped.sender);
         }
-        if let Some(res) = &reply.result {
-            self.publish_signature(client, &rpc.params, res).await;
+        if !is_ark_ck_release {
+            if let Some(res) = &reply.result {
+                self.publish_signature(client, &rpc.params, res).await;
+            }
         }
         Ok(())
     }
@@ -1425,17 +1440,23 @@ impl Service {
         }
     }
 
-    /// Make a dispute signature public, see `dispute::signature_record`.
+    /// Make a dispute signature public, see `dispute::signature_record`. Returns `true` if already
+    /// published or accepted by at least one relay.
     async fn publish_signature(
         &self,
         client: &Client,
         req: &dispute::DisputeRequest,
         res: &dispute::DisputeResponse,
-    ) {
+    ) -> bool {
         let (outpoint, content) = dispute::signature_record(req, res);
-        let key = format!("{outpoint}|{}", res.leaf_hash_hex);
+        let stage_tag = if crate::offchain::is_ark(req) && !res.ck_signature_hex.is_empty() {
+            "ck"
+        } else {
+            "ark"
+        };
+        let key = format!("{outpoint}|{}|{stage_tag}", res.leaf_hash_hex);
         if self.published_sigs.borrow().contains(&key) {
-            return;
+            return true;
         }
         let ev = EventBuilder::new(Kind::Custom(dispute::KIND_DISPUTE_SIGNATURE), content)
             .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
@@ -1444,9 +1465,14 @@ impl Service {
             Ok(ev) => {
                 if !self.send(client, &ev).await.is_empty() {
                     self.published_sigs.borrow_mut().insert(key);
+                    return true;
                 }
+                false
             }
-            Err(e) => log::warn!("dispute signature record: {e}"),
+            Err(e) => {
+                log::warn!("dispute signature record: {e}");
+                false
+            }
         }
     }
 
