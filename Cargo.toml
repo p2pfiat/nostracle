@@ -3,7 +3,7 @@ name = "nostracle"
 version = "0.1.0"
 edition = "2021"
 description = "DLC price oracle publishing DLC announcements and attestations on nostr (kinds 88/89)"
-license = "MIT"
+license = "BUSL-1.1"
 repository = "https://github.com/p2pfiat/nostracle"
 
 [dependencies]
