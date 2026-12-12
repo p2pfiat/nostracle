@@ -114,6 +114,8 @@ pub struct ExitRequest {
     pub watchtower_bounty_script_hex: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub watchtower_fee_script_hex: String,
+    #[serde(default)]
+    pub watchtower_start_at: u64,
 }
 
 fn default_side() -> String {
@@ -268,6 +270,7 @@ pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
         watchtower_bounty_sats: req.watchtower_bounty_sats,
         watchtower_bounty_script_hex: req.watchtower_bounty_script_hex.clone(),
         watchtower_fee_script_hex: req.watchtower_fee_script_hex.clone(),
+        watchtower_start_at: req.watchtower_start_at,
         near_ark_expiry: false,
     }
 }
@@ -685,6 +688,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
         };
         let view = manifest_view(&req);
         let mhash = compute_manifest_hash(&view);
@@ -787,6 +791,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
             near_ark_expiry: false,
         };
         let digest = hex::encode(compute_manifest_hash_v6_fields(&m));
@@ -1322,6 +1327,7 @@ mod tests {
         exit_req.watchtower_bounty_sats = 3_333;
         exit_req.watchtower_bounty_script_hex = hex::encode(p2tr_script(0xd1).as_bytes());
         exit_req.watchtower_fee_script_hex = hex::encode(p2tr_script(0xd2).as_bytes());
+        exit_req.watchtower_start_at = opened + 5 * 86_400;
         let mhash = compute_manifest_hash(&manifest_view(&exit_req));
         exit_req.user_manifest_sig_hex = sign_digest(0x33, mhash);
         exit_req.lp_manifest_sig_hex = sign_digest(0x44, mhash);

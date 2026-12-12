@@ -971,6 +971,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
         };
         crate::blind::evaluate_and_lock_exit_request(
             &sk(0x22),

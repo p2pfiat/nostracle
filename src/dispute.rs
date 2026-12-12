@@ -247,6 +247,10 @@ pub struct DisputeRequest {
     /// v8: the script of the wallet the watchtower pays its onchain fees from.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub watchtower_fee_script_hex: String,
+    /// v8: from when (unix seconds) the watchtower may put the coin onchain for that bounty: shortly
+    /// before the coin's batch expires on Arkade. A coin in an earlier block pays none.
+    #[serde(default)]
+    pub watchtower_start_at: u64,
     /// Optional non-manifest flag indicating Ark expiry grace for direct evaluation paths.
     #[serde(default)]
     pub near_ark_expiry: bool,
@@ -419,10 +423,11 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     }
     if req.manifest_version >= 8 {
         canonical.push_str(&format!(
-            "|{}|{}|{}",
+            "|{}|{}|{}|{}",
             req.watchtower_bounty_sats,
             req.watchtower_bounty_script_hex.trim().to_lowercase(),
             req.watchtower_fee_script_hex.trim().to_lowercase(),
+            req.watchtower_start_at,
         ));
     }
     tagged_hash(tag, canonical.as_bytes())
@@ -550,8 +555,8 @@ fn verify_v8_bounty_fields(req: &DisputeRequest) -> Result<()> {
     let fee = req.watchtower_fee_script_hex.trim();
     if req.watchtower_bounty_sats == 0 {
         ensure!(
-            bounty.is_empty() && fee.is_empty(),
-            "v8 manifest names watchtower scripts without a bounty"
+            bounty.is_empty() && fee.is_empty() && req.watchtower_start_at == 0,
+            "v8 manifest has watchtower terms without a bounty"
         );
         return Ok(());
     }
@@ -560,6 +565,11 @@ fn verify_v8_bounty_fields(req: &DisputeRequest) -> Result<()> {
         (DUST_SATS..=max).contains(&req.watchtower_bounty_sats),
         "v8 manifest watchtower_bounty_sats {} must be 0 or {DUST_SATS}..={max}",
         req.watchtower_bounty_sats
+    );
+    ensure!(
+        req.watchtower_start_at > req.opened_at,
+        "v8 manifest watchtower_start_at {} is not after the opening",
+        req.watchtower_start_at
     );
     for (what, raw) in [("bounty", bounty), ("fee", fee)] {
         let script = ScriptBuf::from_bytes(
@@ -574,7 +584,7 @@ fn verify_v8_bounty_fields(req: &DisputeRequest) -> Result<()> {
 }
 
 /// An onchain dispute pays either no bounty or exactly the one of its v8 manifest. Which of the two
-/// depends on who put the coin onchain: `crate::chain` decides that before the first signature.
+/// depends on who put the coin onchain, and when: `crate::chain` decides that before the first signature.
 fn check_bounty(req: &DisputeRequest, tx: &Transaction) -> Result<()> {
     if req.manifest_version < 8 || req.bounty_sats == 0 {
         return Ok(());
@@ -1865,6 +1875,7 @@ mod tests {
             watchtower_bounty_sats: 0,
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
+            watchtower_start_at: 0,
             near_ark_expiry: false,
         };
         sign_manifest(&mut req);
@@ -3011,6 +3022,7 @@ mod tests {
         req.watchtower_bounty_sats = 3_333;
         req.watchtower_bounty_script_hex = format!("5120{}", "d1".repeat(32));
         req.watchtower_fee_script_hex = format!("5120{}", "D2".repeat(32));
+        req.watchtower_start_at = 1_795_300_000;
         req
     }
 
@@ -3020,13 +3032,14 @@ mod tests {
         let req = build_v8_req_base();
         assert_eq!(
             hex::encode(compute_manifest_hash(&req)),
-            "45eeb4ac0a52fad5424cccdf1efbd2e7d56f4d02c6099d36cbb63c78abddf74b"
+            "51764a797fd2beda54d098ce5668912749f7f5834722d6a87f1432424b6704a6"
         );
         // both parties sign each of the bounty's terms
-        let changes: [fn(&mut DisputeRequest); 3] = [
+        let changes: [fn(&mut DisputeRequest); 4] = [
             |r| r.watchtower_bounty_sats += 1,
             |r| r.watchtower_bounty_script_hex = format!("5120{}", "d3".repeat(32)),
             |r| r.watchtower_fee_script_hex = format!("5120{}", "d3".repeat(32)),
+            |r| r.watchtower_start_at += 1,
         ];
         for change in changes {
             let mut other = req.clone();
@@ -3043,13 +3056,16 @@ mod tests {
         base.watchtower_bounty_sats = max_bounty_sats(base.total_collateral_sats);
         base.watchtower_bounty_script_hex = format!("5120{}", "d1".repeat(32));
         base.watchtower_fee_script_hex = format!("5120{}", "d2".repeat(32));
+        base.watchtower_start_at = base.opened_at + 1;
         verify_v7_manifest_fields(&base, None).unwrap();
-        let changes: [fn(&mut DisputeRequest); 5] = [
+        let changes: [fn(&mut DisputeRequest); 7] = [
             |r| r.watchtower_bounty_sats += 1,
             |r| r.watchtower_bounty_sats = DUST_SATS - 1,
             |r| r.watchtower_bounty_sats = 0,
             |r| r.watchtower_bounty_script_hex.clear(),
             |r| r.watchtower_fee_script_hex = "51024e73".into(),
+            |r| r.watchtower_start_at = 0,
+            |r| r.watchtower_start_at = r.opened_at,
         ];
         for change in changes {
             let mut bad = base.clone();
@@ -3095,7 +3111,8 @@ mod tests {
         req.bounty_sats = 2_999;
         let mut at = |forcing: String, secs: u64| {
             req.dispute_timestamp = req.opened_at + secs;
-            let (u, l, _) = compute_dispute_payouts_v7(&req, 61_234.56, &forcing, 2, false).unwrap();
+            let (u, l, _) =
+                compute_dispute_payouts_v7(&req, 61_234.56, &forcing, 2, false).unwrap();
             (u, l)
         };
         let (user, lp) = ("11".repeat(32), "22".repeat(32));

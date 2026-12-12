@@ -316,7 +316,7 @@ fn paid_by(
 }
 
 /// The bounty in `req` is the one that is due: the manifest's when the watchtower put the coin
-/// onchain, none otherwise.
+/// onchain, not before the time both parties signed, and none otherwise.
 fn check_bounty_due(req: &DisputeRequest, by_watchtower: bool) -> Result<()> {
     if by_watchtower {
         ensure!(
@@ -327,7 +327,7 @@ fn check_bounty_due(req: &DisputeRequest, by_watchtower: bool) -> Result<()> {
     } else {
         ensure!(
             req.bounty_sats == 0,
-            "the watchtower did not put this coin onchain: the dispute pays no bounty"
+            "the watchtower did not put this coin onchain in its agreed time: the dispute pays no bounty"
         );
     }
     Ok(())
@@ -577,8 +577,12 @@ impl Chain {
         base: &str,
         op: &OutPoint,
         fee_script_hex: &str,
+        start_at: u64,
     ) -> Result<bool> {
         let parent: EsploraTx = self.read(format!("{base}/tx/{}", op.txid)).await?;
+        if parent.status.block_time.is_none_or(|t| t < start_at) {
+            return Ok(false);
+        }
         let Some(vout) = parent
             .vout
             .iter()
@@ -622,7 +626,12 @@ impl Chain {
                         return Ok(());
                     }
                     match self
-                        .put_onchain_by(base, &op, &req.watchtower_fee_script_hex)
+                        .put_onchain_by(
+                            base,
+                            &op,
+                            &req.watchtower_fee_script_hex,
+                            req.watchtower_start_at,
+                        )
                         .await
                     {
                         Ok(by_watchtower) => return check_bounty_due(req, by_watchtower),
@@ -909,11 +918,13 @@ mod tests {
         let fee = format!("5120{}", "d2".repeat(32));
         let other = format!("5120{}", "d3".repeat(32));
         // the last case: an anchor spent by the watchtower only after the coin was onchain
-        for (payer, child_height, spent, due) in [
-            (&fee, 100, true, true),
-            (&other, 100, true, false),
-            (&fee, 101, true, false),
-            (&fee, 100, false, false),
+        // and the coin is in a block of time 1,000,000
+        for (payer, child_height, spent, start_at, due) in [
+            (&fee, 100, true, 1_000_000, true),
+            (&fee, 100, true, 1_000_001, false),
+            (&other, 100, true, 1_000_000, false),
+            (&fee, 101, true, 1_000_000, false),
+            (&fee, 100, false, 1_000_000, false),
         ] {
             let base = esplora(vec![
                 (
@@ -956,6 +967,7 @@ mod tests {
             r.manifest_version = 8;
             r.watchtower_bounty_sats = 1_000;
             r.watchtower_fee_script_hex = fee.clone();
+            r.watchtower_start_at = start_at;
             r.bounty_sats = if due { 1_000 } else { 0 };
             chain.check(&r).await.unwrap();
             r.bounty_sats = if due { 0 } else { 1_000 };
