@@ -259,6 +259,8 @@ struct EsploraStatus {
     confirmed: bool,
     block_height: Option<u32>,
     block_time: Option<u64>,
+    #[serde(default)]
+    block_hash: Option<String>,
 }
 #[derive(Deserialize)]
 struct EsploraOut {
@@ -533,6 +535,11 @@ impl Chain {
 
     /// `Ok(None)`: the server does not know the coin.
     pub async fn coin_at(&self, base: &str, op: &OutPoint) -> Result<Option<Coin>> {
+        Ok(self.coin_and_tx_at(base, op).await?.map(|(coin, _)| coin))
+    }
+
+    /// The coin, and the transaction that made it.
+    async fn coin_and_tx_at(&self, base: &str, op: &OutPoint) -> Result<Option<(Coin, EsploraTx)>> {
         let res = self.get(format!("{base}/tx/{}", op.txid)).await?;
         if res.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -561,14 +568,15 @@ impl Chain {
             (true, Some(h), Some(t)) => Some((h, t)),
             _ => None,
         };
-        Ok(Some(Coin {
+        let coin = Coin {
             value_sats: out.value,
             pk_script_hex: out.scriptpubkey.clone(),
             block,
             spent: spend.spent,
             tip_height: tip.height,
             tip_mediantime: tip.mediantime,
-        }))
+        };
+        Ok(Some((coin, tx)))
     }
 
     /// Whether the wallet with `fee_script_hex` paid to put the transaction of `op` onchain.
@@ -576,13 +584,10 @@ impl Chain {
         &self,
         base: &str,
         op: &OutPoint,
+        parent: &EsploraTx,
         fee_script_hex: &str,
         start_at: u64,
     ) -> Result<bool> {
-        let parent: EsploraTx = self.read(format!("{base}/tx/{}", op.txid)).await?;
-        if parent.status.block_time.is_none_or(|t| t < start_at) {
-            return Ok(false);
-        }
         let Some(vout) = parent
             .vout
             .iter()
@@ -601,12 +606,18 @@ impl Chain {
             .txid
             .context("the server does not say what spent the anchor")?;
         let child: EsploraChild = self.read(format!("{base}/tx/{child}")).await?;
-        Ok(paid_by(
-            &anchor,
-            parent.status.block_height,
-            &child,
-            fee_script_hex,
-        ))
+        if !paid_by(&anchor, parent.status.block_height, &child, fee_script_hex) {
+            return Ok(false);
+        }
+        // the median time of the block, as the watchtower waits for: a miner can date a block up to
+        // two hours ahead, but cannot move the median alone
+        let hash = parent
+            .status
+            .block_hash
+            .as_deref()
+            .context("the server does not say which block the coin is in")?;
+        let block: EsploraBlock = self.read(format!("{base}/block/{hash}")).await?;
+        Ok(block.mediantime >= start_at)
     }
 
     /// Refuses unless the coin of `req` is onchain and the transaction can be broadcast now.
@@ -614,13 +625,17 @@ impl Chain {
     pub async fn check(&self, req: &DisputeRequest) -> Result<()> {
         let delay = check_broadcastable(req)?;
         if self.urls.is_empty() {
+            ensure!(
+                req.manifest_version < 8 || req.watchtower_bounty_sats == 0,
+                "this oracle has no chain_urls, so it cannot tell whether the watchtower's bounty is due"
+            );
             return Ok(());
         }
         let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
         let mut last = String::new();
         for base in &self.urls {
-            match self.coin_at(base, &op).await {
-                Ok(Some(coin)) => {
+            match self.coin_and_tx_at(base, &op).await {
+                Ok(Some((coin, coin_tx))) => {
                     check_coin(req, &coin, delay)?;
                     if req.manifest_version < 8 || req.watchtower_bounty_sats == 0 {
                         return Ok(());
@@ -629,6 +644,7 @@ impl Chain {
                         .put_onchain_by(
                             base,
                             &op,
+                            &coin_tx,
                             &req.watchtower_fee_script_hex,
                             req.watchtower_start_at,
                         )
@@ -918,7 +934,7 @@ mod tests {
         let fee = format!("5120{}", "d2".repeat(32));
         let other = format!("5120{}", "d3".repeat(32));
         // the last case: an anchor spent by the watchtower only after the coin was onchain
-        // and the coin is in a block of time 1,000,000
+        // and the coin is in a block of median time 1,000,000, which its miner dated two hours ahead
         for (payer, child_height, spent, start_at, due) in [
             (&fee, 100, true, 1_000_000, true),
             (&fee, 100, true, 1_000_001, false),
@@ -932,7 +948,7 @@ mod tests {
                     serde_json::json!({
                         "vout": [{"scriptpubkey": "51200a", "value": 10_000},
                                  {"scriptpubkey": "51024e73", "value": 0}],
-                        "status": {"confirmed": true, "block_height": 100, "block_time": 1_000_000},
+                        "status": {"confirmed": true, "block_height": 100, "block_time": 1_007_200, "block_hash": "aa"},
                     })
                     .to_string(),
                 ),
@@ -945,6 +961,10 @@ mod tests {
                     serde_json::json!({"spent": spent, "txid": child}).to_string(),
                 ),
                 ("/blocks/tip/hash".into(), "ff".into()),
+                (
+                    "/block/aa".into(),
+                    r#"{"height":100,"mediantime":1000000}"#.into(),
+                ),
                 (
                     "/block/ff".into(),
                     r#"{"height":200,"mediantime":1100000}"#.into(),
@@ -978,6 +998,11 @@ mod tests {
                 } else {
                     "pays no bounty"
                 },
+            );
+            // an oracle that cannot look refuses
+            refused(
+                Chain::new(reqwest::Client::new(), &[], &[]).check(&r).await,
+                "has no chain_urls",
             );
             // an older contract is not looked into
             r.manifest_version = 7;
