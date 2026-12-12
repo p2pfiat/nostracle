@@ -3080,4 +3080,28 @@ mod tests {
             assert_eq!(u + l + 2_999 + 1_000 + 350, 300_000);
         }
     }
+
+    /// The same numbers as in p2pFiat's test of that name (`manifest-v8.test.mjs`).
+    #[test]
+    fn v8_payouts_match_p2pfiat() {
+        let mut req = build_v7_req_valid_keys();
+        req.manifest_version = 8;
+        req.total_collateral_sats = 300_000;
+        req.notional_fiat = 100.0;
+        req.opened_at = 1_795_000_000;
+        req.ends_at = req.opened_at + 86_400;
+        req.exit_reserve_sats = 5_000;
+        req.miner_fee_sats = 350;
+        req.bounty_sats = 2_999;
+        let mut at = |forcing: String, secs: u64| {
+            req.dispute_timestamp = req.opened_at + secs;
+            let (u, l, _) = compute_dispute_payouts_v7(&req, 61_234.56, &forcing, 2, false).unwrap();
+            (u, l)
+        };
+        let (user, lp) = ("11".repeat(32), "22".repeat(32));
+        assert_eq!(at(user.clone(), 86_400), (166_855, 128_796));
+        assert_eq!(at(lp.clone(), 86_400), (165_505, 130_146));
+        assert_eq!(at(user, 43_200), (165_481, 130_170));
+        assert_eq!(at(lp, 43_200), (166_913, 128_738));
+    }
 }
