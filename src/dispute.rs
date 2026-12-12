@@ -202,6 +202,15 @@ pub struct DisputeRequest {
     pub ark_sighash_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ck_sighash_hex: Option<String>,
+    /// Ark mode: two-phase signing stage — `""` or `"ark"` returns only `ark_signature_hex`
+    /// (withholding `ck_signature_hex`); `"checkpoint"` requires a server-signed `final_ark_tx_b64`
+    /// PSBT before releasing `ck_signature_hex`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ark_stage: String,
+    /// Ark mode (`ark_stage: "checkpoint"`): base64 PSBT of the server-signed `finalArkTx`
+    /// verified by the oracle and published in `kind: 8881` before releasing `ck_signature_hex`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_ark_tx_b64: String,
     /// v6 Blind Oracles: slot duration in seconds (e.g. 600).
     #[serde(default)]
     pub slot_interval_secs: u64,
@@ -1700,6 +1709,9 @@ pub fn signature_record(req: &DisputeRequest, res: &DisputeResponse) -> (String,
             .party_ck_sig_hex
             .as_deref()
             .map(|s| s.trim().to_lowercase()));
+        if !res.ck_signature_hex.is_empty() && !req.final_ark_tx_b64.trim().is_empty() {
+            content["final_ark_tx_b64"] = serde_json::json!(req.final_ark_tx_b64.trim());
+        }
     }
     (outpoint, content.to_string())
 }
@@ -1860,6 +1872,8 @@ mod tests {
             party_ck_sig_hex: None,
             ark_sighash_hex: None,
             ck_sighash_hex: None,
+            ark_stage: String::new(),
+            final_ark_tx_b64: String::new(),
             slot_interval_secs: 0,
             oracle_quorum_threshold: 0,
             oracle_pubkeys_hex: Vec::new(),
