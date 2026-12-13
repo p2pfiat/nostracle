@@ -1452,4 +1452,205 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// KNOWN GAP A. Two different slots can be locked at the same moment. 45 s before slot S,
+    /// S is still at least `MIN_SLOT_LEAD_SECS` ahead and S + 600 is within
+    /// `slot_interval_secs + MAX_SLOT_LEAD_BUFFER_SECS`. A requester locks N1 on S and N2 on
+    /// S + 600, waits for both prices and completes the better one with the malicious N3.
+    #[test]
+    fn known_gap_a_two_slots_can_be_locked_at_once() {
+        let dir = std::env::temp_dir().join(format!("nostracle-gap-a-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
+        let n2 = FileStorage::open(dir.join("n2.json")).unwrap();
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let slot = ((opened + 6_000) / 600) * 600;
+        let now = slot - 45;
+
+        let (req_s, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
+        let (req_next, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot + 600);
+        let l1 = evaluate_and_lock_exit_request(&sk(0x21), &req_s, now, None, &n1).unwrap();
+        let l2 = evaluate_and_lock_exit_request(&sk(0x22), &req_next, now, None, &n2).unwrap();
+        assert_eq!(l1.target_slot_epoch, slot);
+        assert_eq!(l2.target_slot_epoch, slot + 600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KNOWN GAP B. After the 60 s grace, the caller chooses which attestations it submits. A
+    /// Nostracle only insists on its own one. With prices 60,000 / 60,100 / 59,900, N1 accepts
+    /// three different slot prices for the same slot.
+    #[tokio::test]
+    async fn known_gap_b_caller_picks_the_subset_of_slot_prices() {
+        let slot = 1_795_050_000u64;
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
+        let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
+        opks.sort();
+        let after_grace = slot + SLOT_GRACE_SECS + 1;
+        let price = |proofs: &[SlotAttestationProof]| {
+            verify_slot_median_price(
+                "EUR",
+                slot,
+                &opks,
+                2,
+                proofs,
+                &xhex(0x21),
+                Some(60_000),
+                after_grace,
+            )
+            .unwrap()
+        };
+        let all = price(&[p1.clone(), p2.clone(), p3.clone()]);
+        let with_n2 = price(&[p1.clone(), p2]);
+        let with_n3 = price(&[p1, p3]);
+        assert_eq!(all, 60_000.0);
+        assert_eq!(with_n2, 60_050.0);
+        assert_eq!(with_n3, 59_950.0);
+    }
+
+    /// KNOWN GAP C. A slot can stay locked for ever. The LP locks S at N1 and N2 (k = 2 locks).
+    /// N2 misses S, and the malicious N3 withholds its attestation, so only N1's price exists.
+    /// - N1 cannot sign: after the grace it needs k = 2 attestations.
+    /// - N1 refuses every new slot: `oracle.rs` reports `existing_quorum_reached = Some(true)`
+    ///   (two locks), and `existing_unpriced = false` because N1 itself priced S.
+    ///
+    /// Only the refund is left.
+    #[tokio::test]
+    async fn known_gap_c_a_slot_with_one_price_stays_locked() {
+        let dir = std::env::temp_dir().join(format!("nostracle-gap-c-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let now_lock = ends_at + 100;
+        let slot = ((now_lock / 600) + 1) * 600;
+        let (lp_req, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot);
+        evaluate_and_lock_exit_request(&sk(0x21), &lp_req, now_lock, None, &n1).unwrap();
+
+        // N1 cannot price S with only its own attestation.
+        let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
+        opks.sort();
+        let p1 = make_slot_proof(0x21, Fiat::Usd, slot, 60_000).await;
+        let err = verify_slot_median_price(
+            "USD",
+            slot,
+            &opks,
+            2,
+            &[p1],
+            &xhex(0x21),
+            Some(60_000),
+            slot + 3_600,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("need at least 2"), "{err:#}");
+
+        // Neither party can move N1 to a new slot.
+        let later = slot + 3_600;
+        let next = ((later / 600) + 1) * 600;
+        for party in [0x44u8, 0x33] {
+            let (again, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next);
+            let err = evaluate_and_lock_exit_request_with_peer_state(
+                &sk(0x21),
+                &again,
+                later,
+                None,
+                &n1,
+                Some(true),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("already locked to exit slot"),
+                "{err:#}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// KNOWN GAP D. An Ark stage-1 signature blocks every L1 exit of the same coin. Stage 1
+    /// stores a dispute lock with the arkTx id and no miner fee (`offchain.rs`, `sign_ark_stage`).
+    /// If stage 2 never happens and the coin goes onchain, the L1 payout has another txid, and
+    /// the Nostracle refuses it. This test puts such a lock in place directly; it does not run a
+    /// real Ark stage 1.
+    #[tokio::test]
+    async fn known_gap_d_ark_stage_one_lock_blocks_the_l1_exit() {
+        let dir = std::env::temp_dir().join(format!("nostracle-gap-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = FileStorage::open(dir.join("scratch.json")).unwrap();
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
+        let opened = 1_795_100_400u64;
+        let ends_at = opened + 86_400;
+        let now_p1 = opened + 43_200 - 300;
+        let slot = ((now_p1 / 600) + 1) * 600;
+        let (exit_req, leaves) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &scratch).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &n1).unwrap();
+
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
+        let mut r = manifest_view(&exit_req);
+        r.dispute_timestamp = slot;
+        r.target_slot_epoch = slot;
+        r.miner_fee_sats = 350;
+        r.slot_attestations = vec![p1, p2, p3];
+        let (u, l, _) = crate::dispute::compute_dispute_payouts(&r, 60_000.0).unwrap();
+        let leaf = &leaves[0];
+        r.dispute_script_hex = hex::encode(leaf.as_bytes());
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::all_zeros(), 0),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::from_consensus((1 << 22) | 4),
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(u),
+                    script_pubkey: p2tr_script(0x11),
+                },
+                TxOut {
+                    value: Amount::from_sat(l),
+                    script_pubkey: p2tr_script(0x22),
+                },
+            ],
+        };
+        r.raw_tx_hex = hex::encode(serialize(&tx));
+        let prev = TxOut {
+            value: Amount::from_sat(333_334),
+            script_pubkey: p2tr_script(0xaa),
+        };
+        let lh = TapLeafHash::from_script(leaf, LeafVersion::TapScript);
+        let sh = SighashCache::new(&tx)
+            .taproot_script_spend_signature_hash(
+                0,
+                &Prevouts::All(&[prev]),
+                lh,
+                TapSighashType::Default,
+            )
+            .unwrap();
+        r.party_sig_hex = Some(sign_digest(0x33, sh.to_byte_array()));
+
+        // The L1 exit on its own is fine.
+        let l1_res =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &scratch).unwrap();
+
+        // At N1, an Ark stage-1 lock for the same coin exists first, with the arkTx id.
+        let mut ark_lock = l1_res.clone();
+        ark_lock.txid_hex = "ab".repeat(32);
+        ark_lock.sighash_hex = "cd".repeat(32);
+        n1.record_dispute_lock(&exit_req.vtxo_outpoint, ark_lock)
+            .unwrap();
+        let err =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &n1).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already signed for dispute tx"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
