@@ -1452,4 +1452,83 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// KNOWN GAP (draft 3, rule P3). This test documents today's behaviour; it passes while the gap
+    /// is open and must be turned around by the fix.
+    ///
+    /// Oracles: N1 = 0x21 and N2 = 0x22 are honest, N3 = 0x23 is malicious. The user (0x33, short)
+    /// sends its exit request only to N1 and N3, so only they lock slot S. When S is over:
+    /// - N2 cannot join S: a lock must name a slot at least `MIN_SLOT_LEAD_SECS` in the future,
+    ///   and Phase 2 signs only the slot of this oracle's own lock (`dispute.rs`).
+    /// - N1 refuses any other slot, because k = 2 peers (N1 and N3) locked S.
+    ///
+    /// So N1 and N2 never share a slot, and the LP cannot exit through its honest leaf
+    /// [LP, N1, N2]. Meanwhile N1 + N3 can sign the user's exit at S in private: the user holds an
+    /// exit that the LP cannot match or send.
+    #[test]
+    fn known_gap_counterparty_cannot_join_a_slot_locked_by_one_honest_oracle() {
+        let dir = std::env::temp_dir().join(format!("nostracle-blind-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
+        let n2 = FileStorage::open(dir.join("n2.json")).unwrap();
+
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let now_lock = ends_at - 3_000;
+        let slot_s = ((now_lock / 600) + 1) * 600;
+
+        // The user locks S at N1 (and at the malicious N3, not modelled); N2 is never asked.
+        let (user_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot_s);
+        evaluate_and_lock_exit_request(&sk(0x21), &user_req, now_lock, None, &n1).unwrap();
+        assert!(n2.get_exit_lock(&user_req.vtxo_outpoint).is_none());
+
+        // After the end of the term, S is long over. The LP may now request an exit.
+        let now_lp = ends_at;
+        assert!(now_lp >= slot_s + 600);
+
+        // 1. The LP asks N2 to lock S as well: refused, S is in the past.
+        let (lp_same_slot, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot_s);
+        let err = evaluate_and_lock_exit_request(&sk(0x22), &lp_same_slot, now_lp, None, &n2)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("in the future"), "{err:#}");
+
+        // 2. The LP asks for a new slot S2. N2, which holds no lock, accepts it ...
+        let slot_s2 = ((now_lp / 600) + 1) * 600;
+        let (lp_new_slot, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot_s2);
+        let n2_lock =
+            evaluate_and_lock_exit_request(&sk(0x22), &lp_new_slot, now_lp, None, &n2).unwrap();
+        assert_eq!(n2_lock.target_slot_epoch, slot_s2);
+
+        // ... but N1 refuses S2: its peers report k = 2 locks on S (N1 itself and N3).
+        let err = evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &lp_new_slot,
+            now_lp,
+            None,
+            &n1,
+            Some(true),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already locked to exit slot"),
+            "{err:#}"
+        );
+
+        // 3. Result: N1 is locked to S, N2 to S2. Phase 2 requires each oracle's own lock to name
+        //    the slot being signed, so no slot gets both honest signatures.
+        let n1_slot = n1
+            .get_exit_lock(&user_req.vtxo_outpoint)
+            .unwrap()
+            .target_slot_epoch;
+        let n2_slot = n2
+            .get_exit_lock(&user_req.vtxo_outpoint)
+            .unwrap()
+            .target_slot_epoch;
+        assert_eq!(n1_slot, slot_s);
+        assert_eq!(n2_slot, slot_s2);
+        assert_ne!(n1_slot, n2_slot, "the honest oracles share no slot");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
