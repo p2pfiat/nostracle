@@ -1143,6 +1143,7 @@ mod tests {
             watchtower_bounty_script_hex: req.watchtower_bounty_script_hex.clone(),
             watchtower_fee_script_hex: req.watchtower_fee_script_hex.clone(),
             watchtower_start_at: req.watchtower_start_at,
+            lock_records: Vec::new(),
         };
         crate::blind::evaluate_and_lock_exit_request(
             &sk(0x22),
@@ -1166,6 +1167,7 @@ mod tests {
          -> DisputeRequest {
             let mut r = req.clone();
             r.slot_attestations = proofs;
+            r.lock_records = vec![crate::blind::test_lock_record(&exit_req, 0x21)];
             r.dispute_script_hex = hex::encode(leaf.as_bytes());
             let ck_spk = checkpoint_output_script(&ck_leaf, leaf).unwrap();
             r.raw_ck_tx_hex = edit_tx(&r.raw_ck_tx_hex, |tx| {

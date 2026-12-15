@@ -27,9 +27,9 @@ use anyhow::{ensure, Context, Result};
 use kormir::bitcoin::hashes::{sha256, Hash};
 use kormir::bitcoin::secp256k1::schnorr::Signature as SchnorrSig;
 use kormir::bitcoin::secp256k1::{Message, Secp256k1, SecretKey, XOnlyPublicKey};
-use nostr_sdk::prelude::{Event, JsonUtil};
+use nostr_sdk::prelude::{Event, JsonUtil, Kind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Nostr event kind for publicly recorded v6 exit requests (`#x: outpoint`).
 pub const KIND_EXIT_REQUEST: u16 = 8882;
@@ -126,6 +126,10 @@ pub struct ExitRequest {
     pub watchtower_fee_script_hex: String,
     #[serde(default)]
     pub watchtower_start_at: u64,
+    /// Draft 5, P3: raw `kind: 8882` lock records of peer Nostracles for `target_slot_epoch`, as
+    /// Nostr event JSON. A `Cert_2` lets this Nostracle join a slot outside the window of P2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_records: Vec<String>,
 }
 
 fn default_side() -> String {
@@ -284,6 +288,7 @@ pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
         watchtower_fee_script_hex: req.watchtower_fee_script_hex.clone(),
         watchtower_start_at: req.watchtower_start_at,
         near_ark_expiry: false,
+        lock_records: req.lock_records.clone(),
     }
 }
 
@@ -427,6 +432,26 @@ pub fn check_next_slot(
         target == next || (target == next.saturating_add(slot_interval_secs) && closing),
         "target_slot_epoch {target} is not the next slot {next} (oracle time {now})"
     );
+    check_earliest_slot(
+        target,
+        slot_interval_secs,
+        now,
+        requester,
+        threshold,
+        peer_slots,
+    )
+}
+
+/// The earliest slot wins (draft 5, P2): a peer's lock on a slot before `target` counts as this
+/// Nostracle's own, so `target` is possible only where that lock may give way (`may_move_slot`).
+pub fn check_earliest_slot(
+    target: u64,
+    slot_interval_secs: u64,
+    now: u64,
+    requester: &str,
+    threshold: u8,
+    peer_slots: &[PeerSlot],
+) -> Result<()> {
     for peer in peer_slots.iter().filter(|p| p.slot < target) {
         ensure!(
             may_move_slot(
@@ -494,7 +519,19 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     // - v7 (Measure #3): Symmetrical early exit — both short and long (user and LP) may exit any time.
     let near_ark_expiry =
         ark_expires_at.is_some_and(|exp| exp <= now.saturating_add(ARK_EXPIRY_GRACE_SECS));
-    if req.manifest_version == 6 && requester == long_pk && now < req.ends_at {
+    // Draft 5, P3: with a `Cert_2` (the locks of enough peers on this slot for this requester),
+    // this Nostracle joins the slot late, so honest Nostracles always end up on one slot. Of the
+    // peers in a `Cert_2`, at most one is malicious, so an honest one accepted the request.
+    let joining = cert_peers(
+        &view,
+        req.target_slot_epoch,
+        &requester,
+        &own_hex,
+        &req.lock_records,
+    )
+    .len()
+        >= cert_size(req.oracle_quorum_threshold);
+    if req.manifest_version == 6 && requester == long_pk && now < req.ends_at && !joining {
         ensure!(
             near_ark_expiry,
             "the term ends at {} (oracle time {now}); before that only the short side may request an exit",
@@ -522,15 +559,19 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         {
             return Ok(existing);
         }
-        let can_replace = may_replace_exit_lock(
-            &existing,
-            &requester,
-            req.slot_interval_secs,
-            req.oracle_quorum_threshold,
-            existing_slot,
-            storage.get_dispute_lock(&req.vtxo_outpoint).is_some(),
-            now,
-        );
+        let signed = storage.get_dispute_lock(&req.vtxo_outpoint).is_some();
+        // A lock on a later slot gives way to an earlier slot with a `Cert_2`: the earliest slot
+        // wins (P2), and this Nostracle has signed nothing for the later one.
+        let can_replace =
+            may_replace_exit_lock(
+                &existing,
+                &requester,
+                req.slot_interval_secs,
+                req.oracle_quorum_threshold,
+                existing_slot,
+                signed,
+                now,
+            ) || (joining && !signed && existing.target_slot_epoch > req.target_slot_epoch);
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -548,14 +589,32 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         req.target_slot_epoch,
         req.slot_interval_secs
     );
-    check_next_slot(
-        req.target_slot_epoch,
-        req.slot_interval_secs,
-        now,
-        &requester,
-        req.oracle_quorum_threshold,
-        peer_slots,
-    )?;
+    if joining {
+        // a `Cert_2` may name a past slot, never one after the next
+        let next = next_slot(now, req.slot_interval_secs);
+        ensure!(
+            req.target_slot_epoch <= next.saturating_add(req.slot_interval_secs),
+            "target_slot_epoch {} is after the next slot {next} (oracle time {now})",
+            req.target_slot_epoch
+        );
+        check_earliest_slot(
+            req.target_slot_epoch,
+            req.slot_interval_secs,
+            now,
+            &requester,
+            req.oracle_quorum_threshold,
+            peer_slots,
+        )?;
+    } else {
+        check_next_slot(
+            req.target_slot_epoch,
+            req.slot_interval_secs,
+            now,
+            &requester,
+            req.oracle_quorum_threshold,
+            peer_slots,
+        )?;
+    }
 
     let lock = ExitRequestLock {
         contract_id: req.contract_id.clone(),
@@ -828,6 +887,15 @@ pub fn peer_lock_record(
     author_hex: &str,
     content: &str,
 ) -> Option<(u64, String)> {
+    lock_record_of(&manifest_view(req), author_hex, content)
+}
+
+/// `peer_lock_record` for the contract of a dispute request (or `manifest_view`).
+pub fn lock_record_of(
+    req: &DisputeRequest,
+    author_hex: &str,
+    content: &str,
+) -> Option<(u64, String)> {
     let v: serde_json::Value = serde_json::from_str(content).ok()?;
     let field = |k: &str| {
         v.get(k)
@@ -839,7 +907,7 @@ pub fn peer_lock_record(
     {
         return None;
     }
-    let manifest_hash = compute_manifest_hash_v6_fields(&manifest_view(req));
+    let manifest_hash = compute_manifest_hash_v6_fields(req);
     if field("manifest_hash_hex")? != hex::encode(manifest_hash) {
         return None;
     }
@@ -857,6 +925,77 @@ pub fn peer_lock_record(
         .verify_schnorr(&sig, &Message::from_digest(digest), &pk)
         .ok()?;
     Some((slot, requester))
+}
+
+/// How many Nostracles must lock a slot before one signs a payout for it, or joins it late
+/// (draft 5, P3): 2, or the threshold if that is higher.
+pub fn cert_size(threshold: u8) -> usize {
+    usize::from(threshold).max(2)
+}
+
+/// Draft 5, P3: the quorum Nostracles other than `own_hex` whose `kind: 8882` records in
+/// `records` (Nostr event JSON) lock this coin to `slot` for `requester`. A record counts only
+/// with a valid Nostr signature by its Nostracle and the requester's signature on the exit
+/// request (`lock_record_of`); anything else is skipped.
+pub fn cert_peers(
+    req: &DisputeRequest,
+    slot: u64,
+    requester: &str,
+    own_hex: &str,
+    records: &[String],
+) -> BTreeSet<String> {
+    let quorum: HashSet<String> = req
+        .oracle_pubkeys_hex
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .collect();
+    let own = own_hex.trim().to_lowercase();
+    let requester = requester.trim().to_lowercase();
+    let mut peers = BTreeSet::new();
+    for json in records {
+        let Ok(ev) = Event::from_json(json) else {
+            continue;
+        };
+        if ev.kind != Kind::Custom(KIND_EXIT_REQUEST) || ev.verify().is_err() {
+            continue;
+        }
+        let author = ev.pubkey.to_hex();
+        if author == own || !quorum.contains(&author) {
+            continue;
+        }
+        if lock_record_of(req, &author, &ev.content)
+            .is_some_and(|(s, r)| s == slot && r == requester)
+        {
+            peers.insert(author);
+        }
+    }
+    peers
+}
+
+/// The `kind: 8882` record that the Nostracle with secret key `[peer; 32]` publishes for its lock
+/// of `req`, as signed Nostr event JSON: one part of a `Cert_2` in tests.
+#[cfg(test)]
+pub(crate) fn test_lock_record(req: &ExitRequest, peer: u8) -> String {
+    use nostr_sdk::prelude::{EventBuilder, Keys};
+    let peer_sk = SecretKey::from_slice(&[peer; 32]).unwrap();
+    let lock = ExitRequestLock {
+        contract_id: req.contract_id.clone(),
+        vtxo_outpoint: req.vtxo_outpoint.trim().to_lowercase(),
+        manifest_hash_hex: hex::encode(compute_manifest_hash_v6_fields(&manifest_view(req))),
+        oracle_pubkey_hex: hex::encode(oracle_xonly(&peer_sk).serialize()),
+        requester_pubkey_hex: req.requester_pubkey_hex.trim().to_lowercase(),
+        target_slot_epoch: req.target_slot_epoch,
+        exit_request_sig_hex: req.exit_request_sig_hex.trim().to_lowercase(),
+        locked_at: req.target_slot_epoch.saturating_sub(60),
+        dispute_mode: req.dispute_mode.trim().to_lowercase(),
+        near_ark_expiry: false,
+    };
+    let (_, content) = exit_request_record(req, &lock);
+    let keys = Keys::parse(&hex::encode(peer_sk.secret_bytes())).unwrap();
+    EventBuilder::new(Kind::Custom(KIND_EXIT_REQUEST), content)
+        .sign_with_keys(&keys)
+        .unwrap()
+        .as_json()
 }
 
 #[cfg(test)]
@@ -985,6 +1124,7 @@ mod tests {
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
             watchtower_start_at: 0,
+            lock_records: Vec::new(),
         };
         let view = manifest_view(&req);
         let mhash = compute_manifest_hash(&view);
@@ -1091,6 +1231,7 @@ mod tests {
             watchtower_fee_script_hex: String::new(),
             watchtower_start_at: 0,
             near_ark_expiry: false,
+            lock_records: Vec::new(),
         };
         let digest = hex::encode(compute_manifest_hash_v6_fields(&m));
         assert_eq!(
@@ -1181,6 +1322,7 @@ mod tests {
         let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
 
         let mut dreq = manifest_view(&exit_req);
+        dreq.lock_records = vec![test_lock_record(&exit_req, 0x22)];
         dreq.dispute_timestamp = slot;
         dreq.target_slot_epoch = slot;
         dreq.miner_fee_sats = 350;
@@ -1246,6 +1388,33 @@ mod tests {
 
         // 2. Exact payout succeeds with all 3 slot proofs (even during the grace).
         let (exact_req, _) = build_l1_tx(u_sats, l_sats, 0, 0x33);
+        // Draft 5, P3: no payout without the lock of a second Nostracle (`Cert_2`). Records of a
+        // non-quorum key, of this Nostracle itself, for another slot, or altered do not count.
+        let cert_err = |r: &DisputeRequest| {
+            let err = evaluate_and_sign_dispute_locked(&sk(0x21), r, 0.0, 0, slot + 10, &storage)
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("(Cert_2)"), "{err:#}");
+        };
+        let mut no_cert = exact_req.clone();
+        no_cert.lock_records.clear();
+        cert_err(&no_cert);
+        let mut other_slot = exit_req.clone();
+        other_slot.target_slot_epoch = slot + 600;
+        let altered = test_lock_record(&exit_req, 0x22).replacen(
+            &(slot - 60).to_string(),
+            &(slot - 59).to_string(),
+            1,
+        );
+        assert_ne!(altered, test_lock_record(&exit_req, 0x22));
+        let mut bad_cert = exact_req.clone();
+        bad_cert.lock_records = vec![
+            test_lock_record(&exit_req, 0x55),
+            test_lock_record(&exit_req, 0x21),
+            test_lock_record(&other_slot, 0x22),
+            altered,
+            "not json".into(),
+        ];
+        cert_err(&bad_cert);
         let res =
             evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &storage)
                 .unwrap();
@@ -1529,6 +1698,7 @@ mod tests {
         let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 60_000).await;
 
         let mut dreq = manifest_view(&exit_req);
+        dreq.lock_records = vec![test_lock_record(&exit_req, 0x22)];
         dreq.dispute_timestamp = slot;
         dreq.target_slot_epoch = slot;
         dreq.miner_fee_sats = 350;
@@ -1681,6 +1851,7 @@ mod tests {
         let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 60_000).await;
 
         let mut dreq = manifest_view(&exit_req);
+        dreq.lock_records = vec![test_lock_record(&exit_req, 0x22)];
         dreq.dispute_timestamp = slot;
         dreq.target_slot_epoch = slot;
         dreq.miner_fee_sats = 350;
@@ -2148,6 +2319,7 @@ mod tests {
         let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
         let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
         let mut r = manifest_view(&exit_req);
+        r.lock_records = vec![test_lock_record(&exit_req, 0x22)];
         r.dispute_timestamp = slot;
         r.target_slot_epoch = slot;
         r.miner_fee_sats = 350;
@@ -2253,6 +2425,105 @@ mod tests {
             format!("{err:#}").contains("already signed for dispute tx"),
             "{err:#}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Draft 5, P3: the gap of PR 35 closed. The user locks slot S at N1 (honest) and N3
+    /// (malicious) only. The LP's request for S2 reaches N2, which does not see the records of S
+    /// in time. With a `Cert_2(S)` N2 joins S, its lock on the later S2 gives way, and N2 can
+    /// sign S, so the LP finishes S through its honest leaf [LP, N1, N2] (P4).
+    #[test]
+    fn cert2_lets_an_honest_nostracle_join_a_past_slot() {
+        let dir = std::env::temp_dir().join(format!("nostracle-cert2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n2 = FileStorage::open(dir.join("n2.json")).unwrap();
+
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let now_lock = ends_at - 3_000;
+        let slot_s = ((now_lock / 600) + 1) * 600;
+        let (user_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot_s);
+        let rec_n1 = test_lock_record(&user_req, 0x21);
+        let rec_n3 = test_lock_record(&user_req, 0x23);
+
+        // After the end of the term the LP locks S2 at N2.
+        let now_lp = ends_at;
+        let slot_s2 = ((now_lp / 600) + 1) * 600;
+        let (lp_req, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot_s2);
+        evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2).unwrap();
+
+        // One peer's lock is no `Cert_2`: S is in the past, so N2 refuses it.
+        let mut join = user_req.clone();
+        join.lock_records = vec![rec_n1.clone()];
+        let err = evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already locked to exit slot"),
+            "{err:#}"
+        );
+        // A record of the LP's own request does not count for the user's slot.
+        join.lock_records = vec![rec_n1.clone(), test_lock_record(&lp_req, 0x23)];
+        assert!(evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2).is_err());
+
+        // With N1's and N3's locks on S, N2 joins S and leaves S2.
+        join.lock_records = vec![rec_n1.clone(), rec_n3.clone()];
+        let lock = evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2).unwrap();
+        assert_eq!(lock.target_slot_epoch, slot_s);
+        assert_eq!(lock.requester_pubkey_hex, xhex(0x33));
+        assert_eq!(
+            n2.get_exit_lock(&user_req.vtxo_outpoint)
+                .unwrap()
+                .target_slot_epoch,
+            slot_s
+        );
+        // A retry is the same lock; the LP's S2 cannot come back for the requester's 2 hours.
+        assert_eq!(
+            evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp + 60, None, &n2).unwrap(),
+            lock
+        );
+        assert!(
+            evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp + 60, None, &n2).is_err()
+        );
+
+        // A fresh Nostracle joins S with a `Cert_2` too, but never a slot after the next one.
+        let n2b = FileStorage::open(dir.join("n2b.json")).unwrap();
+        assert_eq!(
+            evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2b)
+                .unwrap()
+                .target_slot_epoch,
+            slot_s
+        );
+        let far = slot_s2 + 1_200;
+        let (far_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, far);
+        let mut far_join = far_req.clone();
+        far_join.lock_records = vec![
+            test_lock_record(&far_req, 0x21),
+            test_lock_record(&far_req, 0x23),
+        ];
+        let n2c = FileStorage::open(dir.join("n2c.json")).unwrap();
+        let err =
+            evaluate_and_lock_exit_request(&sk(0x22), &far_join, now_lp, None, &n2c).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("after the next slot"),
+            "{err:#}"
+        );
+
+        // An own lock on an earlier slot does not give way to a later one with a `Cert_2`: the
+        // earliest slot wins, and moving it falls under P5.
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &user_req, now_lock, None, &n1).unwrap();
+        let (later, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot_s2);
+        let mut later_join = later.clone();
+        later_join.lock_records = vec![
+            test_lock_record(&later, 0x22),
+            test_lock_record(&later, 0x23),
+        ];
+        let err =
+            evaluate_and_lock_exit_request(&sk(0x21), &later_join, now_lp, None, &n1).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already locked to exit slot"),
+            "{err:#}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

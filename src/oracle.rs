@@ -998,6 +998,7 @@ impl Service {
                     // supplement any omitted peer attestations directly from Nostr relays.
                     rpc.params.slot_attestations =
                         self.supplement_slot_attestations(client, &rpc.params).await;
+                    self.supplement_lock_records(client, &mut rpc.params).await;
                     match self.check_onchain(&rpc.params).await {
                         Ok(()) => {
                             log::info!(
@@ -1171,7 +1172,7 @@ impl Service {
         &self,
         client: &Client,
         sender: PublicKey,
-        rpc: blind::ExitRequestRpcRequest,
+        mut rpc: blind::ExitRequestRpcRequest,
     ) -> Result<()> {
         let cur_code = rpc.params.currency.to_uppercase();
         let fiat_ok = self
@@ -1206,10 +1207,21 @@ impl Service {
             // The peers' locks on this coin (draft 5, P2 and P5); read only for a new or moved
             // lock. `None`: unknown.
             let peer_locks = if lock_wanted {
-                self.peer_exit_locks(client, &rpc.params).await
+                self.peer_exit_locks(client, &view).await
             } else {
                 Some(vec![])
             };
+            // The peers' records for the requested slot may make a `Cert_2`, so this Nostracle
+            // can join it late (draft 5, P3).
+            for p in peer_locks.iter().flatten() {
+                if p.slot == rpc.params.target_slot_epoch
+                    && p.requester
+                        .eq_ignore_ascii_case(rpc.params.requester_pubkey_hex.trim())
+                    && !rpc.params.lock_records.contains(&p.record_json)
+                {
+                    rpc.params.lock_records.push(p.record_json.clone());
+                }
+            }
             let mut existing_slot = blind::SlotState::default();
             if let Some(ex) = existing.as_ref().filter(|_| lock_wanted) {
                 existing_slot = self
@@ -1226,7 +1238,12 @@ impl Service {
             }
             // A peer's lock on an earlier slot counts as this Nostracle's own.
             let mut peer_slots: Vec<blind::PeerSlot> = vec![];
-            for (_, slot, holder) in peer_locks.iter().flatten() {
+            for PeerLock {
+                slot,
+                requester: holder,
+                ..
+            } in peer_locks.iter().flatten()
+            {
                 let own = existing.as_ref().is_some_and(|ex| {
                     ex.target_slot_epoch == *slot
                         && ex.requester_pubkey_hex.eq_ignore_ascii_case(holder)
@@ -1331,15 +1348,15 @@ impl Service {
         }
     }
 
-    /// The `(peer, slot, requester)` locks that quorum peers took on this coin, from their
+    /// The locks that quorum peers took on this coin, from their
     /// `kind: 8882` records that a party signed (`blind::peer_lock_record`). Read per author, so
     /// one peer's records cannot push another's out of a limit. `None` when too few relays are
     /// connected or a read fails.
     async fn peer_exit_locks(
         &self,
         client: &Client,
-        req: &blind::ExitRequest,
-    ) -> Option<Vec<(String, u64, String)>> {
+        req: &dispute::DisputeRequest,
+    ) -> Option<Vec<PeerLock>> {
         if !enough_relays(client, self.cfg.min_working_relays).await {
             return None;
         }
@@ -1351,7 +1368,7 @@ impl Service {
             .map(|p| p.trim().to_lowercase())
             .filter(|p| *p != own)
             .collect();
-        let mut found: Vec<(String, u64, String)> = vec![];
+        let mut found: Vec<PeerLock> = vec![];
         for opk in peers {
             let Ok(author) = PublicKey::from_hex(&opk) else {
                 continue;
@@ -1370,9 +1387,14 @@ impl Service {
                 if ev.pubkey != author || ev.verify().is_err() {
                     continue;
                 }
-                if let Some((slot, requester)) = blind::peer_lock_record(req, &opk, &ev.content) {
-                    if !found.iter().any(|(o, s, _)| *o == opk && *s == slot) {
-                        found.push((opk.clone(), slot, requester));
+                if let Some((slot, requester)) = blind::lock_record_of(req, &opk, &ev.content) {
+                    if !found.iter().any(|p| p.oracle == opk && p.slot == slot) {
+                        found.push(PeerLock {
+                            oracle: opk.clone(),
+                            slot,
+                            requester,
+                            record_json: ev.as_json(),
+                        });
                     }
                 }
             }
@@ -1393,7 +1415,7 @@ impl Service {
         slot: u64,
         holder: &str,
         own: bool,
-        peer_locks: Option<&[(String, u64, String)]>,
+        peer_locks: Option<&[PeerLock]>,
         t: u64,
     ) -> blind::SlotState {
         let mut state = blind::SlotState::default();
@@ -1425,8 +1447,8 @@ impl Service {
             state.locks = peer_locks.map(|locks| {
                 let peers: HashSet<&str> = locks
                     .iter()
-                    .filter(|(_, s, _)| *s == slot)
-                    .map(|(o, _, _)| o.as_str())
+                    .filter(|p| p.slot == slot)
+                    .map(|p| p.oracle.as_str())
                     .collect();
                 peers.len() + usize::from(own)
             });
@@ -1470,6 +1492,39 @@ impl Service {
 
     /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
     /// submitted fewer than `n` proofs (prevents selective omission after grace period).
+    /// Add the peers' `kind: 8882` records for the request's slot that the relays hold, when the
+    /// request does not carry a `Cert_2` itself (draft 5, P3). The dispute checks them.
+    async fn supplement_lock_records(&self, client: &Client, req: &mut dispute::DisputeRequest) {
+        let Some(lock) = self.oracle.storage.get_exit_lock(&req.vtxo_outpoint) else {
+            return;
+        };
+        let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
+        let have = blind::cert_peers(
+            req,
+            lock.target_slot_epoch,
+            &lock.requester_pubkey_hex,
+            &own,
+            &req.lock_records,
+        )
+        .len();
+        if have + 1 >= blind::cert_size(req.oracle_quorum_threshold) {
+            return;
+        }
+        for p in self
+            .peer_exit_locks(client, req)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            if p.slot == lock.target_slot_epoch
+                && p.requester.eq_ignore_ascii_case(&lock.requester_pubkey_hex)
+                && !req.lock_records.contains(&p.record_json)
+            {
+                req.lock_records.push(p.record_json);
+            }
+        }
+    }
+
     async fn supplement_slot_attestations(
         &self,
         client: &Client,
@@ -1788,6 +1843,17 @@ pub fn status(cfg: &Config) -> Result<Status> {
     }
     s.healthy = s.problems.is_empty();
     Ok(s)
+}
+
+/// A peer's lock on a coin, from its `kind: 8882` record (`blind::lock_record_of`).
+#[derive(Debug, Clone)]
+struct PeerLock {
+    oracle: String,
+    slot: u64,
+    /// The party whose request the peer locked.
+    requester: String,
+    /// The record itself, as Nostr event JSON: part of a `Cert_2` (draft 5, P3).
+    record_json: String,
 }
 
 /// Whether enough relays are connected to take "not found" as "does not exist":
