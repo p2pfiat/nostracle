@@ -1233,6 +1233,14 @@ impl Service {
                     existing_slot.locks = self.count_slot_locks(client, &rpc.params, slot).await;
                 }
             }
+            // Draft 5, P2: the slot after the next one only while no peer locked the next one.
+            let peer_locked_slots = if rpc.params.target_slot_epoch
+                != blind::next_slot(now(), rpc.params.slot_interval_secs)
+            {
+                self.peer_locked_slots(client, &rpc.params).await
+            } else {
+                vec![]
+            };
             let new_slot = existing
                 .as_ref()
                 .is_none_or(|ex| ex.target_slot_epoch != rpc.params.target_slot_epoch);
@@ -1272,6 +1280,7 @@ impl Service {
                     ark_exp,
                     &self.oracle.storage,
                     existing_slot,
+                    &peer_locked_slots,
                 ) {
                     Ok(lock) => blind::ExitRequestRpcResponse {
                         msg_type: "p2pfiat-rpc-res".into(),
@@ -1307,28 +1316,26 @@ impl Service {
         }
     }
 
-    /// How many quorum Nostracles locked this coin to `slot`: this one, plus every peer whose
-    /// valid `kind: 8882` record names the coin and the slot. Read per author, so one peer's
-    /// records cannot push another's out of a limit. `None` when too few relays are connected or
-    /// a read fails: then nothing proves the lock is below the threshold.
-    async fn count_slot_locks(
+    /// The `(peer, slot)` pairs that quorum peers locked this coin to, from their valid
+    /// `kind: 8882` records. Read per author, so one peer's records cannot push another's out of a
+    /// limit. `None` when too few relays are connected or a read fails.
+    async fn peer_exit_locks(
         &self,
         client: &Client,
         req: &blind::ExitRequest,
-        slot: u64,
-    ) -> Option<usize> {
+    ) -> Option<Vec<(String, u64)>> {
         if !enough_relays(client, self.cfg.min_working_relays).await {
             return None;
         }
         let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
         let outpoint = req.vtxo_outpoint.trim().to_lowercase();
-        let mut locked: HashSet<String> = [own.clone()].into_iter().collect();
         let peers: HashSet<String> = req
             .oracle_pubkeys_hex
             .iter()
             .map(|p| p.trim().to_lowercase())
             .filter(|p| *p != own)
             .collect();
+        let mut found = vec![];
         for opk in peers {
             let Ok(author) = PublicKey::from_hex(&opk) else {
                 continue;
@@ -1342,15 +1349,45 @@ impl Service {
                 .fetch_events(filter, Duration::from_secs(2))
                 .await
                 .ok()?;
-            let took_it = events.into_iter().any(|ev| {
-                ev.verify().is_ok()
-                    && blind::peer_lock_record_slot(req, &opk, &ev.content) == Some(slot)
-            });
-            if took_it {
-                locked.insert(opk);
+            for ev in events.into_iter() {
+                if ev.verify().is_err() {
+                    continue;
+                }
+                if let Some(slot) = blind::peer_lock_record_slot(req, &opk, &ev.content) {
+                    if !found.contains(&(opk.clone(), slot)) {
+                        found.push((opk.clone(), slot));
+                    }
+                }
             }
         }
-        Some(locked.len())
+        Some(found)
+    }
+
+    /// How many quorum Nostracles locked this coin to `slot`: this one plus the peers whose
+    /// records say so. `None`: unknown, and then nothing proves the lock is below the threshold.
+    async fn count_slot_locks(
+        &self,
+        client: &Client,
+        req: &blind::ExitRequest,
+        slot: u64,
+    ) -> Option<usize> {
+        let peers = self.peer_exit_locks(client, req).await?;
+        Some(1 + peers.iter().filter(|(_, s)| *s == slot).count())
+    }
+
+    /// The slots that quorum peers locked this coin to (draft 5, P2). Unknown counts as none:
+    /// then the next slot is the only one accepted anyway, unless the clock tolerance applies.
+    async fn peer_locked_slots(&self, client: &Client, req: &blind::ExitRequest) -> Vec<u64> {
+        let mut slots: Vec<u64> = self
+            .peer_exit_locks(client, req)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
     }
 
     /// How many quorum Nostracles priced `slot`: this one if it attested the slot, plus every peer

@@ -1636,7 +1636,7 @@ pub fn evaluate_and_sign_dispute_locked(
             .find(|e| e.event_id == ev_id)
             .and_then(|e| e.attestation())
             .and_then(|att| crate::social::decode_attested_price(&att).ok());
-        crate::blind::verify_slot_median_price(
+        crate::blind::settle_slot_price(
             &req.currency,
             lock.target_slot_epoch,
             &req.oracle_pubkeys_hex,
@@ -1645,6 +1645,7 @@ pub fn evaluate_and_sign_dispute_locked(
             &hex::encode(own.serialize()),
             own_attested,
             now,
+            storage,
         )?
     } else {
         live_spot_price

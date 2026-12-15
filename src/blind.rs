@@ -37,8 +37,9 @@ pub const KIND_EXIT_REQUEST: u16 = 8882;
 pub const EXIT_REQUEST_TAG_V6: &[u8] = b"p2pfiat/exit-request/v6";
 /// `target_slot_epoch` must be strictly in the future by at least this many seconds.
 pub const MIN_SLOT_LEAD_SECS: u64 = 30;
-/// `target_slot_epoch` cannot be scheduled further than `slot_interval_secs + MAX_SLOT_LEAD_BUFFER_SECS`.
-pub const MAX_SLOT_LEAD_BUFFER_SECS: u64 = 60;
+/// Draft 5, P2: Nostracle clocks differ a little, so the slot after the next one is also accepted
+/// in the last few seconds before the next slot closes (a window of 35 s before it).
+pub const SLOT_CLOCK_TOLERANCE_SECS: u64 = 5;
 /// Grace period after `slot_epoch` during which all `n` oracle attestations are required before
 /// allowing a `k`-of-`n` subset (prevents an early requester from omitting a slightly slower oracle).
 pub const SLOT_GRACE_SECS: u64 = 60;
@@ -300,6 +301,7 @@ pub fn evaluate_and_lock_exit_request(
         ark_expires_at,
         storage,
         SlotState::default(),
+        &[],
     )
 }
 
@@ -360,9 +362,45 @@ pub fn may_replace_exit_lock(
     unpriceable && now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
 }
 
+/// The next slot: the first aligned slot at least `MIN_SLOT_LEAD_SECS` ahead.
+pub fn next_slot(now: u64, slot_interval_secs: u64) -> u64 {
+    let step = slot_interval_secs.max(1);
+    now.saturating_add(MIN_SLOT_LEAD_SECS).div_ceil(step) * step
+}
+
+/// Draft 5, P2 (gap A): a Nostracle locks only the next slot, so a requester cannot hold two
+/// slots at once and pick the better price. In the last `SLOT_CLOCK_TOLERANCE_SECS` before the
+/// next slot closes, the slot after it is accepted too, for a requester whose clock runs ahead;
+/// but the earliest slot wins: not when a peer already locked the coin to the next slot.
+pub fn check_next_slot(
+    target: u64,
+    slot_interval_secs: u64,
+    now: u64,
+    peer_locked_slots: &[u64],
+) -> Result<()> {
+    let next = next_slot(now, slot_interval_secs);
+    if target == next {
+        return Ok(());
+    }
+    let closing = now
+        .saturating_add(MIN_SLOT_LEAD_SECS)
+        .saturating_add(SLOT_CLOCK_TOLERANCE_SECS)
+        > next;
+    ensure!(
+        target == next.saturating_add(slot_interval_secs) && closing,
+        "target_slot_epoch {target} is not the next slot {next} (oracle time {now})"
+    );
+    ensure!(
+        !peer_locked_slots.contains(&next),
+        "a peer already locked this coin to the next slot {next}; the earliest slot wins"
+    );
+    Ok(())
+}
+
 /// Same as `evaluate_and_lock_exit_request`, but a lock on another slot may give way to this one
 /// under the rules of `may_replace_exit_lock`, with `existing_slot` what this Nostracle knows
-/// about the locked slot.
+/// about the locked slot. `peer_locked_slots`: the slots that quorum peers locked this coin to,
+/// as their `kind: 8882` records say.
 pub fn evaluate_and_lock_exit_request_with_peer_state(
     oracle_sk: &SecretKey,
     req: &ExitRequest,
@@ -370,6 +408,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     ark_expires_at: Option<u64>,
     storage: &FileStorage,
     existing_slot: SlotState,
+    peer_locked_slots: &[u64],
 ) -> Result<ExitRequestLock> {
     ensure!(
         matches!(req.manifest_version, 6..=8),
@@ -460,19 +499,12 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         req.target_slot_epoch,
         req.slot_interval_secs
     );
-    ensure!(
-        req.target_slot_epoch >= now.saturating_add(MIN_SLOT_LEAD_SECS),
-        "target_slot_epoch {} must be at least {MIN_SLOT_LEAD_SECS}s in the future (oracle time {now})",
-        req.target_slot_epoch
-    );
-    let max_slot = now
-        .saturating_add(req.slot_interval_secs)
-        .saturating_add(MAX_SLOT_LEAD_BUFFER_SECS);
-    ensure!(
-        req.target_slot_epoch <= max_slot,
-        "target_slot_epoch {} is too far in the future (max {max_slot} at oracle time {now})",
-        req.target_slot_epoch
-    );
+    check_next_slot(
+        req.target_slot_epoch,
+        req.slot_interval_secs,
+        now,
+        peer_locked_slots,
+    )?;
 
     let lock = ExitRequestLock {
         contract_id: req.contract_id.clone(),
@@ -600,6 +632,73 @@ pub fn verify_slot_median_price(
     } else {
         Ok(crate::price::median(&sorted))
     }
+}
+
+/// Key of a frozen slot set: currency, slot, threshold and the sorted quorum.
+pub fn frozen_slot_key(
+    currency: &str,
+    slot_epoch: u64,
+    oracle_pubkeys_hex: &[String],
+    threshold: u8,
+) -> String {
+    let mut pks: Vec<String> = oracle_pubkeys_hex
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .collect();
+    pks.sort();
+    pks.dedup();
+    format!(
+        "{}|{slot_epoch}|{threshold}|{}",
+        currency.trim().to_uppercase(),
+        pks.join(",")
+    )
+}
+
+/// Draft 5, P1 (gap B): one price per slot, with no choice. The first set of attestations that
+/// prices a slot (at least the threshold, all of them during the grace) is frozen, for every
+/// contract with the same quorum. Later requests get the price of that set, whatever subset they
+/// submit, and an attestation that arrives later does not change it.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_slot_price(
+    currency: &str,
+    slot_epoch: u64,
+    oracle_pubkeys_hex: &[String],
+    threshold: u8,
+    proofs: &[SlotAttestationProof],
+    own_pubkey_hex: &str,
+    own_attested_price: Option<u64>,
+    now: u64,
+    storage: &FileStorage,
+) -> Result<f64> {
+    let key = frozen_slot_key(currency, slot_epoch, oracle_pubkeys_hex, threshold);
+    let frozen = match storage.get_frozen_slot(&key) {
+        Some(frozen) => frozen,
+        None => {
+            verify_slot_median_price(
+                currency,
+                slot_epoch,
+                oracle_pubkeys_hex,
+                threshold,
+                proofs,
+                own_pubkey_hex,
+                own_attested_price,
+                now,
+            )?;
+            storage.freeze_slot(&key, proofs.to_vec())?
+        }
+    };
+    // The frozen set passed every check when it was frozen; it stays as it is, so neither the
+    // grace nor this Nostracle's own later attestation reopens it.
+    verify_slot_median_price(
+        currency,
+        slot_epoch,
+        oracle_pubkeys_hex,
+        threshold,
+        &frozen,
+        own_pubkey_hex,
+        None,
+        now.max(slot_epoch.saturating_add(SLOT_GRACE_SECS)),
+    )
 }
 
 /// Public Nostr record (`kind: 8882`, tag `#x: outpoint`) for a Phase-1 exit request lock.
@@ -1105,10 +1204,10 @@ mod tests {
                 .unwrap();
             st
         };
-        let next_slot = |t: u64| ((t / 600) + 1) * 600;
+        let next_slot = |t: u64| next_slot(t, 600);
         let relock_state = |party: u8, t: u64, st: &FileStorage, state: SlotState| {
             let (r, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next_slot(t));
-            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, state)
+            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, state, &[])
         };
         let relock = |party: u8, t: u64, st: &FileStorage, prices: Option<usize>| {
             relock_state(party, t, st, SlotState::prices(prices))
@@ -1551,16 +1650,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// KNOWN GAP A. Two different slots can be locked at the same moment. 45 s before slot S,
-    /// S is still at least `MIN_SLOT_LEAD_SECS` ahead and S + 600 is within
-    /// `slot_interval_secs + MAX_SLOT_LEAD_BUFFER_SECS`. A requester locks N1 on S and N2 on
-    /// S + 600, waits for both prices and completes the better one with the malicious N3.
+    /// GAP A, closed by draft 5 P2. 45 s before slot S, only S can be locked: a requester can no
+    /// longer lock N1 on S and N2 on S + 600 and complete the better one with a malicious N3. In
+    /// the last 5 s before S closes, S + 600 is accepted too, unless a peer already locked S.
     #[test]
-    fn known_gap_a_two_slots_can_be_locked_at_once() {
+    fn gap_a_only_the_next_slot_can_be_locked() {
         let dir = std::env::temp_dir().join(format!("nostracle-gap-a-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
         let n2 = FileStorage::open(dir.join("n2.json")).unwrap();
+        let n3 = FileStorage::open(dir.join("n3.json")).unwrap();
         let opened = 1_795_000_000u64;
         let ends_at = opened + 86_400;
         let slot = ((opened + 6_000) / 600) * 600;
@@ -1569,17 +1668,47 @@ mod tests {
         let (req_s, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
         let (req_next, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot + 600);
         let l1 = evaluate_and_lock_exit_request(&sk(0x21), &req_s, now, None, &n1).unwrap();
-        let l2 = evaluate_and_lock_exit_request(&sk(0x22), &req_next, now, None, &n2).unwrap();
         assert_eq!(l1.target_slot_epoch, slot);
-        assert_eq!(l2.target_slot_epoch, slot + 600);
+        let err = evaluate_and_lock_exit_request(&sk(0x22), &req_next, now, None, &n2).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is not the next slot"),
+            "{err:#}"
+        );
+
+        // Clock tolerance: 33 s before S, S + 600 is accepted for a requester whose clock runs
+        // ahead, but not once a peer locked the coin to S.
+        let late = slot - MIN_SLOT_LEAD_SECS - 3;
+        let lock_next = |st: &FileStorage, peers: &[u64]| {
+            evaluate_and_lock_exit_request_with_peer_state(
+                &sk(0x22),
+                &req_next,
+                late,
+                None,
+                st,
+                None,
+                peers,
+            )
+        };
+        let err = lock_next(&n2, &[slot]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the earliest slot wins"),
+            "{err:#}"
+        );
+        assert_eq!(lock_next(&n3, &[]).unwrap().target_slot_epoch, slot + 600);
+        // S itself stays open until its lead drops below 30 s.
+        assert!(check_next_slot(slot, 600, late, &[]).is_ok());
+        assert!(check_next_slot(slot, 600, slot - MIN_SLOT_LEAD_SECS + 1, &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// KNOWN GAP B. After the 60 s grace, the caller chooses which attestations it submits. A
-    /// Nostracle only insists on its own one. With prices 60,000 / 60,100 / 59,900, N1 accepts
-    /// three different slot prices for the same slot.
+    /// GAP B, closed by draft 5 P1. After the 60 s grace a caller still chooses which attestations
+    /// it submits, but the first set that prices a slot is frozen. With prices 60,000 / 60,100 /
+    /// 59,900, N1 gives one price for the slot, whatever subset comes later.
     #[tokio::test]
-    async fn known_gap_b_caller_picks_the_subset_of_slot_prices() {
+    async fn gap_b_one_price_per_slot() {
+        let dir = std::env::temp_dir().join(format!("nostracle-gap-b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
         let slot = 1_795_050_000u64;
         let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
         let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
@@ -1587,8 +1716,8 @@ mod tests {
         let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
         opks.sort();
         let after_grace = slot + SLOT_GRACE_SECS + 1;
-        let price = |proofs: &[SlotAttestationProof]| {
-            verify_slot_median_price(
+        let price = |proofs: &[SlotAttestationProof], t: u64| {
+            settle_slot_price(
                 "EUR",
                 slot,
                 &opks,
@@ -1596,16 +1725,59 @@ mod tests {
                 proofs,
                 &xhex(0x21),
                 Some(60_000),
-                after_grace,
+                t,
+                &n1,
             )
-            .unwrap()
         };
-        let all = price(&[p1.clone(), p2.clone(), p3.clone()]);
-        let with_n2 = price(&[p1.clone(), p2]);
-        let with_n3 = price(&[p1, p3]);
-        assert_eq!(all, 60_000.0);
-        assert_eq!(with_n2, 60_050.0);
-        assert_eq!(with_n3, 59_950.0);
+        // A subset that omits this Nostracle's own price is refused, and freezes nothing.
+        assert!(price(&[p2.clone(), p3.clone()], after_grace).is_err());
+        // The first valid set freezes the slot ...
+        assert_eq!(
+            price(&[p1.clone(), p2.clone()], after_grace).unwrap(),
+            60_050.0
+        );
+        // ... and later subsets, the full set included, get the same price.
+        assert_eq!(
+            price(&[p1.clone(), p3.clone()], after_grace).unwrap(),
+            60_050.0
+        );
+        assert_eq!(
+            price(&[p1.clone(), p2.clone(), p3.clone()], after_grace).unwrap(),
+            60_050.0
+        );
+        // Another quorum or currency has its own slot set.
+        let mut other = opks.clone();
+        other.push(xhex(0x24));
+        assert_ne!(
+            frozen_slot_key("EUR", slot, &opks, 2),
+            frozen_slot_key("EUR", slot, &other, 2)
+        );
+        assert_ne!(
+            frozen_slot_key("EUR", slot, &opks, 2),
+            frozen_slot_key("USD", slot, &opks, 2)
+        );
+        // During the grace the first set must hold all three, so that set is frozen.
+        let n1b = FileStorage::open(dir.join("n1b.json")).unwrap();
+        let early = |proofs: &[SlotAttestationProof], t: u64| {
+            settle_slot_price(
+                "EUR",
+                slot,
+                &opks,
+                2,
+                proofs,
+                &xhex(0x21),
+                Some(60_000),
+                t,
+                &n1b,
+            )
+        };
+        assert!(early(&[p1.clone(), p2.clone()], slot + 10).is_err());
+        assert_eq!(
+            early(&[p1.clone(), p2.clone(), p3], slot + 10).unwrap(),
+            60_000.0
+        );
+        assert_eq!(early(&[p1, p2], after_grace).unwrap(), 60_000.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1682,7 +1854,7 @@ mod tests {
         assert!(format!("{err:#}").contains("need at least 2"), "{err:#}");
 
         let relock = |party: u8, t: u64, st: &FileStorage| {
-            let next = ((t / 600) + 1) * 600;
+            let next = next_slot(t, 600);
             let (r, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next);
             evaluate_and_lock_exit_request_with_peer_state(
                 &sk(0x21),
@@ -1691,6 +1863,7 @@ mod tests {
                 None,
                 st,
                 SlotState::prices(Some(1)),
+                &[],
             )
         };
         // The user, at once after the fence.

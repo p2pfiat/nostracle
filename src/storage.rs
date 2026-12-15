@@ -10,7 +10,7 @@
 //! Every mutation rewrites the whole file via write-to-temp + rename. Finished
 //! events are moved to an append-only archive so the live file stays small.
 
-use crate::blind::ExitRequestLock;
+use crate::blind::{ExitRequestLock, SlotAttestationProof};
 use crate::dispute::DisputeResponse;
 use anyhow::{Context, Result};
 use kormir::error::Error as KError;
@@ -86,6 +86,10 @@ struct State {
     /// Persistent Phase-1 Blind Oracle exit request locks per `vtxo_outpoint` (v6).
     #[serde(default)]
     exit_locks: BTreeMap<String, ExitRequestLock>,
+    /// Draft 5, P1: the set of slot attestations frozen for a slot and quorum, see
+    /// `blind::settle_slot_price`.
+    #[serde(default)]
+    frozen_slots: BTreeMap<String, Vec<SlotAttestationProof>>,
 }
 
 pub struct FileStorage {
@@ -225,6 +229,26 @@ impl FileStorage {
         st.dispute_locks.insert(key, resp.clone());
         self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(resp)
+    }
+
+    /// The attestation set frozen under `key`, if any.
+    pub fn get_frozen_slot(&self, key: &str) -> Option<Vec<SlotAttestationProof>> {
+        self.state.lock().unwrap().frozen_slots.get(key).cloned()
+    }
+
+    /// Freeze `proofs` under `key` unless a set is frozen there already; returns the frozen set.
+    pub fn freeze_slot(
+        &self,
+        key: &str,
+        proofs: Vec<SlotAttestationProof>,
+    ) -> Result<Vec<SlotAttestationProof>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(existing) = st.frozen_slots.get(key) {
+            return Ok(existing.clone());
+        }
+        st.frozen_slots.insert(key.to_string(), proofs.clone());
+        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(proofs)
     }
 
     /// Look up any Phase-1 Blind Oracle exit lock for `vtxo_outpoint`.
