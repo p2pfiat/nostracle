@@ -1216,12 +1216,9 @@ impl Service {
             };
             // The peers' records for the requested slot may make a `Cert_2`, so this Nostracle
             // can join it late (draft 5, P3).
+            // All of them: a later record of a peer shows that it moved off a slot (P5).
             for p in peer_locks.iter().flatten() {
-                if p.slot == rpc.params.target_slot_epoch
-                    && p.requester
-                        .eq_ignore_ascii_case(rpc.params.requester_pubkey_hex.trim())
-                    && !rpc.params.lock_records.contains(&p.record_json)
-                {
+                if !rpc.params.lock_records.contains(&p.record_json) {
                     rpc.params.lock_records.push(p.record_json.clone());
                 }
             }
@@ -1402,18 +1399,23 @@ impl Service {
                     continue;
                 }
                 if let Some((slot, requester)) = blind::lock_record_of(req, &opk, &ev.content) {
-                    // one record per (peer, slot, requester): a record for the other party
-                    // must not hide this one
-                    if !found
-                        .iter()
-                        .any(|p| p.oracle == opk && p.slot == slot && p.requester == requester)
-                    {
-                        found.push(PeerLock {
-                            oracle: opk.clone(),
-                            slot,
-                            requester,
-                            record_json: ev.as_json(),
-                        });
+                    // one record per (peer, slot, requester), the latest: a record for the
+                    // other party must not hide this one
+                    let lock = PeerLock {
+                        oracle: opk.clone(),
+                        slot,
+                        requester,
+                        locked_at: blind::record_locked_at(&ev.content),
+                        record_json: ev.as_json(),
+                    };
+                    match found.iter_mut().find(|p| {
+                        p.oracle == lock.oracle
+                            && p.slot == lock.slot
+                            && p.requester == lock.requester
+                    }) {
+                        Some(p) if p.locked_at < lock.locked_at => *p = lock,
+                        Some(_) => {}
+                        None => found.push(lock),
                     }
                 }
             }
@@ -1465,6 +1467,25 @@ impl Service {
             // a lock that fewer than the threshold took can never be signed by a quorum
             state.locks = peer_locks.map(|locks| locks_on_slot(locks, slot, holder, own));
         }
+        if attest_closed || (fence_over && counterparty) || requester_may {
+            // Draft 5, P5: a peer that signed the slot with a `Cert_2` and its prices refuses the
+            // fence. Unknown: nothing may move.
+            let relay_records: Vec<String> = peer_locks
+                .unwrap_or_default()
+                .iter()
+                .map(|p| p.record_json.clone())
+                .collect();
+            match self
+                .peer_signed_slot(client, &blind::manifest_view(req), slot, &relay_records)
+                .await
+            {
+                Some(signed) => state.signed = signed,
+                None => {
+                    state.prices = None;
+                    state.locks = None;
+                }
+            }
+        }
         state
     }
 
@@ -1502,22 +1523,15 @@ impl Service {
         Some(priced.intersection(&quorum).count())
     }
 
-    /// Add the peers' `kind: 8882` records for the request's slot that the relays hold, when the
-    /// request does not carry a `Cert_2` itself (draft 5, P3). The dispute checks them.
+    /// Add all the peers' `kind: 8882` records that the relays hold (draft 5, P3). The dispute
+    /// checks them: a record a requester leaves out cannot hide that a peer moved off a slot (P5).
     async fn supplement_lock_records(&self, client: &Client, req: &mut dispute::DisputeRequest) {
-        let Some(lock) = self.oracle.storage.get_exit_lock(&req.vtxo_outpoint) else {
-            return;
-        };
-        let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
-        let have = blind::cert_peers(
-            req,
-            lock.target_slot_epoch,
-            &lock.requester_pubkey_hex,
-            &own,
-            &req.lock_records,
-        )
-        .len();
-        if have + 1 >= blind::cert_size(req.oracle_quorum_threshold) {
+        if self
+            .oracle
+            .storage
+            .get_exit_lock(&req.vtxo_outpoint)
+            .is_none()
+        {
             return;
         }
         for p in self
@@ -1526,13 +1540,56 @@ impl Service {
             .into_iter()
             .flatten()
         {
-            if p.slot == lock.target_slot_epoch
-                && p.requester.eq_ignore_ascii_case(&lock.requester_pubkey_hex)
-                && !req.lock_records.contains(&p.record_json)
-            {
+            if !req.lock_records.contains(&p.record_json) {
                 req.lock_records.push(p.record_json);
             }
         }
+    }
+
+    /// Whether a quorum peer's `kind: 8881` record shows a signature for `slot` backed by a
+    /// `Cert_2` and the slot's prices (`blind::peer_signed_slot`). `None` when the relays cannot
+    /// be read.
+    async fn peer_signed_slot(
+        &self,
+        client: &Client,
+        req: &dispute::DisputeRequest,
+        slot: u64,
+        relay_records: &[String],
+    ) -> Option<bool> {
+        if !enough_relays(client, self.cfg.min_working_relays).await {
+            return None;
+        }
+        let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
+        let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+        for opk in req
+            .oracle_pubkeys_hex
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+        {
+            if opk == own {
+                continue;
+            }
+            let Ok(author) = PublicKey::from_hex(&opk) else {
+                continue;
+            };
+            let filter = Filter::new()
+                .kind(Kind::Custom(dispute::KIND_DISPUTE_SIGNATURE))
+                .custom_tag(SingleLetterTag::lowercase(Alphabet::X), outpoint.clone())
+                .author(author)
+                .limit(25);
+            let events = client
+                .fetch_events(filter, Duration::from_secs(2))
+                .await
+                .ok()?;
+            if events.into_iter().any(|ev| {
+                ev.pubkey == author
+                    && ev.verify().is_ok()
+                    && blind::peer_signed_slot(req, &opk, &ev.content, slot, relay_records)
+            }) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
@@ -1632,12 +1689,34 @@ impl Service {
 
     /// Make a dispute signature public, see `dispute::signature_record`. Returns `true` if already
     /// published or accepted by at least one relay.
+    /// This Nostracle's `kind: 8882` record for its lock of `outpoint`, as signed Nostr event JSON.
+    fn own_lock_record(&self, outpoint: &str) -> Option<String> {
+        let lock = self.oracle.storage.get_exit_lock(outpoint)?;
+        let (outpoint, content) = blind::lock_record(&lock);
+        EventBuilder::new(Kind::Custom(blind::KIND_EXIT_REQUEST), content)
+            .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
+            .sign_with_keys(&self.oracle.nostr_keys())
+            .ok()
+            .map(|ev| ev.as_json())
+    }
+
     async fn publish_signature(
         &self,
         client: &Client,
         req: &dispute::DisputeRequest,
         res: &dispute::DisputeResponse,
     ) -> bool {
+        // Draft 5, P5: a v6+ record carries this Nostracle's own lock record too, so its peers
+        // see the whole `Cert_2` and either party can finish the slot from it (P4).
+        let mut req = req.clone();
+        if req.manifest_version >= 6 {
+            if let Some(own) = self.own_lock_record(&req.vtxo_outpoint) {
+                if !req.lock_records.contains(&own) {
+                    req.lock_records.push(own);
+                }
+            }
+        }
+        let req = &req;
         let (outpoint, content) = dispute::signature_record(req, res);
         let stage_tag = if crate::offchain::is_ark(req) && !res.ck_signature_hex.is_empty() {
             "ck"
@@ -1865,9 +1944,20 @@ pub fn status(cfg: &Config) -> Result<Status> {
 /// this one if `own`. Locks for the other party do not count: a `Cert_2` needs one requester, so
 /// they cannot make a slot signable (draft 5, P3 and P5).
 fn locks_on_slot(locks: &[PeerLock], slot: u64, holder: &str, own: bool) -> usize {
+    // only a peer's latest records count, as in `blind::cert_peers` (Antigravity's review of
+    // PR 40): otherwise a stale record could keep a slot from giving way that no `Cert_2` signs
+    let mut latest: HashMap<&str, u64> = HashMap::new();
+    for p in locks {
+        let at = latest.entry(p.oracle.as_str()).or_insert(p.locked_at);
+        *at = (*at).max(p.locked_at);
+    }
     let peers: HashSet<&str> = locks
         .iter()
-        .filter(|p| p.slot == slot && p.requester.eq_ignore_ascii_case(holder.trim()))
+        .filter(|p| {
+            p.slot == slot
+                && p.requester.eq_ignore_ascii_case(holder.trim())
+                && latest.get(p.oracle.as_str()) == Some(&p.locked_at)
+        })
         .map(|p| p.oracle.as_str())
         .collect();
     peers.len() + usize::from(own)
@@ -1882,6 +1972,8 @@ struct PeerLock {
     requester: String,
     /// The record itself, as Nostr event JSON: part of a `Cert_2` (draft 5, P3).
     record_json: String,
+    /// When the peer took the lock, as its record says: only a peer's latest records count.
+    locked_at: u64,
 }
 
 /// Whether enough relays are connected to take "not found" as "does not exist":
@@ -1993,6 +2085,7 @@ mod tests {
             slot,
             requester: requester.into(),
             record_json: String::new(),
+            locked_at: 100,
         };
         let locks = vec![
             lock("n3", 600, "lp"),
@@ -2005,6 +2098,18 @@ mod tests {
         assert_eq!(locks_on_slot(&locks, 600, "user", false), 1);
         assert_eq!(locks_on_slot(&locks, 600, "lp", false), 1);
         assert_eq!(locks_on_slot(&locks, 1_800, "user", true), 1);
+
+        // Only a peer's latest records count, as in a `Cert_2` (Antigravity's review of PR 40):
+        // N3's later lock on 1_200 makes its lock on 600 stale.
+        let mut moved = locks.clone();
+        moved.push(PeerLock {
+            locked_at: 200,
+            ..lock("n3", 1_200, "user")
+        });
+        assert_eq!(locks_on_slot(&moved, 600, "lp", true), 1);
+        assert_eq!(locks_on_slot(&moved, 600, "user", true), 2);
+        // N2's two records share one `locked_at`, so both count (an honest peer never does that)
+        assert_eq!(locks_on_slot(&moved, 1_200, "user", false), 2);
     }
 
     #[test]
