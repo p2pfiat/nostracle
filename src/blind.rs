@@ -1685,7 +1685,7 @@ mod tests {
                 late,
                 None,
                 st,
-                None,
+                SlotState::default(),
                 peers,
             )
         };
