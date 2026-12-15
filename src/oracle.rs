@@ -1227,12 +1227,15 @@ impl Service {
             // A peer's lock on an earlier slot counts as this Nostracle's own.
             let mut peer_slots: Vec<blind::PeerSlot> = vec![];
             for (_, slot, holder) in peer_locks.iter().flatten() {
-                let own = existing
-                    .as_ref()
-                    .is_some_and(|ex| ex.target_slot_epoch == *slot);
+                let own = existing.as_ref().is_some_and(|ex| {
+                    ex.target_slot_epoch == *slot
+                        && ex.requester_pubkey_hex.eq_ignore_ascii_case(holder)
+                });
                 if *slot >= rpc.params.target_slot_epoch
                     || own
-                    || peer_slots.iter().any(|p| p.slot == *slot)
+                    || peer_slots
+                        .iter()
+                        .any(|p| p.slot == *slot && p.requester.eq_ignore_ascii_case(holder))
                 {
                     continue;
                 }
@@ -1379,7 +1382,8 @@ impl Service {
 
     /// What this Nostracle knows about `slot`, locked by `holder`, for `blind::may_move_slot`.
     /// Lookups only where the rule can use them: prices once no Nostracle may still attest the
-    /// slot, locks for the counterparty once the slot and its fence are over. `own`: this
+    /// slot; locks once the slot and its fence are over for the counterparty, and 2 hours after
+    /// the slot for the requester. `own`: this
     /// Nostracle holds the lock itself.
     #[allow(clippy::too_many_arguments)]
     async fn slot_state(
@@ -1415,7 +1419,8 @@ impl Service {
             .requester_pubkey_hex
             .trim()
             .eq_ignore_ascii_case(holder.trim());
-        if fence_over && counterparty {
+        let requester_may = t >= slot.saturating_add(blind::REQUESTER_REPLACE_AFTER_SECS);
+        if (fence_over && counterparty) || requester_may {
             // a lock that fewer than the threshold took can never be signed by a quorum
             state.locks = peer_locks.map(|locks| {
                 let peers: HashSet<&str> = locks

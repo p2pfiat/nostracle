@@ -333,8 +333,12 @@ impl SlotState {
 /// - The counterparty: once the slot, its interval and `SLOT_FENCE_SECS` are over, when the slot
 ///   can never be priced (fewer prices than the threshold), or when fewer than the threshold
 ///   locked it, so no quorum can ever sign it.
-/// - The requester itself: only when the slot can never be priced, and only
-///   `REQUESTER_REPLACE_AFTER_SECS` after it, so it cannot take a second look at the price.
+/// - The requester itself: only `REQUESTER_REPLACE_AFTER_SECS` after the slot, and only when the
+///   slot can never be priced, or when fewer than the threshold locked it. The last case frees an
+///   honest requester whose request reached one Nostracle just before the slot closed and the
+///   others just after; the 2 hours keep a second look at the price late. A sub-quorum slot then
+///   still holds a price option for a requester with one malicious Nostracle, until the fence of
+///   draft 5 P5 (build step 3) stops a Nostracle from signing a slot that was moved.
 pub fn may_replace_exit_lock(
     existing: &ExitRequestLock,
     requester: &str,
@@ -373,15 +377,15 @@ pub fn may_move_slot(
     }
     let k = usize::from(threshold);
     let unpriceable = slot_state.prices.is_some_and(|n| n < k);
+    let sub_quorum = slot_state.locks.is_some_and(|n| n < k);
     if !requester.trim().eq_ignore_ascii_case(holder.trim()) {
-        let sub_quorum = slot_state.locks.is_some_and(|n| n < k);
         return (unpriceable || sub_quorum)
             && now
                 >= slot
                     .saturating_add(slot_interval_secs)
                     .saturating_add(SLOT_FENCE_SECS);
     }
-    unpriceable && now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
+    (unpriceable || sub_quorum) && now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
 }
 
 /// The next slot: the first aligned slot at least `MIN_SLOT_LEAD_SECS` ahead.
@@ -775,11 +779,26 @@ pub fn freeze_slot_price(storage: &FileStorage, price: &SlotPrice) -> Result<()>
     if let Some((key, proofs)) = &price.freeze {
         let frozen = storage.freeze_slot(key, proofs.clone())?;
         ensure!(
-            frozen == *proofs,
+            attestation_ids(&frozen) == attestation_ids(proofs),
             "another set of attestations was frozen for this slot; retry"
         );
     }
     Ok(())
+}
+
+/// The sorted `kind: 89` event ids of a set: the same set whatever its order or JSON layout.
+fn attestation_ids(proofs: &[SlotAttestationProof]) -> Vec<String> {
+    let mut ids: Vec<String> = proofs
+        .iter()
+        .map(|p| {
+            Event::from_json(&p.attestation_event_json)
+                .map(|ev| ev.id.to_hex())
+                .unwrap_or_else(|_| p.attestation_event_json.clone())
+        })
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 /// Public Nostr record (`kind: 8882`, tag `#x: outpoint`) for a Phase-1 exit request lock.
@@ -1338,7 +1357,7 @@ mod tests {
         assert_eq!(relocked.requester_pubkey_hex, xhex(0x33));
 
         // A priced slot that fewer than the threshold locked can never be signed by a quorum:
-        // the counterparty may move it after the fence, the requester may not.
+        // the counterparty may move it after the fence, the requester only after 2 hours.
         let storage6 = lock_at("events6.json");
         let sub_quorum = SlotState {
             prices: Some(2),
@@ -1354,10 +1373,31 @@ mod tests {
         };
         assert!(relock_state(0x44, fence + 9_000, &storage6, full_quorum).is_err());
         assert!(relock_state(0x44, fence + 9_000, &storage6, unknown).is_err());
-        assert!(relock_state(0x33, slot5 + 9_000, &storage6, sub_quorum).is_err());
+        assert!(relock_state(0x33, fence + 600, &storage6, sub_quorum).is_err());
         assert!(relock_state(0x44, fence - 1, &storage6, sub_quorum).is_err());
         let moved = relock_state(0x44, fence, &storage6, sub_quorum).unwrap();
         assert_eq!(moved.requester_pubkey_hex, xhex(0x44));
+
+        // The requester moves its own sub-quorum lock only 2 hours after the slot.
+        let storage7 = lock_at("events7.json");
+        let partial = SlotState {
+            prices: Some(3),
+            locks: Some(1),
+        };
+        assert!(relock_state(
+            0x33,
+            slot5 + REQUESTER_REPLACE_AFTER_SECS - 1,
+            &storage7,
+            partial
+        )
+        .is_err());
+        assert!(relock_state(
+            0x33,
+            slot5 + REQUESTER_REPLACE_AFTER_SECS,
+            &storage7,
+            partial
+        )
+        .is_ok());
 
         // Nobody, once this Nostracle signed a payout for the coin.
         assert!(may_replace_exit_lock(
@@ -1835,6 +1875,32 @@ mod tests {
         };
         assert!(lock_later(Some(2)).is_err());
         assert!(lock_later(Some(1)).is_ok());
+
+        // A request that reached N1 just before S closed and the others just after leaves one
+        // lock on a priced S. The requester itself may move on 2 hours after S, not before.
+        let lock_partial = |t: u64, locks: Option<usize>| {
+            let st = FileStorage::open(dir.join(format!("p{t}-{locks:?}.json"))).unwrap();
+            evaluate_and_lock_exit_request_with_peer_state(
+                &sk(0x22),
+                &req_s2(t),
+                t,
+                None,
+                &st,
+                SlotState::default(),
+                &[PeerSlot {
+                    slot,
+                    requester: xhex(0x33),
+                    state: SlotState {
+                        prices: Some(3),
+                        locks,
+                    },
+                }],
+            )
+        };
+        assert!(lock_partial(later - 1, Some(1)).is_err());
+        assert!(lock_partial(later, Some(2)).is_err());
+        assert!(lock_partial(later, None).is_err());
+        assert!(lock_partial(later, Some(1)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1928,6 +1994,23 @@ mod tests {
             frozen_slot_key("USD", slot, &opks, 2)
         );
         assert!(price(&[p1.clone(), p2.clone()], slot + 1).is_ok());
+        // The same set in another order is the same set.
+        let same = SlotPrice {
+            price: 60_050.0,
+            freeze: Some((
+                frozen_slot_key("EUR", slot, &opks, 2),
+                vec![p2.clone(), p1.clone()],
+            )),
+        };
+        assert!(freeze_slot_price(&n1, &same).is_ok());
+        let other = SlotPrice {
+            price: 60_000.0,
+            freeze: Some((
+                frozen_slot_key("EUR", slot, &opks, 2),
+                vec![p1.clone(), p2.clone(), p3.clone()],
+            )),
+        };
+        assert!(freeze_slot_price(&n1, &other).is_err());
         // During the grace (1 h) the first set must hold all three, so honest Nostracles agree.
         let n1b = FileStorage::open(dir.join("n1b.json")).unwrap();
         let early = |proofs: &[SlotAttestationProof], t: u64| sign_at(&n1b, proofs, t);
