@@ -159,6 +159,11 @@ pub struct ExitRequestLock {
     pub dispute_mode: String,
     #[serde(default)]
     pub near_ark_expiry: bool,
+    /// Taken with a `Cert_2` (draft 5, P3). On its slot, such a lock moves to another requester
+    /// only for a lower pubkey, so a malicious Nostracle that locked the slot for both parties
+    /// cannot make honest ones flip between them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub certified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,17 +572,24 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         let signed = storage.get_dispute_lock(&req.vtxo_outpoint).is_some();
         // With a `Cert_2`, a lock on a later slot, or on the same slot for the other requester,
         // gives way: the earliest slot wins (P2), a quorum holds the certified one, and this
-        // Nostracle has signed nothing for its own.
-        let can_replace =
-            may_replace_exit_lock(
-                &existing,
-                &requester,
-                req.slot_interval_secs,
-                req.oracle_quorum_threshold,
-                existing_slot,
-                signed,
-                now,
-            ) || (joining && !signed && existing.target_slot_epoch >= req.target_slot_epoch);
+        // Nostracle has signed nothing for its own. On the same slot a certified lock moves only
+        // to a lower requester pubkey, so every move lowers (slot, uncertified, requester) and
+        // honest Nostracles settle on one requester, even when a malicious peer locked the slot
+        // for both parties (Antigravity's re-review of PR 39).
+        let can_replace = may_replace_exit_lock(
+            &existing,
+            &requester,
+            req.slot_interval_secs,
+            req.oracle_quorum_threshold,
+            existing_slot,
+            signed,
+            now,
+        ) || (joining
+            && !signed
+            && (existing.target_slot_epoch > req.target_slot_epoch
+                || (existing.target_slot_epoch == req.target_slot_epoch
+                    && (!existing.certified
+                        || requester < existing.requester_pubkey_hex.trim().to_lowercase()))));
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -633,6 +645,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         locked_at: now,
         dispute_mode: req.dispute_mode.trim().to_lowercase(),
         near_ark_expiry,
+        certified: joining,
     };
     if replacing_abandoned {
         storage.replace_exit_lock(&req.vtxo_outpoint, lock)
@@ -995,6 +1008,7 @@ pub(crate) fn test_lock_record(req: &ExitRequest, peer: u8) -> String {
         locked_at: req.target_slot_epoch.saturating_sub(60),
         dispute_mode: req.dispute_mode.trim().to_lowercase(),
         near_ark_expiry: false,
+        certified: false,
     };
     let (_, content) = exit_request_record(req, &lock);
     let keys = Keys::parse(&hex::encode(peer_sk.secret_bytes())).unwrap();
@@ -2535,6 +2549,32 @@ mod tests {
             evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp + 60, None, &n2d).unwrap(),
             moved
         );
+
+        assert!(moved.certified);
+
+        // No flip-flop (Antigravity's re-review of PR 39): a malicious N3 that locked S2 for both
+        // parties gives each a `Cert_2` with an honest peer. However the two are sent, in any
+        // order and as often as anyone likes, N2 ends on the lower requester pubkey and stays.
+        let mut lp_join = lp_req.clone();
+        lp_join.lock_records = vec![
+            test_lock_record(&lp_req, 0x21),
+            test_lock_record(&lp_req, 0x23),
+        ];
+        let lowest = xhex(0x33).min(xhex(0x44));
+        for round in 0..3 {
+            let order = if round % 2 == 0 {
+                [&lp_join, &user_s2_join]
+            } else {
+                [&user_s2_join, &lp_join]
+            };
+            for r in order {
+                let _ =
+                    evaluate_and_lock_exit_request(&sk(0x22), r, now_lp + 120 + round, None, &n2d);
+            }
+            let held = n2d.get_exit_lock(&lp_req.vtxo_outpoint).unwrap();
+            assert_eq!(held.target_slot_epoch, slot_s2);
+            assert_eq!(held.requester_pubkey_hex, lowest, "round {round}");
+        }
 
         // An own lock on an earlier slot does not give way to a later one with a `Cert_2`: the
         // earliest slot wins, and moving it falls under P5.

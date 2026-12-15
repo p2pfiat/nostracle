@@ -1609,7 +1609,11 @@ impl Service {
         lock: &blind::ExitRequestLock,
     ) {
         let (outpoint, content) = blind::exit_request_record(req, lock);
-        let key = format!("{outpoint}|{}", lock.target_slot_epoch);
+        // per requester: a lock that moved to the other party on its slot is published again
+        let key = format!(
+            "{outpoint}|{}|{}",
+            lock.target_slot_epoch, lock.requester_pubkey_hex
+        );
         if self.published_exit_reqs.borrow().contains(&key) {
             return;
         }
