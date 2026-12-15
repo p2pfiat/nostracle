@@ -263,6 +263,10 @@ pub struct DisputeRequest {
     /// Optional non-manifest flag indicating Ark expiry grace for direct evaluation paths.
     #[serde(default)]
     pub near_ark_expiry: bool,
+    /// v6+ (draft 5, P3): raw `kind: 8882` lock records of peer Nostracles for the locked slot,
+    /// as Nostr event JSON. With this Nostracle's own lock they must make a `Cert_2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lock_records: Vec<String>,
 }
 
 /// Hard cap on optional manifest-committed early forced-exit fee (1.00% of notional).
@@ -1633,6 +1637,22 @@ pub fn evaluate_and_sign_dispute_locked(
             req.target_slot_epoch,
             lock.target_slot_epoch
         );
+        // Draft 5, P3: a payout for a slot needs the locks of enough Nostracles on it (`Cert_2`):
+        // this one's plus its peers' signed `kind: 8882` records, for the same requester.
+        let need = crate::blind::cert_size(req.oracle_quorum_threshold);
+        let have = 1 + crate::blind::cert_peers(
+            req,
+            lock.target_slot_epoch,
+            &lock.requester_pubkey_hex,
+            &hex::encode(own.serialize()),
+            &req.lock_records,
+        )
+        .len();
+        ensure!(
+            have >= need,
+            "slot {} has the locks of {have} Nostracle(s); a payout needs {need} (Cert_2)",
+            lock.target_slot_epoch
+        );
         let fiat = crate::price::Fiat::from_code(req.currency.trim())
             .with_context(|| format!("unsupported currency {}", req.currency))?;
         let ev_id = format!("{}-{}", fiat.pair(), lock.target_slot_epoch);
@@ -2051,6 +2071,7 @@ mod tests {
             watchtower_fee_script_hex: String::new(),
             watchtower_start_at: 0,
             near_ark_expiry: false,
+            lock_records: Vec::new(),
         };
         sign_manifest(&mut req);
         let (u_sats, l_sats, _) = compute_dispute_payouts(&req, live_spot).unwrap();
