@@ -40,9 +40,11 @@ pub const MIN_SLOT_LEAD_SECS: u64 = 30;
 /// Draft 5, P2: Nostracle clocks differ a little, so the slot after the next one is also accepted
 /// in the last few seconds before the next slot closes (a window of 35 s before it).
 pub const SLOT_CLOCK_TOLERANCE_SECS: u64 = 5;
-/// Grace period after `slot_epoch` during which all `n` oracle attestations are required before
-/// allowing a `k`-of-`n` subset (prevents an early requester from omitting a slightly slower oracle).
-pub const SLOT_GRACE_SECS: u64 = 60;
+/// Draft 5, P1: during this long after `slot_epoch` a slot is priced only with all `n`
+/// attestations, so honest Nostracles cannot price it from different subsets. It matches the
+/// default `max_attest_delay_secs` (1 h): an honest Nostracle has attested by then. After it, a
+/// `k`-of-`n` subset is enough, for a quorum with a Nostracle that is down.
+pub const SLOT_GRACE_SECS: u64 = 3_600;
 /// When only 2 oracle attestations are available at a slot, they must agree within 1%.
 pub const TWO_ORACLE_MAX_SPREAD: f64 = 0.01;
 /// Draft 5, P5: the counterparty may replace a slot that nobody settled once this long has
@@ -342,16 +344,36 @@ pub fn may_replace_exit_lock(
     signed: bool,
     now: u64,
 ) -> bool {
+    may_move_slot(
+        existing.target_slot_epoch,
+        &existing.requester_pubkey_hex,
+        requester,
+        slot_interval_secs,
+        threshold,
+        slot_state,
+        signed,
+        now,
+    )
+}
+
+/// `may_replace_exit_lock` for a lock on `slot` taken by `holder`: its own or a peer's.
+#[allow(clippy::too_many_arguments)]
+pub fn may_move_slot(
+    slot: u64,
+    holder: &str,
+    requester: &str,
+    slot_interval_secs: u64,
+    threshold: u8,
+    slot_state: SlotState,
+    signed: bool,
+    now: u64,
+) -> bool {
     if signed || slot_interval_secs == 0 {
         return false;
     }
     let k = usize::from(threshold);
-    let slot = existing.target_slot_epoch;
     let unpriceable = slot_state.prices.is_some_and(|n| n < k);
-    if !requester
-        .trim()
-        .eq_ignore_ascii_case(&existing.requester_pubkey_hex)
-    {
+    if !requester.trim().eq_ignore_ascii_case(holder.trim()) {
         let sub_quorum = slot_state.locks.is_some_and(|n| n < k);
         return (unpriceable || sub_quorum)
             && now
@@ -368,39 +390,62 @@ pub fn next_slot(now: u64, slot_interval_secs: u64) -> u64 {
     now.saturating_add(MIN_SLOT_LEAD_SECS).div_ceil(step) * step
 }
 
+/// A peer's lock of this coin on a slot, as its `kind: 8882` record says, with what this
+/// Nostracle knows about that slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSlot {
+    pub slot: u64,
+    /// The party whose request the peer locked.
+    pub requester: String,
+    pub state: SlotState,
+}
+
 /// Draft 5, P2 (gap A): a Nostracle locks only the next slot, so a requester cannot hold two
-/// slots at once and pick the better price. In the last `SLOT_CLOCK_TOLERANCE_SECS` before the
-/// next slot closes, the slot after it is accepted too, for a requester whose clock runs ahead;
-/// but the earliest slot wins: not when a peer already locked the coin to the next slot.
+/// slots at once and pick the better price.
+/// - In the last `SLOT_CLOCK_TOLERANCE_SECS` before the next slot closes (35 s to 30 s before
+///   it), the slot after it is accepted too, for a requester whose clock runs ahead.
+/// - The earliest slot wins: a peer's lock on an earlier slot counts as this Nostracle's own, so
+///   a later slot is possible only where that lock may give way (P5, `may_move_slot`).
 pub fn check_next_slot(
     target: u64,
     slot_interval_secs: u64,
     now: u64,
-    peer_locked_slots: &[u64],
+    requester: &str,
+    threshold: u8,
+    peer_slots: &[PeerSlot],
 ) -> Result<()> {
     let next = next_slot(now, slot_interval_secs);
-    if target == next {
-        return Ok(());
-    }
     let closing = now
         .saturating_add(MIN_SLOT_LEAD_SECS)
         .saturating_add(SLOT_CLOCK_TOLERANCE_SECS)
-        > next;
+        >= next;
     ensure!(
-        target == next.saturating_add(slot_interval_secs) && closing,
+        target == next || (target == next.saturating_add(slot_interval_secs) && closing),
         "target_slot_epoch {target} is not the next slot {next} (oracle time {now})"
     );
-    ensure!(
-        !peer_locked_slots.contains(&next),
-        "a peer already locked this coin to the next slot {next}; the earliest slot wins"
-    );
+    for peer in peer_slots.iter().filter(|p| p.slot < target) {
+        ensure!(
+            may_move_slot(
+                peer.slot,
+                &peer.requester,
+                requester,
+                slot_interval_secs,
+                threshold,
+                peer.state,
+                false,
+                now,
+            ),
+            "a peer holds this coin on the earlier slot {}; the earliest slot wins",
+            peer.slot
+        );
+    }
     Ok(())
 }
 
 /// Same as `evaluate_and_lock_exit_request`, but a lock on another slot may give way to this one
 /// under the rules of `may_replace_exit_lock`, with `existing_slot` what this Nostracle knows
-/// about the locked slot. `peer_locked_slots`: the slots that quorum peers locked this coin to,
-/// as their `kind: 8882` records say.
+/// about the locked slot. `peer_slots`: the slots that quorum peers locked this coin to, as their
+/// `kind: 8882` records say.
 pub fn evaluate_and_lock_exit_request_with_peer_state(
     oracle_sk: &SecretKey,
     req: &ExitRequest,
@@ -408,7 +453,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     ark_expires_at: Option<u64>,
     storage: &FileStorage,
     existing_slot: SlotState,
-    peer_locked_slots: &[u64],
+    peer_slots: &[PeerSlot],
 ) -> Result<ExitRequestLock> {
     ensure!(
         matches!(req.manifest_version, 6..=8),
@@ -503,7 +548,9 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         req.target_slot_epoch,
         req.slot_interval_secs,
         now,
-        peer_locked_slots,
+        &requester,
+        req.oracle_quorum_threshold,
+        peer_slots,
     )?;
 
     let lock = ExitRequestLock {
@@ -654,12 +701,25 @@ pub fn frozen_slot_key(
     )
 }
 
-/// Draft 5, P1 (gap B): one price per slot, with no choice. The first set of attestations that
-/// prices a slot (at least the threshold, all of them during the grace) is frozen, for every
-/// contract with the same quorum. Later requests get the price of that set, whatever subset they
-/// submit, and an attestation that arrives later does not change it.
+/// The price of a slot for a signature, and the set to freeze once that signature is made.
+#[derive(Debug, Clone)]
+pub struct SlotPrice {
+    pub price: f64,
+    /// `(frozen_slot_key, proofs)` when no set was frozen for the slot yet.
+    pub freeze: Option<(String, Vec<SlotAttestationProof>)>,
+}
+
+/// Draft 5, P1 (gap B): one price per slot, with no choice.
+/// - Until `SLOT_GRACE_SECS` after the slot, only all `n` attestations price it. Their median is
+///   one number, so honest Nostracles agree and nobody picks a subset.
+/// - After that, the set given (the caller's proofs plus those found on the relays) is used.
+/// - The set this Nostracle signs with is frozen for every contract with the same quorum
+///   (`freeze_slot_price`), so later requests get the same price whatever they submit.
+///
+/// Nothing is stored here: the set is frozen only once a signature is made, so failed requests
+/// cannot fill the storage.
 #[allow(clippy::too_many_arguments)]
-pub fn settle_slot_price(
+pub fn slot_price(
     currency: &str,
     slot_epoch: u64,
     oracle_pubkeys_hex: &[String],
@@ -669,36 +729,57 @@ pub fn settle_slot_price(
     own_attested_price: Option<u64>,
     now: u64,
     storage: &FileStorage,
-) -> Result<f64> {
+) -> Result<SlotPrice> {
+    ensure!(
+        now >= slot_epoch,
+        "target slot {slot_epoch} has not matured yet (oracle time {now})"
+    );
     let key = frozen_slot_key(currency, slot_epoch, oracle_pubkeys_hex, threshold);
-    let frozen = match storage.get_frozen_slot(&key) {
-        Some(frozen) => frozen,
-        None => {
-            verify_slot_median_price(
-                currency,
-                slot_epoch,
-                oracle_pubkeys_hex,
-                threshold,
-                proofs,
-                own_pubkey_hex,
-                own_attested_price,
-                now,
-            )?;
-            storage.freeze_slot(&key, proofs.to_vec())?
-        }
-    };
-    // The frozen set passed every check when it was frozen; it stays as it is, so neither the
-    // grace nor this Nostracle's own later attestation reopens it.
-    verify_slot_median_price(
+    if let Some(frozen) = storage.get_frozen_slot(&key) {
+        // The frozen set passed every check when it was frozen; it stays as it is, so neither
+        // the grace nor this Nostracle's own later attestation reopens it.
+        let price = verify_slot_median_price(
+            currency,
+            slot_epoch,
+            oracle_pubkeys_hex,
+            threshold,
+            &frozen,
+            own_pubkey_hex,
+            None,
+            now.max(slot_epoch.saturating_add(SLOT_GRACE_SECS)),
+        )?;
+        return Ok(SlotPrice {
+            price,
+            freeze: None,
+        });
+    }
+    let price = verify_slot_median_price(
         currency,
         slot_epoch,
         oracle_pubkeys_hex,
         threshold,
-        &frozen,
+        proofs,
         own_pubkey_hex,
-        None,
-        now.max(slot_epoch.saturating_add(SLOT_GRACE_SECS)),
-    )
+        own_attested_price,
+        now,
+    )?;
+    Ok(SlotPrice {
+        price,
+        freeze: Some((key, proofs.to_vec())),
+    })
+}
+
+/// Freeze the set of `price` once a signature with it is made. Refused when another set was
+/// frozen in the meantime: then this signature must not be handed out.
+pub fn freeze_slot_price(storage: &FileStorage, price: &SlotPrice) -> Result<()> {
+    if let Some((key, proofs)) = &price.freeze {
+        let frozen = storage.freeze_slot(key, proofs.clone())?;
+        ensure!(
+            frozen == *proofs,
+            "another set of attestations was frozen for this slot; retry"
+        );
+    }
+    Ok(())
 }
 
 /// Public Nostr record (`kind: 8882`, tag `#x: outpoint`) for a Phase-1 exit request lock.
@@ -719,11 +800,15 @@ pub fn exit_request_record(req: &ExitRequest, lock: &ExitRequestLock) -> (String
     (outpoint, content.to_string())
 }
 
-/// The slot of a peer's `kind: 8882` record (`exit_request_record`) for the contract of `req`,
-/// written by `author_hex`. `None` unless it names this coin and this manifest, its requester is
+/// The slot and requester of a peer's `kind: 8882` record (`exit_request_record`) for the
+/// contract of `req`, written by `author_hex`. `None` unless it names this coin and this manifest, its requester is
 /// the user or the LP, and it carries that requester's valid signature: a Nostracle cannot invent
 /// a lock to block or move an exit.
-pub fn peer_lock_record_slot(req: &ExitRequest, author_hex: &str, content: &str) -> Option<u64> {
+pub fn peer_lock_record(
+    req: &ExitRequest,
+    author_hex: &str,
+    content: &str,
+) -> Option<(u64, String)> {
     let v: serde_json::Value = serde_json::from_str(content).ok()?;
     let field = |k: &str| {
         v.get(k)
@@ -752,7 +837,7 @@ pub fn peer_lock_record_slot(req: &ExitRequest, author_hex: &str, content: &str)
     Secp256k1::verification_only()
         .verify_schnorr(&sig, &Message::from_digest(digest), &pk)
         .ok()?;
-    Some(slot)
+    Some((slot, requester))
 }
 
 #[cfg(test)]
@@ -1140,14 +1225,14 @@ mod tests {
             "{err:#}"
         );
 
-        // 2. Exact payout succeeds with all 3 slot proofs (even during 60s grace).
+        // 2. Exact payout succeeds with all 3 slot proofs (even during the grace).
         let (exact_req, _) = build_l1_tx(u_sats, l_sats, 0, 0x33);
         let res =
             evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &storage)
                 .unwrap();
         assert_eq!(res.live_spot_price, 60_000.0);
 
-        // 3. After 60s grace, 2-of-3 proofs (p1 + p2 -> mean 60,050 EUR) work and counterparty (LP 0x44) can also finish!
+        // 3. After the grace (1 h), 2-of-3 proofs (p1 + p2 -> mean 60,050 EUR) work and counterparty (LP 0x44) can also finish!
         let mut r2 = dreq.clone();
         r2.slot_attestations = vec![p1.clone(), p2.clone()];
         let (u2, l2, _) = crate::dispute::compute_dispute_payouts(&r2, 60_050.0).unwrap();
@@ -1162,7 +1247,14 @@ mod tests {
             method: "sign_dispute".into(),
             params: lp_finish.clone(),
         };
-        let reply = dispute_rpc_reply_locked(&sk(0x21), &rpc, 0.0, 0, slot + 65, &storage2);
+        let reply = dispute_rpc_reply_locked(
+            &sk(0x21),
+            &rpc,
+            0.0,
+            0,
+            slot + SLOT_GRACE_SECS + 5,
+            &storage2,
+        );
         assert!(
             reply.ok,
             "LP should be able to finish short-locked exit after grace: {:?}",
@@ -1491,7 +1583,7 @@ mod tests {
                 .unwrap();
         assert_eq!(res1.user_payout_sats, u_sats);
 
-        // Positive 2: Round-2 fallback leaf signing after 60s grace using leaf 1 (User + 0x21 + 0x23) with same payouts!
+        // Positive 2: Round-2 fallback leaf signing with the frozen slot set, using leaf 1 (User + 0x21 + 0x23) with same payouts!
         let mut fallback = build_l1_v7_tx(1, 0x33, [0x21, 0x23], 500, u_sats, l_sats);
         fallback.slot_attestations = vec![p1.clone(), p3.clone()];
         let res2 =
@@ -1678,7 +1770,12 @@ mod tests {
         // Clock tolerance: 33 s before S, S + 600 is accepted for a requester whose clock runs
         // ahead, but not once a peer locked the coin to S.
         let late = slot - MIN_SLOT_LEAD_SECS - 3;
-        let lock_next = |st: &FileStorage, peers: &[u64]| {
+        let peer_on = |slot: u64, prices: Option<usize>| PeerSlot {
+            slot,
+            requester: xhex(0x33),
+            state: SlotState::prices(prices),
+        };
+        let lock_next = |st: &FileStorage, peers: &[PeerSlot]| {
             evaluate_and_lock_exit_request_with_peer_state(
                 &sk(0x22),
                 &req_next,
@@ -1689,21 +1786,61 @@ mod tests {
                 peers,
             )
         };
-        let err = lock_next(&n2, &[slot]).unwrap_err();
+        let err = lock_next(&n2, &[peer_on(slot, None)]).unwrap_err();
         assert!(
             format!("{err:#}").contains("the earliest slot wins"),
             "{err:#}"
         );
         assert_eq!(lock_next(&n3, &[]).unwrap().target_slot_epoch, slot + 600);
-        // S itself stays open until its lead drops below 30 s.
-        assert!(check_next_slot(slot, 600, late, &[]).is_ok());
-        assert!(check_next_slot(slot, 600, slot - MIN_SLOT_LEAD_SECS + 1, &[]).is_err());
+        // S itself stays open until its lead drops below 30 s; the tolerance starts 35 s before.
+        let who = xhex(0x33);
+        assert!(check_next_slot(slot, 600, late, &who, 2, &[]).is_ok());
+        assert!(check_next_slot(slot, 600, slot - MIN_SLOT_LEAD_SECS + 1, &who, 2, &[]).is_err());
+        assert!(check_next_slot(slot + 600, 600, slot - 35, &who, 2, &[]).is_ok());
+        assert!(check_next_slot(slot + 600, 600, slot - 36, &who, 2, &[]).is_err());
+
+        // Once S is near or past, S + 600 is the next slot. A requester that locked a peer on S
+        // cannot take it after seeing the price of S: the peer's lock counts as an own lock.
+        let req_s2 = |t: u64| {
+            make_v6_exit_request("short", "USD", 0x33, opened, ends_at, next_slot(t, 600)).0
+        };
+        let n4 = FileStorage::open(dir.join("n4.json")).unwrap();
+        let after_s = slot + 5;
+        let err = evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x22),
+            &req_s2(after_s),
+            after_s,
+            None,
+            &n4,
+            SlotState::default(),
+            &[peer_on(slot, Some(3))],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the earliest slot wins"),
+            "{err:#}"
+        );
+        // Only where its own lock could move (P5): a slot that can never be priced, after 2 h.
+        let later = slot + REQUESTER_REPLACE_AFTER_SECS;
+        let lock_later = |prices: Option<usize>| {
+            evaluate_and_lock_exit_request_with_peer_state(
+                &sk(0x22),
+                &req_s2(later),
+                later,
+                None,
+                &n4,
+                SlotState::default(),
+                &[peer_on(slot, prices)],
+            )
+        };
+        assert!(lock_later(Some(2)).is_err());
+        assert!(lock_later(Some(1)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// GAP B, closed by draft 5 P1. After the 60 s grace a caller still chooses which attestations
-    /// it submits, but the first set that prices a slot is frozen. With prices 60,000 / 60,100 /
-    /// 59,900, N1 gives one price for the slot, whatever subset comes later.
+    /// GAP B, closed by draft 5 P1. After the grace a caller still chooses which attestations it
+    /// submits, but the first set N1 signs with is frozen. With prices 60,000 / 60,100 / 59,900,
+    /// N1 gives one price for the slot, whatever subset comes later.
     #[tokio::test]
     async fn gap_b_one_price_per_slot() {
         let dir = std::env::temp_dir().join(format!("nostracle-gap-b-{}", std::process::id()));
@@ -1716,8 +1853,9 @@ mod tests {
         let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
         opks.sort();
         let after_grace = slot + SLOT_GRACE_SECS + 1;
-        let price = |proofs: &[SlotAttestationProof], t: u64| {
-            settle_slot_price(
+        // pricing, then freezing as a signature does
+        let sign_at = |st: &FileStorage, proofs: &[SlotAttestationProof], t: u64| {
+            let sp = slot_price(
                 "EUR",
                 slot,
                 &opks,
@@ -1726,9 +1864,42 @@ mod tests {
                 &xhex(0x21),
                 Some(60_000),
                 t,
-                &n1,
-            )
+                st,
+            )?;
+            freeze_slot_price(st, &sp)?;
+            anyhow::Ok(sp.price)
         };
+        let price = |proofs: &[SlotAttestationProof], t: u64| sign_at(&n1, proofs, t);
+        // Pricing alone stores nothing.
+        let sp = slot_price(
+            "EUR",
+            slot,
+            &opks,
+            2,
+            &[p1.clone(), p2.clone()],
+            &xhex(0x21),
+            Some(60_000),
+            after_grace,
+            &n1,
+        )
+        .unwrap();
+        assert!(sp.freeze.is_some());
+        assert!(n1
+            .get_frozen_slot(&frozen_slot_key("EUR", slot, &opks, 2))
+            .is_none());
+        // Not before the slot, also not once it is frozen.
+        assert!(slot_price(
+            "EUR",
+            slot,
+            &opks,
+            2,
+            &[p1.clone(), p2.clone()],
+            &xhex(0x21),
+            Some(60_000),
+            slot - 10,
+            &n1
+        )
+        .is_err());
         // A subset that omits this Nostracle's own price is refused, and freezes nothing.
         assert!(price(&[p2.clone(), p3.clone()], after_grace).is_err());
         // The first valid set freezes the slot ...
@@ -1756,22 +1927,12 @@ mod tests {
             frozen_slot_key("EUR", slot, &opks, 2),
             frozen_slot_key("USD", slot, &opks, 2)
         );
-        // During the grace the first set must hold all three, so that set is frozen.
+        assert!(price(&[p1.clone(), p2.clone()], slot + 1).is_ok());
+        // During the grace (1 h) the first set must hold all three, so honest Nostracles agree.
         let n1b = FileStorage::open(dir.join("n1b.json")).unwrap();
-        let early = |proofs: &[SlotAttestationProof], t: u64| {
-            settle_slot_price(
-                "EUR",
-                slot,
-                &opks,
-                2,
-                proofs,
-                &xhex(0x21),
-                Some(60_000),
-                t,
-                &n1b,
-            )
-        };
+        let early = |proofs: &[SlotAttestationProof], t: u64| sign_at(&n1b, proofs, t);
         assert!(early(&[p1.clone(), p2.clone()], slot + 10).is_err());
+        assert!(early(&[p1.clone(), p2.clone()], slot + SLOT_GRACE_SECS - 1).is_err());
         assert_eq!(
             early(&[p1.clone(), p2.clone(), p3], slot + 10).unwrap(),
             60_000.0
@@ -1793,26 +1954,20 @@ mod tests {
         let lock = evaluate_and_lock_exit_request(&sk(0x21), &req, now_lock, None, &st).unwrap();
         let (_, content) = exit_request_record(&req, &lock);
         assert_eq!(
-            peer_lock_record_slot(&req, &xhex(0x21), &content),
-            Some(slot)
+            peer_lock_record(&req, &xhex(0x21), &content),
+            Some((slot, xhex(0x44)))
         );
 
         // Another author, another contract, or a record without the requester's signature.
-        assert_eq!(peer_lock_record_slot(&req, &xhex(0x22), &content), None);
+        assert_eq!(peer_lock_record(&req, &xhex(0x22), &content), None);
         let (other, _) = make_v6_exit_request("short", "EUR", 0x44, opened, ends_at, slot);
-        assert_eq!(peer_lock_record_slot(&other, &xhex(0x21), &content), None);
+        assert_eq!(peer_lock_record(&other, &xhex(0x21), &content), None);
         let mut v: serde_json::Value = serde_json::from_str(&content).unwrap();
         v["target_slot_epoch"] = serde_json::json!(slot + 600);
-        assert_eq!(
-            peer_lock_record_slot(&req, &xhex(0x21), &v.to_string()),
-            None
-        );
+        assert_eq!(peer_lock_record(&req, &xhex(0x21), &v.to_string()), None);
         let mut v: serde_json::Value = serde_json::from_str(&content).unwrap();
         v["requester_pubkey_hex"] = serde_json::json!(xhex(0x21));
-        assert_eq!(
-            peer_lock_record_slot(&req, &xhex(0x21), &v.to_string()),
-            None
-        );
+        assert_eq!(peer_lock_record(&req, &xhex(0x21), &v.to_string()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

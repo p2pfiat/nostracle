@@ -87,7 +87,7 @@ struct State {
     #[serde(default)]
     exit_locks: BTreeMap<String, ExitRequestLock>,
     /// Draft 5, P1: the set of slot attestations frozen for a slot and quorum, see
-    /// `blind::settle_slot_price`.
+    /// `blind::freeze_slot_price`.
     #[serde(default)]
     frozen_slots: BTreeMap<String, Vec<SlotAttestationProof>>,
 }

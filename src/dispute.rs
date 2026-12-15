@@ -1603,6 +1603,7 @@ pub fn evaluate_and_sign_dispute_locked(
     //    from the quorum's published kind:88/89 attestations rather than live spot.
     let mut forcing_override: Option<String> = None;
     let mut near_expiry_override: Option<bool> = None;
+    let mut slot_to_freeze: Option<crate::blind::SlotPrice> = None;
     let effective_price = if req.manifest_version >= 6 {
         let own = oracle_xonly(oracle_sk);
         if req.manifest_version >= 7 {
@@ -1616,6 +1617,11 @@ pub fn evaluate_and_sign_dispute_locked(
                 req.manifest_version, req.vtxo_outpoint
             )
         })?;
+        ensure!(
+            lock.manifest_hash_hex == hex::encode(compute_manifest_hash_v6_fields(req)),
+            "the dispute is for another contract than the Phase-1 exit lock of {}",
+            req.vtxo_outpoint
+        );
         forcing_override = Some(lock.requester_pubkey_hex.clone());
         near_expiry_override = Some(lock.near_ark_expiry);
         ensure!(
@@ -1636,7 +1642,7 @@ pub fn evaluate_and_sign_dispute_locked(
             .find(|e| e.event_id == ev_id)
             .and_then(|e| e.attestation())
             .and_then(|att| crate::social::decode_attested_price(&att).ok());
-        crate::blind::settle_slot_price(
+        let sp = crate::blind::slot_price(
             &req.currency,
             lock.target_slot_epoch,
             &req.oracle_pubkeys_hex,
@@ -1646,7 +1652,9 @@ pub fn evaluate_and_sign_dispute_locked(
             own_attested,
             now,
             storage,
-        )?
+        )?;
+        slot_to_freeze = Some(sp.clone());
+        sp.price
     } else {
         live_spot_price
     };
@@ -1660,6 +1668,10 @@ pub fn evaluate_and_sign_dispute_locked(
         forcing_override.as_deref(),
         near_expiry_override,
     )?;
+    // P1: the set this signature uses is frozen for the slot, before the lock is stored.
+    if let Some(sp) = &slot_to_freeze {
+        crate::blind::freeze_slot_price(storage, sp)?;
+    }
     // A first signature that already releases the checkpoint is stored as stage 1 until the
     // release is published (`note_checkpoint_released`).
     let mut to_store = resp.clone();
