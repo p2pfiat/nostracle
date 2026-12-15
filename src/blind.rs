@@ -44,6 +44,12 @@ pub const MAX_SLOT_LEAD_BUFFER_SECS: u64 = 60;
 pub const SLOT_GRACE_SECS: u64 = 60;
 /// When only 2 oracle attestations are available at a slot, they must agree within 1%.
 pub const TWO_ORACLE_MAX_SPREAD: f64 = 0.01;
+/// Draft 5, P5: the counterparty may replace a slot that nobody settled once this long has
+/// passed after the end of the slot (`target_slot_epoch + slot_interval_secs`).
+pub const SLOT_FENCE_SECS: u64 = 60;
+/// Draft 5, P5: the requester may replace its own slot only when it can never be priced, and only
+/// this long after the slot, so it cannot take a second look at the price (gap C).
+pub const REQUESTER_REPLACE_AFTER_SECS: u64 = 3_600;
 /// Long side may force an early exit if Arkade batch expiry is within 24 hours.
 pub const ARK_EXPIRY_GRACE_SECS: u64 = 86_400;
 
@@ -293,25 +299,52 @@ pub fn evaluate_and_lock_exit_request(
         ark_expires_at,
         storage,
         None,
-        false,
     )
 }
 
-/// Same as `evaluate_and_lock_exit_request`, additionally allowing the counterparty to replace an
-/// expired, abandoned sub-quorum lock (`< k` peer oracles locked it and no Phase-2 signature was
-/// ever issued) when `existing_lock_quorum_reached == Some(false)`.
-///
-/// `existing_slot_unpriced`: this Nostracle never published a price for the existing lock's slot,
-/// so no exit can ever settle there with it. Once a slot interval has passed, either party may then
-/// lock a new slot (no Phase-2 signature exists for the coin), whatever the peers did.
+/// Whether a lock on `existing` may give way to a new slot (draft 5, P5). Never once this
+/// Nostracle signed a payout for the coin.
+/// - The counterparty: once the slot is over plus `SLOT_FENCE_SECS`. The requester had a whole
+///   slot interval to finish it.
+/// - The requester itself: only when the slot can never be priced (`existing_slot_prices`, the
+///   number of quorum attestations known for it, is below the threshold) and only
+///   `REQUESTER_REPLACE_AFTER_SECS` after it.
+pub fn may_replace_exit_lock(
+    existing: &ExitRequestLock,
+    requester: &str,
+    slot_interval_secs: u64,
+    threshold: u8,
+    existing_slot_prices: Option<usize>,
+    signed: bool,
+    now: u64,
+) -> bool {
+    if signed || slot_interval_secs == 0 {
+        return false;
+    }
+    let slot = existing.target_slot_epoch;
+    if !requester
+        .trim()
+        .eq_ignore_ascii_case(&existing.requester_pubkey_hex)
+    {
+        return now
+            >= slot
+                .saturating_add(slot_interval_secs)
+                .saturating_add(SLOT_FENCE_SECS);
+    }
+    existing_slot_prices.is_some_and(|n| n < usize::from(threshold))
+        && now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
+}
+
+/// Same as `evaluate_and_lock_exit_request`, but a lock on another slot may give way to this one
+/// under the rules of `may_replace_exit_lock`. `existing_slot_prices` is the number of quorum
+/// attestations this Nostracle knows for the locked slot (`None`: unknown).
 pub fn evaluate_and_lock_exit_request_with_peer_state(
     oracle_sk: &SecretKey,
     req: &ExitRequest,
     now: u64,
     ark_expires_at: Option<u64>,
     storage: &FileStorage,
-    existing_lock_quorum_reached: Option<bool>,
-    existing_slot_unpriced: bool,
+    existing_slot_prices: Option<usize>,
 ) -> Result<ExitRequestLock> {
     ensure!(
         matches!(req.manifest_version, 6..=8),
@@ -369,8 +402,6 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         .context("exit_request_sig verification failed")?;
 
     // Check existing lock first so idempotent retries succeed even once `target_slot_epoch` passes.
-    // A counterparty may replace the lock ONLY when an expired lock was never joined by a k-quorum
-    // (`existing_lock_quorum_reached == Some(false)`) and no Phase-2 DisputeLock exists.
     let mut replacing_abandoned = false;
     if let Some(existing) = storage.get_exit_lock(&req.vtxo_outpoint) {
         if existing.target_slot_epoch == req.target_slot_epoch
@@ -378,16 +409,15 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         {
             return Ok(existing);
         }
-        let slot_over = storage.get_dispute_lock(&req.vtxo_outpoint).is_none()
-            && req.slot_interval_secs > 0
-            && now
-                >= existing
-                    .target_slot_epoch
-                    .saturating_add(req.slot_interval_secs);
-        let can_replace = slot_over
-            && ((existing_lock_quorum_reached == Some(false)
-                && requester != existing.requester_pubkey_hex)
-                || existing_slot_unpriced);
+        let can_replace = may_replace_exit_lock(
+            &existing,
+            &requester,
+            req.slot_interval_secs,
+            req.oracle_quorum_threshold,
+            existing_slot_prices,
+            storage.get_dispute_lock(&req.vtxo_outpoint).is_some(),
+            now,
+        );
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -1001,94 +1031,72 @@ mod tests {
         over_cap.early_exit_fee_bps = 101;
         assert!(verify_v6_manifest_fields(&over_cap, None).is_err());
 
-        // 5. Abandoned sub-quorum lock can be replaced by counterparty after expiry, never by requester or if quorum reached.
-        let (short_lock_req, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot);
-        let storage3 = FileStorage::open(dir.join("events3.json")).unwrap();
-        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage3)
-            .unwrap();
-        let replace_now = ends_at; // expired old lock & LP allowed
-        let new_slot = ((replace_now / 600) + 1) * 600;
-        let (lp_replace, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, new_slot);
-        let (short_replace, _) =
-            make_v6_exit_request("short", "USD", 0x33, opened, ends_at, new_slot);
-        // Same requester cannot replace own lock even when sub-quorum
-        assert!(evaluate_and_lock_exit_request_with_peer_state(
-            &sk(0x21),
-            &short_replace,
-            replace_now,
-            None,
-            &storage3,
-            Some(false),
-            false,
-        )
-        .is_err());
-        // Counterparty cannot replace if quorum already reached
-        assert!(evaluate_and_lock_exit_request_with_peer_state(
-            &sk(0x21),
-            &lp_replace,
-            replace_now,
-            None,
-            &storage3,
-            Some(true),
-            false,
-        )
-        .is_err());
-        // Counterparty CAN replace when confirmed sub-quorum after old slot expiry
-        let replaced = evaluate_and_lock_exit_request_with_peer_state(
-            &sk(0x21),
-            &lp_replace,
-            replace_now,
-            None,
-            &storage3,
-            Some(false),
-            false,
-        )
-        .unwrap();
-        assert_eq!(replaced.target_slot_epoch, new_slot);
+        // 5. Draft 5, P5: who may replace a lock on a slot5 that nobody settled.
+        // After the term, so the LP (the long side) may request an exit too.
+        let lock_now = ends_at;
+        let slot5 = ((lock_now / 600) + 1) * 600;
+        let (short_lock_req, _) =
+            make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot5);
+        let fence = slot5 + 600 + SLOT_FENCE_SECS;
+        let lock_at = |name: &str| {
+            let st = FileStorage::open(dir.join(name)).unwrap();
+            evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, lock_now, None, &st)
+                .unwrap();
+            st
+        };
+        let next_slot = |t: u64| ((t / 600) + 1) * 600;
+        let relock = |party: u8, t: u64, st: &FileStorage, prices: Option<usize>| {
+            let (r, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next_slot(t));
+            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, prices)
+        };
+
+        // The counterparty: only after the slot5, its interval and the fence, whatever the prices.
+        let storage3 = lock_at("events3.json");
+        assert!(relock(0x44, fence - 1, &storage3, Some(3)).is_err());
+        let replaced = relock(0x44, fence, &storage3, Some(3)).unwrap();
+        assert_eq!(replaced.target_slot_epoch, next_slot(fence));
         assert_eq!(replaced.requester_pubkey_hex, xhex(0x44));
 
-        // A full-quorum lock on a slot this Nostracle never priced: nobody can settle it, so
-        // the requester itself may lock a new slot once a slot interval has passed.
-        let storage4 = FileStorage::open(dir.join("events4.json")).unwrap();
-        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage4)
-            .unwrap();
-        assert!(evaluate_and_lock_exit_request_with_peer_state(
-            &sk(0x21),
-            &short_replace,
-            replace_now,
-            None,
+        // The requester: never for a slot5 that can be priced ...
+        let storage4 = lock_at("events4.json");
+        assert!(relock(0x33, slot5 + 7_200, &storage4, Some(2)).is_err());
+        assert!(relock(0x33, slot5 + 7_200, &storage4, None).is_err());
+        // ... and for one that cannot, only an hour after it.
+        assert!(relock(
+            0x33,
+            slot5 + REQUESTER_REPLACE_AFTER_SECS - 1,
             &storage4,
-            Some(true),
-            false,
+            Some(1)
         )
         .is_err());
-        let relocked = evaluate_and_lock_exit_request_with_peer_state(
-            &sk(0x21),
-            &short_replace,
-            replace_now,
-            None,
+        let relocked = relock(
+            0x33,
+            slot5 + REQUESTER_REPLACE_AFTER_SECS,
             &storage4,
-            Some(true),
-            true,
+            Some(1),
         )
         .unwrap();
-        assert_eq!(relocked.target_slot_epoch, new_slot);
         assert_eq!(relocked.requester_pubkey_hex, xhex(0x33));
-        // ... but not before a slot interval has passed since the old slot
-        let storage5 = FileStorage::open(dir.join("events5.json")).unwrap();
-        evaluate_and_lock_exit_request(&sk(0x21), &short_lock_req, now_p1, None, &storage5)
-            .unwrap();
-        let (early, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot + 600);
-        assert!(evaluate_and_lock_exit_request_with_peer_state(
-            &sk(0x21),
-            &early,
-            slot + 100,
-            None,
-            &storage5,
-            Some(true),
+
+        // Nobody, once this Nostracle signed a payout for the coin.
+        assert!(may_replace_exit_lock(
+            &replaced,
+            &xhex(0x33),
+            600,
+            2,
+            Some(0),
+            false,
+            slot5 + 9_000
+        ));
+        assert!(!may_replace_exit_lock(
+            &replaced,
+            &xhex(0x33),
+            600,
+            2,
+            Some(0),
             true,
-        )
-        .is_err());
+            slot5 + 9_000
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1510,24 +1518,25 @@ mod tests {
         assert_eq!(with_n3, 59_950.0);
     }
 
-    /// KNOWN GAP C. A slot can stay locked for ever. The LP locks S at N1 and N2 (k = 2 locks).
-    /// N2 misses S, and the malicious N3 withholds its attestation, so only N1's price exists.
-    /// - N1 cannot sign: after the grace it needs k = 2 attestations.
-    /// - N1 refuses every new slot: `oracle.rs` reports `existing_quorum_reached = Some(true)`
-    ///   (two locks), and `existing_unpriced = false` because N1 itself priced S.
-    ///
-    /// Only the refund is left.
+    /// GAP C, closed by draft 5 P5. The LP locks S at N1 and N2 (k = 2 locks). N2 misses S, and
+    /// the malicious N3 withholds its attestation, so only N1's price exists and N1 cannot sign.
+    /// The slot no longer stays locked for ever:
+    /// - the user (counterparty) moves N1 to a new slot once S, its interval and the fence passed;
+    /// - the LP (requester) may do so only one hour after S, and only because S cannot be priced.
     #[tokio::test]
-    async fn known_gap_c_a_slot_with_one_price_stays_locked() {
+    async fn gap_c_a_slot_with_one_price_gives_way() {
         let dir = std::env::temp_dir().join(format!("nostracle-gap-c-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
         let opened = 1_795_000_000u64;
         let ends_at = opened + 86_400;
         let now_lock = ends_at + 100;
         let slot = ((now_lock / 600) + 1) * 600;
         let (lp_req, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot);
-        evaluate_and_lock_exit_request(&sk(0x21), &lp_req, now_lock, None, &n1).unwrap();
+        let locked = |name: &str| {
+            let st = FileStorage::open(dir.join(name)).unwrap();
+            evaluate_and_lock_exit_request(&sk(0x21), &lp_req, now_lock, None, &st).unwrap();
+            st
+        };
 
         // N1 cannot price S with only its own attestation.
         let mut opks = vec![xhex(0x21), xhex(0x22), xhex(0x23)];
@@ -1546,47 +1555,50 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("need at least 2"), "{err:#}");
 
-        // Neither party can move N1 to a new slot.
-        let later = slot + 3_600;
-        let next = ((later / 600) + 1) * 600;
-        for party in [0x44u8, 0x33] {
-            let (again, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next);
-            let err = evaluate_and_lock_exit_request_with_peer_state(
-                &sk(0x21),
-                &again,
-                later,
-                None,
-                &n1,
-                Some(true),
-                false,
-            )
-            .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("already locked to exit slot"),
-                "{err:#}"
-            );
-        }
+        let relock = |party: u8, t: u64, st: &FileStorage| {
+            let next = ((t / 600) + 1) * 600;
+            let (r, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next);
+            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, Some(1))
+        };
+        // The user, at once after the fence.
+        let n1 = locked("n1.json");
+        let fence = slot + 600 + SLOT_FENCE_SECS;
+        assert!(relock(0x33, fence - 1, &n1).is_err());
+        assert_eq!(
+            relock(0x33, fence, &n1).unwrap().requester_pubkey_hex,
+            xhex(0x33)
+        );
+        // The LP, only after an hour.
+        let n1b = locked("n1b.json");
+        let err = relock(0x44, fence, &n1b).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("already locked to exit slot"),
+            "{err:#}"
+        );
+        let hour = slot + REQUESTER_REPLACE_AFTER_SECS;
+        assert_eq!(
+            relock(0x44, hour, &n1b).unwrap().requester_pubkey_hex,
+            xhex(0x44)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// KNOWN GAP D. An Ark stage-1 signature blocks every L1 exit of the same coin. Stage 1
-    /// stores a dispute lock with the arkTx id and no miner fee (`offchain.rs`, `sign_ark_stage`).
-    /// If stage 2 never happens and the coin goes onchain, the L1 payout has another txid, and
-    /// the Nostracle refuses it. This test puts such a lock in place directly; it does not run a
-    /// real Ark stage 1.
+    /// GAP D, closed by draft 5 P8. An Ark stage-1 signature stores a dispute lock with the arkTx
+    /// id (`offchain.rs`, `sign_ark_stage`). If stage 2 never happens and the coin goes onchain,
+    /// the L1 payout of the same slot now replaces that lock, at the price frozen in it. A lock
+    /// whose checkpoint was released still blocks. The test puts such locks in place directly; it
+    /// does not run a real Ark stage 1, nor the chain check of `oracle.rs`.
     #[tokio::test]
-    async fn known_gap_d_ark_stage_one_lock_blocks_the_l1_exit() {
+    async fn gap_d_ark_stage_one_lock_gives_way_to_the_l1_exit() {
         let dir = std::env::temp_dir().join(format!("nostracle-gap-d-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scratch = FileStorage::open(dir.join("scratch.json")).unwrap();
-        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
         let opened = 1_795_100_400u64;
         let ends_at = opened + 86_400;
         let now_p1 = opened + 43_200 - 300;
         let slot = ((now_p1 / 600) + 1) * 600;
         let (exit_req, leaves) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
         evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &scratch).unwrap();
-        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &n1).unwrap();
 
         let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
         let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
@@ -1640,13 +1652,49 @@ mod tests {
             evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &scratch).unwrap();
 
         // At N1, an Ark stage-1 lock for the same coin exists first, with the arkTx id.
-        let mut ark_lock = l1_res.clone();
-        ark_lock.txid_hex = "ab".repeat(32);
-        ark_lock.sighash_hex = "cd".repeat(32);
-        n1.record_dispute_lock(&exit_req.vtxo_outpoint, ark_lock)
-            .unwrap();
+        let ark_lock = |price: f64, ck: &str| {
+            let mut l = l1_res.clone();
+            l.txid_hex = "ab".repeat(32);
+            l.sighash_hex = "cd".repeat(32);
+            l.ark_signature_hex = "ef".repeat(64);
+            l.ck_signature_hex = ck.to_string();
+            l.live_spot_price = price;
+            l
+        };
+        let at_n = |name: &str, lock: crate::dispute::DisputeResponse| {
+            let st = FileStorage::open(dir.join(name)).unwrap();
+            evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &st).unwrap();
+            st.record_dispute_lock(&exit_req.vtxo_outpoint, lock)
+                .unwrap();
+            st
+        };
+
+        // Stage 1 only: the L1 payout replaces the lock, at the same price.
+        let n1 = at_n("n1-stage1.json", ark_lock(60_000.0, ""));
+        assert!(crate::dispute::is_first_signature(&sk(0x21), &r, slot + 10, &n1).unwrap());
+        let res = evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &n1).unwrap();
+        assert_eq!(res.txid_hex, l1_res.txid_hex);
+        assert_eq!(
+            n1.get_dispute_lock(&exit_req.vtxo_outpoint)
+                .unwrap()
+                .txid_hex,
+            l1_res.txid_hex
+        );
+        // From then on the coin is bound to that L1 payout.
+        assert!(!crate::dispute::is_first_signature(&sk(0x21), &r, slot + 10, &n1).unwrap());
+
+        // The price stays the one frozen in the Ark lock.
+        let other_price = at_n("n1-price.json", ark_lock(61_000.0, ""));
+        assert!(
+            evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &other_price)
+                .is_err()
+        );
+
+        // Checkpoint released: the Ark payout can complete, so the lock holds.
+        let n1_ck = at_n("n1-ck.json", ark_lock(60_000.0, &"12".repeat(64)));
+        assert!(!crate::dispute::is_first_signature(&sk(0x21), &r, slot + 10, &n1_ck).unwrap());
         let err =
-            evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &n1).unwrap_err();
+            evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &n1_ck).unwrap_err();
         assert!(
             format!("{err:#}").contains("already signed for dispute tx"),
             "{err:#}"

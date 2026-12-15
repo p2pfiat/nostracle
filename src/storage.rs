@@ -213,6 +213,20 @@ impl FileStorage {
         Ok(resp)
     }
 
+    /// Overwrite the dispute lock of `vtxo_outpoint`: only when an Ark stage-1 lock moves on, to
+    /// its checkpoint stage or to the L1 payout of the same slot (`dispute::is_ark_stage_one`).
+    pub fn replace_dispute_lock(
+        &self,
+        vtxo_outpoint: &str,
+        resp: DisputeResponse,
+    ) -> Result<DisputeResponse> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        st.dispute_locks.insert(key, resp.clone());
+        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(resp)
+    }
+
     /// Look up any Phase-1 Blind Oracle exit lock for `vtxo_outpoint`.
     pub fn get_exit_lock(&self, vtxo_outpoint: &str) -> Option<ExitRequestLock> {
         let key = vtxo_outpoint.trim().to_lowercase();

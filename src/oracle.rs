@@ -1162,42 +1162,26 @@ impl Service {
         } else {
             let view = blind::manifest_view(&rpc.params);
             let existing = self.oracle.storage.get_exit_lock(&rpc.params.vtxo_outpoint);
-            let existing_quorum_reached = match existing.as_ref() {
+            // Draft 5, P5: how many quorum prices exist for the slot this coin is locked to.
+            // Below the threshold the slot can never be priced and may give way to a new one.
+            let existing_slot_prices = match existing.as_ref() {
                 Some(ex)
                     if ex.target_slot_epoch != rpc.params.target_slot_epoch
-                        && !rpc
-                            .params
-                            .requester_pubkey_hex
-                            .trim()
-                            .eq_ignore_ascii_case(&ex.requester_pubkey_hex)
                         && rpc.params.slot_interval_secs > 0
                         && now()
                             >= ex
                                 .target_slot_epoch
                                 .saturating_add(rpc.params.slot_interval_secs) =>
                 {
-                    self.count_peer_exit_locks(client, &rpc.params, ex.target_slot_epoch)
-                        .await
-                        .map(|n| n >= usize::from(rpc.params.oracle_quorum_threshold))
+                    self.count_slot_prices(
+                        client,
+                        &cur_code,
+                        ex.target_slot_epoch,
+                        &rpc.params.oracle_pubkeys_hex,
+                    )
+                    .await
                 }
                 _ => None,
-            };
-            // A lock on a slot this Nostracle never priced can never settle with it.
-            let existing_unpriced = match existing.as_ref() {
-                Some(ex)
-                    if ex.target_slot_epoch != rpc.params.target_slot_epoch
-                        && rpc.params.slot_interval_secs > 0
-                        && now()
-                            >= ex
-                                .target_slot_epoch
-                                .saturating_add(rpc.params.slot_interval_secs) =>
-                {
-                    !self
-                        .slot_price_state(&cur_code, ex.target_slot_epoch)
-                        .await
-                        .1
-                }
-                _ => false,
             };
             let new_slot = existing
                 .as_ref()
@@ -1211,10 +1195,7 @@ impl Service {
                     "this Nostracle publishes no price for slot {}",
                     rpc.params.target_slot_epoch
                 ))
-            } else if existing.is_some()
-                && existing_quorum_reached != Some(false)
-                && !existing_unpriced
-            {
+            } else if !new_slot {
                 Ok(None)
             } else if crate::offchain::is_ark(&view) {
                 self.chain.check_ark_expiry(&view).await
@@ -1228,8 +1209,7 @@ impl Service {
                     now(),
                     ark_exp,
                     &self.oracle.storage,
-                    existing_quorum_reached,
-                    existing_unpriced,
+                    existing_slot_prices,
                 ) {
                     Ok(lock) => blind::ExitRequestRpcResponse {
                         msg_type: "p2pfiat-rpc-res".into(),
@@ -1265,60 +1245,31 @@ impl Service {
         }
     }
 
-    /// Count how many distinct quorum oracles published a valid `kind: 8882` lock for `locked_slot`.
-    async fn count_peer_exit_locks(
+    /// How many quorum Nostracles priced `slot`: this one if it attested the slot, plus every peer
+    /// whose valid `kind: 89` attestation the relays return. `None` when the relays cannot be read.
+    async fn count_slot_prices(
         &self,
         client: &Client,
-        req: &blind::ExitRequest,
-        locked_slot: u64,
+        currency: &str,
+        slot: u64,
+        oracle_pubkeys_hex: &[String],
     ) -> Option<usize> {
-        let authors: Vec<PublicKey> = req
-            .oracle_pubkeys_hex
-            .iter()
-            .filter_map(|p| PublicKey::from_hex(p.trim()).ok())
-            .collect();
-        if authors.is_empty() {
-            return None;
-        }
-        let outpoint = req.vtxo_outpoint.trim().to_lowercase();
-        let filter = Filter::new()
-            .kind(Kind::Custom(blind::KIND_EXIT_REQUEST))
-            .custom_tag(SingleLetterTag::lowercase(Alphabet::X), outpoint.clone())
-            .authors(authors)
-            .limit(25);
-        let events = client
-            .fetch_events(filter, Duration::from_secs(2))
-            .await
-            .ok()?;
-        let allowed: HashSet<String> = req
-            .oracle_pubkeys_hex
+        let quorum: HashSet<String> = oracle_pubkeys_hex
             .iter()
             .map(|p| p.trim().to_lowercase())
             .collect();
-        let mut confirmed = HashSet::new();
-        for ev in events.into_iter() {
-            if ev.verify().is_err() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.content) {
-                let op = v
-                    .get("vtxo_outpoint")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                let slot = v
-                    .get("target_slot_epoch")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0);
-                let opk = ev.pubkey.to_hex().to_lowercase();
-                if op.trim().eq_ignore_ascii_case(&outpoint)
-                    && slot == locked_slot
-                    && allowed.contains(&opk)
-                {
-                    confirmed.insert(opk);
-                }
-            }
+        let mut priced = self
+            .fetch_slot_attestations(client, currency, slot, &quorum, &HashSet::new())
+            .await?
+            .into_iter()
+            .map(|(opk, _)| opk)
+            .collect::<HashSet<String>>();
+        if self.slot_price_state(currency, slot).await.1 {
+            priced.insert(hex::encode(
+                dispute::oracle_xonly(&self.oracle_sk).serialize(),
+            ));
         }
-        Some(confirmed.len())
+        Some(priced.intersection(&quorum).count())
     }
 
     /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
@@ -1335,7 +1286,6 @@ impl Service {
         let Some(fiat) = Fiat::from_code(req.currency.trim()) else {
             return proofs;
         };
-        let expected_event_id = format!("{}-{}", fiat.pair(), req.target_slot_epoch);
         let mut present: HashSet<String> = HashSet::new();
         for p in &proofs {
             if let Ok(ann_ev) = Event::from_json(&p.announcement_event_json) {
@@ -1344,50 +1294,78 @@ impl Service {
                 }
             }
         }
-        let missing_pks: Vec<PublicKey> = req
+        let quorum: HashSet<String> = req
             .oracle_pubkeys_hex
             .iter()
             .map(|s| s.trim().to_lowercase())
-            .filter(|s| !present.contains(s))
-            .filter_map(|s| PublicKey::from_hex(&s).ok())
+            .collect();
+        if let Some(found) = self
+            .fetch_slot_attestations(
+                client,
+                fiat.code(),
+                req.target_slot_epoch,
+                &quorum,
+                &present,
+            )
+            .await
+        {
+            proofs.extend(found.into_iter().map(|(_, p)| p));
+        }
+        proofs
+    }
+
+    /// Valid `kind: 88` + `kind: 89` pairs for `slot` from the relays, one per oracle of `quorum`
+    /// that is not in `skip`, as `(oracle_pubkey_hex, proof)`. `None` when the relays cannot be read.
+    async fn fetch_slot_attestations(
+        &self,
+        client: &Client,
+        currency: &str,
+        slot: u64,
+        quorum: &HashSet<String>,
+        skip: &HashSet<String>,
+    ) -> Option<Vec<(String, blind::SlotAttestationProof)>> {
+        let fiat = Fiat::from_code(currency.trim())?;
+        let expected_event_id = format!("{}-{}", fiat.pair(), slot);
+        let missing_pks: Vec<PublicKey> = quorum
+            .iter()
+            .filter(|s| !skip.contains(*s))
+            .filter_map(|s| PublicKey::from_hex(s).ok())
             .collect();
         if missing_pks.is_empty() {
-            return proofs;
+            return Some(vec![]);
         }
         let ann_filter = Filter::new()
             .kind(Kind::Custom(nip88::KIND_ANNOUNCEMENT))
             .authors(missing_pks)
             .limit(100);
-        let Ok(ann_events) = client
+        let ann_events = client
             .fetch_events(ann_filter, Duration::from_secs(2))
             .await
-        else {
-            return proofs;
-        };
+            .ok()?;
         let mut matched_anns: HashMap<EventId, (Event, kormir::OracleAnnouncement)> =
             HashMap::new();
         for ev in ann_events.into_iter() {
             if let Ok(ann) = nip88::verify_announcement(&ev) {
                 if ann.oracle_event.event_id == expected_event_id
-                    && ann.oracle_event.event_maturity_epoch as u64 == req.target_slot_epoch
+                    && ann.oracle_event.event_maturity_epoch as u64 == slot
                 {
                     matched_anns.insert(ev.id, (ev, ann));
                 }
             }
         }
         if matched_anns.is_empty() {
-            return proofs;
+            return Some(vec![]);
         }
         let att_filter = Filter::new()
             .kind(Kind::Custom(nip88::KIND_ATTESTATION))
             .events(matched_anns.keys().copied())
             .limit(50);
-        let Ok(att_events) = client
+        let att_events = client
             .fetch_events(att_filter, Duration::from_secs(2))
             .await
-        else {
-            return proofs;
-        };
+            .ok()?;
+        let mut found: Vec<(String, blind::SlotAttestationProof)> = vec![];
+        let mut seen: HashSet<String> = skip.clone();
         for att_ev in att_events.into_iter() {
             for e_tag in nip88::tag_values(&att_ev, "e") {
                 let Some(id_hex) = e_tag.first() else {
@@ -1400,19 +1378,22 @@ impl Service {
                     continue;
                 };
                 let opk = hex::encode(ann.oracle_public_key.serialize()).to_lowercase();
-                if present.contains(&opk) {
+                if !quorum.contains(&opk) || seen.contains(&opk) {
                     continue;
                 }
                 if nip88::verify_attestation(&att_ev, ann_ev, ann).is_ok() {
-                    present.insert(opk);
-                    proofs.push(blind::SlotAttestationProof {
-                        announcement_event_json: ann_ev.as_json(),
-                        attestation_event_json: att_ev.as_json(),
-                    });
+                    seen.insert(opk.clone());
+                    found.push((
+                        opk,
+                        blind::SlotAttestationProof {
+                            announcement_event_json: ann_ev.as_json(),
+                            attestation_event_json: att_ev.as_json(),
+                        },
+                    ));
                 }
             }
         }
-        proofs
+        Some(found)
     }
 
     /// Make a Phase-1 exit request lock public on Nostr (`kind: 8882`, `#x: outpoint`).
