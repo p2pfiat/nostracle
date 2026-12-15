@@ -1199,11 +1199,14 @@ impl Service {
                 .storage
                 .get_dispute_lock(&rpc.params.vtxo_outpoint)
                 .is_none();
-            let lock_wanted = existing
-                .as_ref()
-                .is_none_or(|ex| ex.target_slot_epoch != rpc.params.target_slot_epoch)
-                && rpc.params.slot_interval_secs > 0
-                && unsigned;
+            // a lock on another slot, or on this slot for the other party
+            let new_slot = existing.as_ref().is_none_or(|ex| {
+                ex.target_slot_epoch != rpc.params.target_slot_epoch
+                    || !ex
+                        .requester_pubkey_hex
+                        .eq_ignore_ascii_case(rpc.params.requester_pubkey_hex.trim())
+            });
+            let lock_wanted = new_slot && rpc.params.slot_interval_secs > 0 && unsigned;
             // The peers' locks on this coin (draft 5, P2 and P5); read only for a new or moved
             // lock. `None`: unknown.
             let peer_locks = if lock_wanted {
@@ -1222,6 +1225,16 @@ impl Service {
                     rpc.params.lock_records.push(p.record_json.clone());
                 }
             }
+            let own_hex = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
+            let cert_join = blind::cert_peers(
+                &view,
+                rpc.params.target_slot_epoch,
+                &rpc.params.requester_pubkey_hex,
+                &own_hex,
+                &rpc.params.lock_records,
+            )
+            .len()
+                >= blind::cert_size(rpc.params.oracle_quorum_threshold);
             let mut existing_slot = blind::SlotState::default();
             if let Some(ex) = existing.as_ref().filter(|_| lock_wanted) {
                 existing_slot = self
@@ -1273,31 +1286,32 @@ impl Service {
                     state,
                 });
             }
-            let new_slot = existing
-                .as_ref()
-                .is_none_or(|ex| ex.target_slot_epoch != rpc.params.target_slot_epoch);
             let announced = self
                 .slot_price_state(&cur_code, rpc.params.target_slot_epoch)
                 .await
                 .0;
-            let coin_res = if new_slot && !announced {
+            // A Nostracle that was down when the slot was announced still joins it with a
+            // `Cert_2`: it prices the slot from its peers' attestations after the grace.
+            let coin_res = if new_slot && !announced && !cert_join {
                 Err(anyhow!(
                     "this Nostracle publishes no price for slot {}",
                     rpc.params.target_slot_epoch
                 ))
             } else if existing.as_ref().is_some_and(|ex| {
                 !new_slot
-                    || !blind::may_replace_exit_lock(
-                        ex,
-                        &rpc.params.requester_pubkey_hex,
-                        rpc.params.slot_interval_secs,
-                        rpc.params.oracle_quorum_threshold,
-                        existing_slot,
-                        !unsigned,
-                        t,
-                    )
+                    || !cert_join
+                        && !blind::may_replace_exit_lock(
+                            ex,
+                            &rpc.params.requester_pubkey_hex,
+                            rpc.params.slot_interval_secs,
+                            rpc.params.oracle_quorum_threshold,
+                            existing_slot,
+                            !unsigned,
+                            t,
+                        )
             }) {
-                // a retry of the same slot, or a move that will be refused: no chain lookups
+                // a retry of the same slot, or a move that will be refused: no chain lookups. A
+                // `Cert_2` join looks the coin up, so its Ark expiry matches its peers'.
                 Ok(None)
             } else if crate::offchain::is_ark(&view) {
                 self.chain.check_ark_expiry(&view).await
@@ -1388,7 +1402,12 @@ impl Service {
                     continue;
                 }
                 if let Some((slot, requester)) = blind::lock_record_of(req, &opk, &ev.content) {
-                    if !found.iter().any(|p| p.oracle == opk && p.slot == slot) {
+                    // one record per (peer, slot, requester): a record for the other party
+                    // must not hide this one
+                    if !found
+                        .iter()
+                        .any(|p| p.oracle == opk && p.slot == slot && p.requester == requester)
+                    {
                         found.push(PeerLock {
                             oracle: opk.clone(),
                             slot,
@@ -1444,14 +1463,7 @@ impl Service {
         let requester_may = t >= slot.saturating_add(blind::REQUESTER_REPLACE_AFTER_SECS);
         if (fence_over && counterparty) || requester_may {
             // a lock that fewer than the threshold took can never be signed by a quorum
-            state.locks = peer_locks.map(|locks| {
-                let peers: HashSet<&str> = locks
-                    .iter()
-                    .filter(|p| p.slot == slot)
-                    .map(|p| p.oracle.as_str())
-                    .collect();
-                peers.len() + usize::from(own)
-            });
+            state.locks = peer_locks.map(|locks| locks_on_slot(locks, slot, holder, own));
         }
         state
     }
@@ -1490,8 +1502,6 @@ impl Service {
         Some(priced.intersection(&quorum).count())
     }
 
-    /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
-    /// submitted fewer than `n` proofs (prevents selective omission after grace period).
     /// Add the peers' `kind: 8882` records for the request's slot that the relays hold, when the
     /// request does not carry a `Cert_2` itself (draft 5, P3). The dispute checks them.
     async fn supplement_lock_records(&self, client: &Client, req: &mut dispute::DisputeRequest) {
@@ -1525,6 +1535,8 @@ impl Service {
         }
     }
 
+    /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
+    /// submitted fewer than `n` proofs (prevents selective omission after grace period).
     async fn supplement_slot_attestations(
         &self,
         client: &Client,
@@ -1845,6 +1857,18 @@ pub fn status(cfg: &Config) -> Result<Status> {
     Ok(s)
 }
 
+/// How many quorum Nostracles locked the coin to `slot` for `holder`: the peers in `locks` plus
+/// this one if `own`. Locks for the other party do not count: a `Cert_2` needs one requester, so
+/// they cannot make a slot signable (draft 5, P3 and P5).
+fn locks_on_slot(locks: &[PeerLock], slot: u64, holder: &str, own: bool) -> usize {
+    let peers: HashSet<&str> = locks
+        .iter()
+        .filter(|p| p.slot == slot && p.requester.eq_ignore_ascii_case(holder.trim()))
+        .map(|p| p.oracle.as_str())
+        .collect();
+    peers.len() + usize::from(own)
+}
+
 /// A peer's lock on a coin, from its `kind: 8882` record (`blind::lock_record_of`).
 #[derive(Debug, Clone)]
 struct PeerLock {
@@ -1957,6 +1981,27 @@ pub async fn fetch_slot_attestations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_locks_count_per_requester() {
+        let lock = |oracle: &str, slot: u64, requester: &str| PeerLock {
+            oracle: oracle.into(),
+            slot,
+            requester: requester.into(),
+            record_json: String::new(),
+        };
+        let locks = vec![
+            lock("n3", 600, "lp"),
+            lock("n3", 600, "LP"),
+            lock("n2", 600, "user"),
+            lock("n2", 1_200, "user"),
+        ];
+        // N3's lock for the LP does not lift the user's slot to a quorum (Antigravity, PR 39).
+        assert_eq!(locks_on_slot(&locks, 600, "user", true), 2);
+        assert_eq!(locks_on_slot(&locks, 600, "user", false), 1);
+        assert_eq!(locks_on_slot(&locks, 600, "lp", false), 1);
+        assert_eq!(locks_on_slot(&locks, 1_800, "user", true), 1);
+    }
 
     #[test]
     fn only_recent_misses_count_against_health() {

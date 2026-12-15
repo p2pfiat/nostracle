@@ -554,14 +554,20 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     // Check existing lock first so idempotent retries succeed even once `target_slot_epoch` passes.
     let mut replacing_abandoned = false;
     if let Some(existing) = storage.get_exit_lock(&req.vtxo_outpoint) {
-        if existing.target_slot_epoch == req.target_slot_epoch
-            && existing.manifest_hash_hex == hex::encode(manifest_hash)
-        {
+        let same_slot = existing.target_slot_epoch == req.target_slot_epoch
+            && existing.manifest_hash_hex == hex::encode(manifest_hash);
+        let same_requester = existing
+            .requester_pubkey_hex
+            .eq_ignore_ascii_case(&requester);
+        // A retry, or the other party asking for the same slot: the lock stands as it is, unless
+        // a `Cert_2` shows that the slot belongs to the other requester.
+        if same_slot && (same_requester || !joining) {
             return Ok(existing);
         }
         let signed = storage.get_dispute_lock(&req.vtxo_outpoint).is_some();
-        // A lock on a later slot gives way to an earlier slot with a `Cert_2`: the earliest slot
-        // wins (P2), and this Nostracle has signed nothing for the later one.
+        // With a `Cert_2`, a lock on a later slot, or on the same slot for the other requester,
+        // gives way: the earliest slot wins (P2), a quorum holds the certified one, and this
+        // Nostracle has signed nothing for its own.
         let can_replace =
             may_replace_exit_lock(
                 &existing,
@@ -571,7 +577,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
                 existing_slot,
                 signed,
                 now,
-            ) || (joining && !signed && existing.target_slot_epoch > req.target_slot_epoch);
+            ) || (joining && !signed && existing.target_slot_epoch >= req.target_slot_epoch);
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -2505,6 +2511,29 @@ mod tests {
         assert!(
             format!("{err:#}").contains("after the next slot"),
             "{err:#}"
+        );
+
+        // Same slot, other requester (Antigravity, PR 39): N2 locked S2 for the LP, N1 and N3
+        // locked S2 for the user. Without a `Cert_2` the user's request gets the LP's lock as it
+        // is; with one, N2's lock moves to the user, so N2 can sign the certified slot.
+        let n2d = FileStorage::open(dir.join("n2d.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2d).unwrap();
+        let (user_s2, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot_s2);
+        let kept = evaluate_and_lock_exit_request(&sk(0x22), &user_s2, now_lp, None, &n2d).unwrap();
+        assert_eq!(kept.requester_pubkey_hex, xhex(0x44));
+        let mut user_s2_join = user_s2.clone();
+        user_s2_join.lock_records = vec![
+            test_lock_record(&user_s2, 0x21),
+            test_lock_record(&user_s2, 0x23),
+        ];
+        let moved =
+            evaluate_and_lock_exit_request(&sk(0x22), &user_s2_join, now_lp, None, &n2d).unwrap();
+        assert_eq!(moved.target_slot_epoch, slot_s2);
+        assert_eq!(moved.requester_pubkey_hex, xhex(0x33));
+        // the LP's retry now gets the user's lock, never its own back
+        assert_eq!(
+            evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp + 60, None, &n2d).unwrap(),
+            moved
         );
 
         // An own lock on an earlier slot does not give way to a later one with a `Cert_2`: the
