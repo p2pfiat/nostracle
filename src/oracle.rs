@@ -1190,48 +1190,71 @@ impl Service {
             refuse(format!("unsupported currency {cur_code}"))
         } else {
             let view = blind::manifest_view(&rpc.params);
+            // one oracle time for the whole request, so lookups cannot move it
+            let t = now();
             let existing = self.oracle.storage.get_exit_lock(&rpc.params.vtxo_outpoint);
-            // Draft 5, P5: how many quorum prices exist for the slot this coin is locked to.
-            // Below the threshold the slot can never be priced and may give way to a new one.
-            // Counted only once no Nostracle may still attest it, and never once this
-            // Nostracle signed a payout for the coin (no lookups for a request that must fail).
-            let attest_closed = |slot: u64| {
-                now()
-                    >= slot
-                        .saturating_add(self.cfg.max_attest_delay_secs)
-                        .saturating_add(blind::SLOT_FENCE_SECS)
-            };
             let unsigned = self
                 .oracle
                 .storage
                 .get_dispute_lock(&rpc.params.vtxo_outpoint)
                 .is_none();
-            let moving = |ex: &blind::ExitRequestLock| {
-                ex.target_slot_epoch != rpc.params.target_slot_epoch
-                    && rpc.params.slot_interval_secs > 0
-                    && unsigned
+            let lock_wanted = existing
+                .as_ref()
+                .is_none_or(|ex| ex.target_slot_epoch != rpc.params.target_slot_epoch)
+                && rpc.params.slot_interval_secs > 0
+                && unsigned;
+            // The peers' locks on this coin (draft 5, P2 and P5); read only for a new or moved
+            // lock. `None`: unknown.
+            let peer_locks = if lock_wanted {
+                self.peer_exit_locks(client, &rpc.params).await
+            } else {
+                Some(vec![])
             };
             let mut existing_slot = blind::SlotState::default();
-            if let Some(ex) = existing.as_ref().filter(|ex| moving(ex)) {
-                let slot = ex.target_slot_epoch;
-                if attest_closed(slot) {
-                    existing_slot.prices = self
-                        .count_slot_prices(client, &cur_code, slot, &rpc.params.oracle_pubkeys_hex)
-                        .await;
+            if let Some(ex) = existing.as_ref().filter(|_| lock_wanted) {
+                existing_slot = self
+                    .slot_state(
+                        client,
+                        &rpc.params,
+                        ex.target_slot_epoch,
+                        &ex.requester_pubkey_hex,
+                        true,
+                        peer_locks.as_deref(),
+                        t,
+                    )
+                    .await;
+            }
+            // A peer's lock on an earlier slot counts as this Nostracle's own.
+            let mut peer_slots: Vec<blind::PeerSlot> = vec![];
+            for (_, slot, holder) in peer_locks.iter().flatten() {
+                let own = existing.as_ref().is_some_and(|ex| {
+                    ex.target_slot_epoch == *slot
+                        && ex.requester_pubkey_hex.eq_ignore_ascii_case(holder)
+                });
+                if *slot >= rpc.params.target_slot_epoch
+                    || own
+                    || peer_slots
+                        .iter()
+                        .any(|p| p.slot == *slot && p.requester.eq_ignore_ascii_case(holder))
+                {
+                    continue;
                 }
-                // a lock that fewer than the threshold took can never be signed by a quorum
-                let fence_over = now()
-                    >= slot
-                        .saturating_add(rpc.params.slot_interval_secs)
-                        .saturating_add(blind::SLOT_FENCE_SECS);
-                let counterparty = !rpc
-                    .params
-                    .requester_pubkey_hex
-                    .trim()
-                    .eq_ignore_ascii_case(&ex.requester_pubkey_hex);
-                if fence_over && counterparty {
-                    existing_slot.locks = self.count_slot_locks(client, &rpc.params, slot).await;
-                }
+                let state = self
+                    .slot_state(
+                        client,
+                        &rpc.params,
+                        *slot,
+                        holder,
+                        false,
+                        peer_locks.as_deref(),
+                        t,
+                    )
+                    .await;
+                peer_slots.push(blind::PeerSlot {
+                    slot: *slot,
+                    requester: holder.clone(),
+                    state,
+                });
             }
             let new_slot = existing
                 .as_ref()
@@ -1254,7 +1277,7 @@ impl Service {
                         rpc.params.oracle_quorum_threshold,
                         existing_slot,
                         !unsigned,
-                        now(),
+                        t,
                     )
             }) {
                 // a retry of the same slot, or a move that will be refused: no chain lookups
@@ -1268,10 +1291,11 @@ impl Service {
                 Ok(ark_exp) => match blind::evaluate_and_lock_exit_request_with_peer_state(
                     &self.oracle_sk,
                     &rpc.params,
-                    now(),
+                    t,
                     ark_exp,
                     &self.oracle.storage,
                     existing_slot,
+                    &peer_slots,
                 ) {
                     Ok(lock) => blind::ExitRequestRpcResponse {
                         msg_type: "p2pfiat-rpc-res".into(),
@@ -1307,28 +1331,27 @@ impl Service {
         }
     }
 
-    /// How many quorum Nostracles locked this coin to `slot`: this one, plus every peer whose
-    /// valid `kind: 8882` record names the coin and the slot. Read per author, so one peer's
-    /// records cannot push another's out of a limit. `None` when too few relays are connected or
-    /// a read fails: then nothing proves the lock is below the threshold.
-    async fn count_slot_locks(
+    /// The `(peer, slot, requester)` locks that quorum peers took on this coin, from their
+    /// `kind: 8882` records that a party signed (`blind::peer_lock_record`). Read per author, so
+    /// one peer's records cannot push another's out of a limit. `None` when too few relays are
+    /// connected or a read fails.
+    async fn peer_exit_locks(
         &self,
         client: &Client,
         req: &blind::ExitRequest,
-        slot: u64,
-    ) -> Option<usize> {
+    ) -> Option<Vec<(String, u64, String)>> {
         if !enough_relays(client, self.cfg.min_working_relays).await {
             return None;
         }
         let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
         let outpoint = req.vtxo_outpoint.trim().to_lowercase();
-        let mut locked: HashSet<String> = [own.clone()].into_iter().collect();
         let peers: HashSet<String> = req
             .oracle_pubkeys_hex
             .iter()
             .map(|p| p.trim().to_lowercase())
             .filter(|p| *p != own)
             .collect();
+        let mut found: Vec<(String, u64, String)> = vec![];
         for opk in peers {
             let Ok(author) = PublicKey::from_hex(&opk) else {
                 continue;
@@ -1342,15 +1365,73 @@ impl Service {
                 .fetch_events(filter, Duration::from_secs(2))
                 .await
                 .ok()?;
-            let took_it = events.into_iter().any(|ev| {
-                ev.verify().is_ok()
-                    && blind::peer_lock_record_slot(req, &opk, &ev.content) == Some(slot)
-            });
-            if took_it {
-                locked.insert(opk);
+            for ev in events.into_iter() {
+                // a relay may return events of another author
+                if ev.pubkey != author || ev.verify().is_err() {
+                    continue;
+                }
+                if let Some((slot, requester)) = blind::peer_lock_record(req, &opk, &ev.content) {
+                    if !found.iter().any(|(o, s, _)| *o == opk && *s == slot) {
+                        found.push((opk.clone(), slot, requester));
+                    }
+                }
             }
         }
-        Some(locked.len())
+        Some(found)
+    }
+
+    /// What this Nostracle knows about `slot`, locked by `holder`, for `blind::may_move_slot`.
+    /// Lookups only where the rule can use them: prices once no Nostracle may still attest the
+    /// slot; locks once the slot and its fence are over for the counterparty, and 2 hours after
+    /// the slot for the requester. `own`: this
+    /// Nostracle holds the lock itself.
+    #[allow(clippy::too_many_arguments)]
+    async fn slot_state(
+        &self,
+        client: &Client,
+        req: &blind::ExitRequest,
+        slot: u64,
+        holder: &str,
+        own: bool,
+        peer_locks: Option<&[(String, u64, String)]>,
+        t: u64,
+    ) -> blind::SlotState {
+        let mut state = blind::SlotState::default();
+        let attest_closed = t
+            >= slot
+                .saturating_add(self.cfg.max_attest_delay_secs)
+                .saturating_add(blind::SLOT_FENCE_SECS);
+        if attest_closed {
+            state.prices = self
+                .count_slot_prices(
+                    client,
+                    &req.currency.to_uppercase(),
+                    slot,
+                    &req.oracle_pubkeys_hex,
+                )
+                .await;
+        }
+        let fence_over = t
+            >= slot
+                .saturating_add(req.slot_interval_secs)
+                .saturating_add(blind::SLOT_FENCE_SECS);
+        let counterparty = !req
+            .requester_pubkey_hex
+            .trim()
+            .eq_ignore_ascii_case(holder.trim());
+        let requester_may = t >= slot.saturating_add(blind::REQUESTER_REPLACE_AFTER_SECS);
+        if (fence_over && counterparty) || requester_may {
+            // a lock that fewer than the threshold took can never be signed by a quorum
+            state.locks = peer_locks.map(|locks| {
+                let peers: HashSet<&str> = locks
+                    .iter()
+                    .filter(|(_, s, _)| *s == slot)
+                    .map(|(o, _, _)| o.as_str())
+                    .collect();
+                peers.len() + usize::from(own)
+            });
+        }
+        state
     }
 
     /// How many quorum Nostracles priced `slot`: this one if it attested the slot, plus every peer
