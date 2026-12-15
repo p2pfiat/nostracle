@@ -329,14 +329,16 @@ pub struct SlotState {
     /// A peer showed a signature for the slot backed by a `Cert_2` (`peer_signed_slot`): the
     /// slot is finished at its price and never gives way (draft 5, P5).
     pub signed: bool,
+    /// The slot is committed (part C: a peer's `sign-intent`, or a round that decided to keep
+    /// it): it never gives way either.
+    pub committed: bool,
 }
 
 impl SlotState {
     pub fn prices(prices: Option<usize>) -> Self {
         Self {
             prices,
-            locks: None,
-            signed: false,
+            ..Self::default()
         }
     }
 }
@@ -386,7 +388,7 @@ pub fn may_move_slot(
     signed: bool,
     now: u64,
 ) -> bool {
-    if signed || slot_state.signed || slot_interval_secs == 0 {
+    if signed || slot_state.signed || slot_state.committed || slot_interval_secs == 0 {
         return false;
     }
     let k = usize::from(threshold);
@@ -983,6 +985,10 @@ pub fn cert_size(threshold: u8) -> usize {
 /// `records` (Nostr event JSON) lock this coin to `slot` for `requester`. A record counts only
 /// with a valid Nostr signature by its Nostracle and the requester's signature on the exit
 /// request (`lock_record_of`); anything else is skipped.
+///
+/// Part C, 3.5: every valid record counts, however old. A slot is retired only by a fence, never
+/// by a later record of the same peer (its `locked_at` is chosen by that peer): otherwise a
+/// malicious peer could erase its part of a `Cert_2` after an honest Nostracle signed with it.
 pub fn cert_peers(
     req: &DisputeRequest,
     slot: u64,
@@ -990,10 +996,10 @@ pub fn cert_peers(
     own_hex: &str,
     records: &[String],
 ) -> BTreeSet<String> {
-    let requester = requester.trim().to_lowercase();
-    latest_locks(req, own_hex, records)
+    let lock = (slot, requester.trim().to_lowercase());
+    lock_holders(req, own_hex, records)
         .into_iter()
-        .filter(|(_, locks)| locks.contains(&(slot, requester.clone())))
+        .filter(|(_, locks)| locks.contains(&lock))
         .map(|(author, _)| author)
         .collect()
 }
@@ -1006,12 +1012,9 @@ pub fn record_locked_at(content: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Draft 5, P5: per quorum Nostracle other than `own_hex`, the (slot, requester) of its latest
-/// valid `kind: 8882` records in `records` (those with its highest `locked_at`). An earlier record
-/// is stale: a later one for another slot or requester shows that the peer moved off. The same
-/// rule counts locks for a move (`oracle::locks_on_slot`), so a `Cert_2` and a lock count never
-/// disagree about one slot.
-pub fn latest_locks(
+/// Per quorum Nostracle other than `own_hex`, the (slot, requester) of all its valid
+/// `kind: 8882` records in `records`.
+pub fn lock_holders(
     req: &DisputeRequest,
     own_hex: &str,
     records: &[String],
@@ -1022,7 +1025,7 @@ pub fn latest_locks(
         .map(|p| p.trim().to_lowercase())
         .collect();
     let own = own_hex.trim().to_lowercase();
-    let mut by_peer: BTreeMap<String, (u64, BTreeSet<(u64, String)>)> = BTreeMap::new();
+    let mut by_peer: BTreeMap<String, BTreeSet<(u64, String)>> = BTreeMap::new();
     for json in records {
         let Ok(ev) = Event::from_json(json) else {
             continue;
@@ -1034,19 +1037,11 @@ pub fn latest_locks(
         if author == own || !quorum.contains(&author) {
             continue;
         }
-        let Some(lock) = lock_record_of(req, &author, &ev.content) else {
-            continue;
-        };
-        let at = record_locked_at(&ev.content);
-        let entry = by_peer.entry(author).or_insert((at, BTreeSet::new()));
-        if at > entry.0 {
-            *entry = (at, BTreeSet::new());
-        }
-        if at == entry.0 {
-            entry.1.insert(lock);
+        if let Some(lock) = lock_record_of(req, &author, &ev.content) {
+            by_peer.entry(author).or_default().insert(lock);
         }
     }
-    by_peer.into_iter().map(|(a, (_, l))| (a, l)).collect()
+    by_peer
 }
 
 /// Draft 5, P5: whether `content`, a `kind: 8881` record by quorum peer `author_hex`, shows that
@@ -1055,13 +1050,7 @@ pub fn latest_locks(
 /// lock for the user or the LP, and the slot attestations it carries price the slot. Such a slot
 /// is finished at its price (P4), so it never gives way. A malicious peer cannot fake this for
 /// a slot that fewer than the threshold priced or locked.
-pub fn peer_signed_slot(
-    req: &DisputeRequest,
-    author_hex: &str,
-    content: &str,
-    slot: u64,
-    relay_records: &[String],
-) -> bool {
+pub fn peer_signed_slot(req: &DisputeRequest, author_hex: &str, content: &str, slot: u64) -> bool {
     let author = author_hex.trim().to_lowercase();
     let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
         return false;
@@ -1091,14 +1080,13 @@ pub fn peer_signed_slot(
     }
     // The signer's own record must be there, so either party can take the `Cert_2` from this
     // record and finish the slot at its price (P4): a slot that never gives way can always be
-    // finished. The relays' records join in, so a stale record in it does not count (Antigravity's
-    // review of PR 40).
-    let mut records: Vec<String> = v
+    // finished. The record is judged on the lock records it carries only (part C, 3.5): a later
+    // record of a peer must not take back a `Cert_2` that a signature already used.
+    let records: Vec<String> = v
         .get("lock_records")
         .and_then(|x| serde_json::from_value(x.clone()).ok())
         .unwrap_or_default();
-    records.extend(relay_records.iter().cloned());
-    let latest = latest_locks(req, "", &records);
+    let latest = lock_holders(req, "", &records);
     let need = cert_size(req.oracle_quorum_threshold);
     let certified = [&req.user_pubkey_hex, &req.lp_pubkey_hex].iter().any(|r| {
         let lock = (slot, r.trim().to_lowercase());
@@ -1582,37 +1570,35 @@ mod tests {
             .lock_records
             .push(test_lock_record(&exit_req, 0x21));
         let (_, record) = crate::dispute::signature_record(&signed_req, &res);
-        let signed = |rec: &str, author: u8, at: u64, relay: &[String]| {
-            peer_signed_slot(&exact_req, &xhex(author), rec, at, relay)
-        };
-        assert!(signed(&record, 0x21, slot, &[]));
-        assert!(!signed(&record, 0x22, slot, &[]));
-        assert!(!signed(&record, 0x21, slot + 600, &[]));
+        let signed =
+            |rec: &str, author: u8, at: u64| peer_signed_slot(&exact_req, &xhex(author), rec, at);
+        assert!(signed(&record, 0x21, slot));
+        assert!(!signed(&record, 0x22, slot));
+        assert!(!signed(&record, 0x21, slot + 600));
         let mut fake = res.clone();
         fake.signature_hex = res.signature_hex.replacen(&res.signature_hex[..2], "00", 1);
         let (_, fake_record) = crate::dispute::signature_record(&signed_req, &fake);
-        assert!(!signed(&fake_record, 0x21, slot, &[]));
+        assert!(!signed(&fake_record, 0x21, slot));
         // without the signer's own lock record (Antigravity's review of PR 40: a malicious
         // Nostracle could otherwise freeze any slot that one honest Nostracle locked)
         let (_, no_own) = crate::dispute::signature_record(&exact_req, &res);
-        assert!(!signed(&no_own, 0x21, slot, &[]));
+        assert!(!signed(&no_own, 0x21, slot));
         // only its own record: no `Cert_2`
         let mut own_only = signed_req.clone();
         own_only.lock_records = vec![test_lock_record(&exit_req, 0x21)];
         let (_, own_only_record) = crate::dispute::signature_record(&own_only, &res);
-        assert!(!signed(&own_only_record, 0x21, slot, &[]));
-        // the peer's record is stale: the relays hold its later record for another slot
+        assert!(!signed(&own_only_record, 0x21, slot));
+        // Part C, 3.5: a later record of the peer for another slot does not take back the
+        // `Cert_2` the signature used; only the record itself is judged.
         let (moved_on, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot + 600);
-        assert!(!signed(
-            &record,
-            0x21,
-            slot,
-            &[test_lock_record(&moved_on, 0x22)]
-        ));
+        let mut later = signed_req.clone();
+        later.lock_records.push(test_lock_record(&moved_on, 0x22));
+        let (_, later_record) = crate::dispute::signature_record(&later, &res);
+        assert!(signed(&later_record, 0x21, slot));
         let mut one_price = signed_req.clone();
         one_price.slot_attestations = vec![p1.clone()];
         let (_, one_price_record) = crate::dispute::signature_record(&one_price, &res);
-        assert!(!signed(&one_price_record, 0x21, slot, &[]));
+        assert!(!signed(&one_price_record, 0x21, slot));
 
         // A fenced slot is never signed, even if a lock named it.
         let fenced = FileStorage::open(dir.join("events-fenced.json")).unwrap();
@@ -1738,16 +1724,19 @@ mod tests {
             prices: Some(2),
             locks: Some(1),
             signed: false,
+            committed: false,
         };
         let full_quorum = SlotState {
             prices: Some(2),
             locks: Some(2),
             signed: false,
+            committed: false,
         };
         let unknown = SlotState {
             prices: Some(2),
             locks: None,
             signed: false,
+            committed: false,
         };
         assert!(relock_state(0x44, fence + 9_000, &storage6, full_quorum).is_err());
         assert!(relock_state(0x44, fence + 9_000, &storage6, unknown).is_err());
@@ -1759,6 +1748,12 @@ mod tests {
             ..sub_quorum
         };
         assert!(relock_state(0x44, fence + 9_000, &storage6, signed_by_peer).is_err());
+        // Part C: neither does a committed slot.
+        let committed = SlotState {
+            committed: true,
+            ..sub_quorum
+        };
+        assert!(relock_state(0x44, fence + 9_000, &storage6, committed).is_err());
         let moved = relock_state(0x44, fence, &storage6, sub_quorum).unwrap();
         assert_eq!(moved.requester_pubkey_hex, xhex(0x44));
 
@@ -1768,6 +1763,7 @@ mod tests {
             prices: Some(3),
             locks: Some(1),
             signed: false,
+            committed: false,
         };
         assert!(relock_state(
             0x33,
@@ -2281,6 +2277,7 @@ mod tests {
                         prices: Some(3),
                         locks,
                         signed: false,
+                        committed: false,
                     },
                 }],
             )
@@ -2819,6 +2816,7 @@ mod tests {
             prices: Some(3),
             locks: Some(1),
             signed: false,
+            committed: false,
         };
         let moved = evaluate_and_lock_exit_request_with_peer_state(
             &sk(0x21),
@@ -2870,25 +2868,54 @@ mod tests {
             );
         }
 
-        // A Nostracle that never saw S (no fence) does not count N1's old record for S either:
-        // N1's later record for S2 shows that it moved off. N3 alone is no `Cert_2`.
+        // Part C, 3.5: N1's old record for S still counts in a `Cert_2`, even next to its later
+        // record for S2; only a fence retires a slot. A Nostracle that never saw the fence learns
+        // of it from its peers directly (B0, B3), not from `locked_at`.
         let own = xhex(0x22);
         let view = manifest_view(&req_s);
-        let stale = vec![
+        let old_and_new = vec![
             test_lock_record(&req_s, 0x21),
             test_lock_record(&req_s, 0x23),
             test_lock_record(&req_s2, 0x21),
         ];
-        let peers = cert_peers(&view, slot_s, &xhex(0x33), &own, &stale);
-        assert_eq!(peers.into_iter().collect::<Vec<_>>(), vec![xhex(0x23)]);
-        let mut stale_join = req_s.clone();
-        stale_join.lock_records = stale;
-        let fresh = FileStorage::open(dir.join("n2-fresh.json")).unwrap();
-        assert!(
-            evaluate_and_lock_exit_request(&sk(0x22), &stale_join, later + 60, None, &fresh)
-                .is_err()
+        let peers = cert_peers(&view, slot_s, &xhex(0x33), &own, &old_and_new);
+        assert_eq!(
+            peers.into_iter().collect::<Vec<_>>(),
+            vec![xhex(0x21), xhex(0x23)]
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn committed_and_fenced_slots_exclude_each_other_and_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("nostracle-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("n1.json");
+        let opened = 1_795_000_000u64;
+        let slot = opened + 3 * 86_400;
+        let (req, _) =
+            make_v6_exit_request("short", "USD", 0x33, opened, opened + 30 * 86_400, slot);
+        let out = req.vtxo_outpoint.clone();
+        {
+            let st = FileStorage::open(&path).unwrap();
+            st.commit_slot(&out, slot).unwrap();
+            assert!(st.fence_slot(&out, slot).is_err());
+            st.fence_slot(&out, slot + 600).unwrap();
+            assert!(st.commit_slot(&out, slot + 600).is_err());
+            let mut view = manifest_view(&req);
+            view.lock_records = vec![test_lock_record(&req, 0x21)];
+            st.keep_coin_record(&out, &view, "{\"kind\":8882}").unwrap();
+            st.keep_coin_record(&out, &view, "{\"kind\":8882}").unwrap();
+        }
+        let st = FileStorage::open(&path).unwrap();
+        assert!(st.is_committed(&out, slot));
+        assert!(!st.is_committed(&out, slot + 600));
+        assert!(st.is_fenced(&out, slot + 600));
+        let coin = st.coin_records(&out.to_uppercase()).unwrap();
+        assert_eq!(coin.records.len(), 1);
+        assert!(coin.manifest.lock_records.is_empty());
+        assert_eq!(coin.manifest.vtxo_outpoint, req.vtxo_outpoint);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

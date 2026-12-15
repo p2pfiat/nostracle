@@ -1439,7 +1439,10 @@ impl Service {
         peer_locks: Option<&[PeerLock]>,
         t: u64,
     ) -> blind::SlotState {
-        let mut state = blind::SlotState::default();
+        let mut state = blind::SlotState {
+            committed: self.oracle.storage.is_committed(&req.vtxo_outpoint, slot),
+            ..blind::SlotState::default()
+        };
         let attest_closed = t
             >= slot
                 .saturating_add(self.cfg.max_attest_delay_secs)
@@ -1470,13 +1473,8 @@ impl Service {
         if attest_closed || (fence_over && counterparty) || requester_may {
             // Draft 5, P5: a peer that signed the slot with a `Cert_2` and its prices refuses the
             // fence. Unknown: nothing may move.
-            let relay_records: Vec<String> = peer_locks
-                .unwrap_or_default()
-                .iter()
-                .map(|p| p.record_json.clone())
-                .collect();
             match self
-                .peer_signed_slot(client, &blind::manifest_view(req), slot, &relay_records)
+                .peer_signed_slot(client, &blind::manifest_view(req), slot)
                 .await
             {
                 Some(signed) => state.signed = signed,
@@ -1554,7 +1552,6 @@ impl Service {
         client: &Client,
         req: &dispute::DisputeRequest,
         slot: u64,
-        relay_records: &[String],
     ) -> Option<bool> {
         if !enough_relays(client, self.cfg.min_working_relays).await {
             return None;
@@ -1584,7 +1581,7 @@ impl Service {
             if events.into_iter().any(|ev| {
                 ev.pubkey == author
                     && ev.verify().is_ok()
-                    && blind::peer_signed_slot(req, &opk, &ev.content, slot, relay_records)
+                    && blind::peer_signed_slot(req, &opk, &ev.content, slot)
             }) {
                 return Some(true);
             }
@@ -1679,6 +1676,14 @@ impl Service {
             .sign_with_keys(&self.oracle.nostr_keys());
         match ev {
             Ok(ev) => {
+                // part C: kept per coin, to serve peers directly (`GET /v1/coins`)
+                if let Err(e) = self.oracle.storage.keep_coin_record(
+                    &lock.vtxo_outpoint,
+                    &blind::manifest_view(req),
+                    &ev.as_json(),
+                ) {
+                    log::warn!("keep exit request record: {e}");
+                }
                 if !self.send(client, &ev).await.is_empty() {
                     self.published_exit_reqs.borrow_mut().insert(key);
                 }
@@ -1687,8 +1692,6 @@ impl Service {
         }
     }
 
-    /// Make a dispute signature public, see `dispute::signature_record`. Returns `true` if already
-    /// published or accepted by at least one relay.
     /// This Nostracle's `kind: 8882` record for its lock of `outpoint`, as signed Nostr event JSON.
     fn own_lock_record(&self, outpoint: &str) -> Option<String> {
         let lock = self.oracle.storage.get_exit_lock(outpoint)?;
@@ -1700,6 +1703,8 @@ impl Service {
             .map(|ev| ev.as_json())
     }
 
+    /// Make a dispute signature public, see `dispute::signature_record`. Returns `true` if already
+    /// published or accepted by at least one relay.
     async fn publish_signature(
         &self,
         client: &Client,
@@ -1732,6 +1737,13 @@ impl Service {
             .sign_with_keys(&self.oracle.nostr_keys());
         match ev {
             Ok(ev) => {
+                if let Err(e) =
+                    self.oracle
+                        .storage
+                        .keep_coin_record(&req.vtxo_outpoint, req, &ev.as_json())
+                {
+                    log::warn!("keep dispute signature record: {e}");
+                }
                 if !self.send(client, &ev).await.is_empty() {
                     self.published_sigs.borrow_mut().insert(key);
                     return true;

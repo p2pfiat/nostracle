@@ -11,7 +11,7 @@
 //! events are moved to an append-only archive so the live file stays small.
 
 use crate::blind::{ExitRequestLock, SlotAttestationProof};
-use crate::dispute::DisputeResponse;
+use crate::dispute::{DisputeRequest, DisputeResponse};
 use anyhow::{Context, Result};
 use kormir::error::Error as KError;
 use kormir::storage::{OracleEventData, Storage};
@@ -94,6 +94,23 @@ struct State {
     /// earlier lock give way on. It never locks, joins or signs them again.
     #[serde(default)]
     fences: BTreeMap<String, BTreeSet<u64>>,
+    /// Part C: per `vtxo_outpoint`, the slots that are committed (a peer's `sign-intent`, or a
+    /// round that decided to keep the slot). They never give way.
+    #[serde(default)]
+    committed: BTreeMap<String, BTreeSet<u64>>,
+    /// Part C: per `vtxo_outpoint`, the contract terms and the signed `kind: 8882` / `kind: 8881`
+    /// records this Nostracle published, to serve its peers directly.
+    #[serde(default)]
+    coins: BTreeMap<String, CoinRecords>,
+}
+
+/// What a Nostracle keeps of one coin for its peers (part C).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoinRecords {
+    /// The contract terms, as both parties signed them (without lock records and attestations).
+    pub manifest: DisputeRequest,
+    /// Its own signed records for the coin, as Nostr event JSON.
+    pub records: BTreeSet<String>,
 }
 
 pub struct FileStorage {
@@ -312,6 +329,75 @@ impl FileStorage {
         st.exit_locks.insert(key, lock.clone());
         self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(lock)
+    }
+
+    /// Fence `slot` for `vtxo_outpoint` without a new lock (part C: a round decided to fence it).
+    /// Refused for a committed slot.
+    pub fn fence_slot(&self, vtxo_outpoint: &str, slot: u64) -> Result<()> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        anyhow::ensure!(
+            !st.committed.get(&key).is_some_and(|c| c.contains(&slot)),
+            "slot {slot} of {key} is committed"
+        );
+        if st.fences.entry(key).or_default().insert(slot) {
+            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Mark `slot` of `vtxo_outpoint` committed (part C). Refused for a fenced slot.
+    pub fn commit_slot(&self, vtxo_outpoint: &str, slot: u64) -> Result<()> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        anyhow::ensure!(
+            !st.fences.get(&key).is_some_and(|f| f.contains(&slot)),
+            "slot {slot} of {key} is fenced"
+        );
+        if st.committed.entry(key).or_default().insert(slot) {
+            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `slot` of `vtxo_outpoint` is committed (part C).
+    pub fn is_committed(&self, vtxo_outpoint: &str, slot: u64) -> bool {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state
+            .lock()
+            .unwrap()
+            .committed
+            .get(&key)
+            .is_some_and(|c| c.contains(&slot))
+    }
+
+    /// Keep a signed record this Nostracle published for `vtxo_outpoint`, with the coin's terms
+    /// (part C). The lock records and attestations of `manifest` are not kept with the terms.
+    pub fn keep_coin_record(
+        &self,
+        vtxo_outpoint: &str,
+        manifest: &DisputeRequest,
+        record_json: &str,
+    ) -> Result<()> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        let mut terms = manifest.clone();
+        terms.lock_records.clear();
+        terms.slot_attestations.clear();
+        let coin = st.coins.entry(key).or_insert_with(|| CoinRecords {
+            manifest: terms,
+            records: BTreeSet::new(),
+        });
+        if coin.records.insert(record_json.to_string()) {
+            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(())
+    }
+
+    /// What this Nostracle keeps of `vtxo_outpoint` for its peers (part C).
+    pub fn coin_records(&self, vtxo_outpoint: &str) -> Option<CoinRecords> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state.lock().unwrap().coins.get(&key).cloned()
     }
 
     /// Whether this Nostracle fenced `slot` for `vtxo_outpoint` (draft 5, P5).
