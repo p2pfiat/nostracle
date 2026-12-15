@@ -326,6 +326,9 @@ pub struct SlotState {
     /// Quorum Nostracles that locked the coin to the slot (this one included), from their
     /// `kind: 8882` records, counted once the slot and its fence are over.
     pub locks: Option<usize>,
+    /// A peer showed a signature for the slot backed by a `Cert_2` (`peer_signed_slot`): the
+    /// slot is finished at its price and never gives way (draft 5, P5).
+    pub signed: bool,
 }
 
 impl SlotState {
@@ -333,6 +336,7 @@ impl SlotState {
         Self {
             prices,
             locks: None,
+            signed: false,
         }
     }
 }
@@ -382,7 +386,7 @@ pub fn may_move_slot(
     signed: bool,
     now: u64,
 ) -> bool {
-    if signed || slot_interval_secs == 0 {
+    if signed || slot_state.signed || slot_interval_secs == 0 {
         return false;
     }
     let k = usize::from(threshold);
@@ -558,6 +562,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
 
     // Check existing lock first so idempotent retries succeed even once `target_slot_epoch` passes.
     let mut replacing_abandoned = false;
+    let mut fence: Vec<u64> = vec![];
     if let Some(existing) = storage.get_exit_lock(&req.vtxo_outpoint) {
         let same_slot = existing.target_slot_epoch == req.target_slot_epoch
             && existing.manifest_hash_hex == hex::encode(manifest_hash);
@@ -598,6 +603,9 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             req.target_slot_epoch
         );
         replacing_abandoned = true;
+        if existing.target_slot_epoch != req.target_slot_epoch {
+            fence.push(existing.target_slot_epoch);
+        }
     }
 
     // Slot timing rules for a brand-new (or replacement) exit request.
@@ -606,6 +614,14 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         "target_slot_epoch {} is not aligned to slot_interval_secs {}",
         req.target_slot_epoch,
         req.slot_interval_secs
+    );
+    // Draft 5, P5: a slot this Nostracle moved off, or let a peer's lock give way on, is never
+    // locked again, also not with a `Cert_2`.
+    ensure!(
+        !storage.is_fenced(&req.vtxo_outpoint, req.target_slot_epoch),
+        "slot {} of {} is fenced: this Nostracle moved off it and never signs it",
+        req.target_slot_epoch,
+        req.vtxo_outpoint
     );
     if joining {
         // a `Cert_2` may name a past slot, never one after the next
@@ -647,11 +663,17 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
         near_ark_expiry,
         certified: joining,
     };
-    if replacing_abandoned {
-        storage.replace_exit_lock(&req.vtxo_outpoint, lock)
-    } else {
-        storage.record_exit_lock(&req.vtxo_outpoint, lock)
-    }
+    // The peers' earlier slots passed `check_earliest_slot` only because they may give way: they
+    // are fenced too, so a `Cert_2` built later from their records cannot bring them back.
+    fence.extend(
+        peer_slots
+            .iter()
+            .map(|p| p.slot)
+            .filter(|s| *s < req.target_slot_epoch),
+    );
+    fence.sort_unstable();
+    fence.dedup();
+    storage.fence_and_lock(&req.vtxo_outpoint, lock, replacing_abandoned, &fence)
 }
 
 /// Verify Nostr `kind: 88` + `kind: 89` attestation proofs for `slot_epoch`, enforce anti-omission
@@ -970,7 +992,8 @@ pub fn cert_peers(
         .collect();
     let own = own_hex.trim().to_lowercase();
     let requester = requester.trim().to_lowercase();
-    let mut peers = BTreeSet::new();
+    // per peer: its valid records as (slot, requester, locked_at)
+    let mut by_peer: BTreeMap<String, Vec<(u64, String, u64)>> = BTreeMap::new();
     for json in records {
         let Ok(ev) = Event::from_json(json) else {
             continue;
@@ -982,13 +1005,87 @@ pub fn cert_peers(
         if author == own || !quorum.contains(&author) {
             continue;
         }
-        if lock_record_of(req, &author, &ev.content)
-            .is_some_and(|(s, r)| s == slot && r == requester)
-        {
-            peers.insert(author);
+        if let Some((s, r)) = lock_record_of(req, &author, &ev.content) {
+            let locked_at = serde_json::from_str::<serde_json::Value>(&ev.content)
+                .ok()
+                .and_then(|v| v.get("locked_at").and_then(|x| x.as_u64()))
+                .unwrap_or(0);
+            by_peer.entry(author).or_default().push((s, r, locked_at));
         }
     }
-    peers
+    // Draft 5, P5: a record counts only if it is the peer's latest; a later record for another
+    // slot or requester shows that the peer moved off, and fenced the slot.
+    by_peer
+        .into_iter()
+        .filter(|(_, recs)| {
+            let latest = recs.iter().map(|(_, _, at)| *at).max().unwrap_or(0);
+            recs.iter()
+                .any(|(s, r, at)| *s == slot && *r == requester && *at == latest)
+        })
+        .map(|(author, _)| author)
+        .collect()
+}
+
+/// Draft 5, P5: whether `content`, a `kind: 8881` record by quorum peer `author_hex`, shows that
+/// the peer signed a payout of this coin for `slot` that an honest Nostracle could sign: its
+/// signature on the sighash is valid, the lock records it carries make a `Cert_2` with its own
+/// lock for the user or the LP, and the slot attestations it carries price the slot. Such a slot
+/// is finished at its price (P4), so it never gives way. A malicious peer cannot fake this for
+/// a slot that fewer than the threshold priced or locked.
+pub fn peer_signed_slot(req: &DisputeRequest, author_hex: &str, content: &str, slot: u64) -> bool {
+    let author = author_hex.trim().to_lowercase();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
+        return false;
+    };
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|x| x.trim().to_lowercase())
+            .unwrap_or_default()
+    };
+    if field("oracle_pubkey_hex") != author
+        || field("vtxo_outpoint") != req.vtxo_outpoint.trim().to_lowercase()
+        || v.get("target_slot_epoch").and_then(|x| x.as_u64()) != Some(slot)
+    {
+        return false;
+    }
+    let signed = (|| -> Option<()> {
+        let pk = XOnlyPublicKey::from_slice(&hex::decode(&author).ok()?).ok()?;
+        let digest: [u8; 32] = hex::decode(field("sighash_hex")).ok()?.try_into().ok()?;
+        let sig = SchnorrSig::from_slice(&hex::decode(field("signature_hex")).ok()?).ok()?;
+        Secp256k1::verification_only()
+            .verify_schnorr(&sig, &Message::from_digest(digest), &pk)
+            .ok()
+    })();
+    if signed.is_none() {
+        return false;
+    }
+    let records: Vec<String> = v
+        .get("lock_records")
+        .and_then(|x| serde_json::from_value(x.clone()).ok())
+        .unwrap_or_default();
+    let need = cert_size(req.oracle_quorum_threshold);
+    let certified = [&req.user_pubkey_hex, &req.lp_pubkey_hex]
+        .iter()
+        .any(|r| cert_peers(req, slot, r, &author, &records).len() + 1 >= need);
+    if !certified {
+        return false;
+    }
+    let proofs: Vec<SlotAttestationProof> = v
+        .get("slot_attestations")
+        .and_then(|x| serde_json::from_value(x.clone()).ok())
+        .unwrap_or_default();
+    verify_slot_median_price(
+        &req.currency,
+        slot,
+        &req.oracle_pubkeys_hex,
+        req.oracle_quorum_threshold,
+        &proofs,
+        "",
+        None,
+        slot.saturating_add(SLOT_GRACE_SECS),
+    )
+    .is_ok()
 }
 
 /// The `kind: 8882` record that the Nostracle with secret key `[peer; 32]` publishes for its lock
@@ -1440,6 +1537,57 @@ mod tests {
                 .unwrap();
         assert_eq!(res.live_spot_price, 60_000.0);
 
+        // Draft 5, P5: the signature record shows a peer that this slot was signed as an honest
+        // Nostracle would, with a `Cert_2` and the slot's prices; then it never gives way.
+        let (_, record) = crate::dispute::signature_record(&exact_req, &res);
+        assert!(peer_signed_slot(&exact_req, &xhex(0x21), &record, slot));
+        assert!(!peer_signed_slot(&exact_req, &xhex(0x22), &record, slot));
+        assert!(!peer_signed_slot(
+            &exact_req,
+            &xhex(0x21),
+            &record,
+            slot + 600
+        ));
+        let mut fake = res.clone();
+        fake.signature_hex = res.signature_hex.replacen(&res.signature_hex[..2], "00", 1);
+        let (_, fake_record) = crate::dispute::signature_record(&exact_req, &fake);
+        assert!(!peer_signed_slot(
+            &exact_req,
+            &xhex(0x21),
+            &fake_record,
+            slot
+        ));
+        let mut one_lock = exact_req.clone();
+        one_lock.lock_records.clear();
+        let (_, one_lock_record) = crate::dispute::signature_record(&one_lock, &res);
+        assert!(!peer_signed_slot(
+            &exact_req,
+            &xhex(0x21),
+            &one_lock_record,
+            slot
+        ));
+        let mut one_price = exact_req.clone();
+        one_price.slot_attestations = vec![p1.clone()];
+        let (_, one_price_record) = crate::dispute::signature_record(&one_price, &res);
+        assert!(!peer_signed_slot(
+            &exact_req,
+            &xhex(0x21),
+            &one_price_record,
+            slot
+        ));
+
+        // A fenced slot is never signed, even if a lock named it.
+        let fenced = FileStorage::open(dir.join("events-fenced.json")).unwrap();
+        let l =
+            evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &fenced).unwrap();
+        fenced
+            .fence_and_lock(&exit_req.vtxo_outpoint, l, true, &[slot])
+            .unwrap();
+        let err =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &fenced)
+                .unwrap_err();
+        assert!(format!("{err:#}").contains("fenced"), "{err:#}");
+
         // 3. After the grace (1 h), 2-of-3 proofs (p1 + p2 -> mean 60,050 EUR) work and counterparty (LP 0x44) can also finish!
         let mut r2 = dreq.clone();
         r2.slot_attestations = vec![p1.clone(), p2.clone()];
@@ -1551,19 +1699,28 @@ mod tests {
         let sub_quorum = SlotState {
             prices: Some(2),
             locks: Some(1),
+            signed: false,
         };
         let full_quorum = SlotState {
             prices: Some(2),
             locks: Some(2),
+            signed: false,
         };
         let unknown = SlotState {
             prices: Some(2),
             locks: None,
+            signed: false,
         };
         assert!(relock_state(0x44, fence + 9_000, &storage6, full_quorum).is_err());
         assert!(relock_state(0x44, fence + 9_000, &storage6, unknown).is_err());
         assert!(relock_state(0x33, fence + 600, &storage6, sub_quorum).is_err());
         assert!(relock_state(0x44, fence - 1, &storage6, sub_quorum).is_err());
+        // Draft 5, P5: a slot that a peer signed with a `Cert_2` and its prices never gives way.
+        let signed_by_peer = SlotState {
+            signed: true,
+            ..sub_quorum
+        };
+        assert!(relock_state(0x44, fence + 9_000, &storage6, signed_by_peer).is_err());
         let moved = relock_state(0x44, fence, &storage6, sub_quorum).unwrap();
         assert_eq!(moved.requester_pubkey_hex, xhex(0x44));
 
@@ -1572,6 +1729,7 @@ mod tests {
         let partial = SlotState {
             prices: Some(3),
             locks: Some(1),
+            signed: false,
         };
         assert!(relock_state(
             0x33,
@@ -2084,6 +2242,7 @@ mod tests {
                     state: SlotState {
                         prices: Some(3),
                         locks,
+                        signed: false,
                     },
                 }],
             )
@@ -2591,6 +2750,105 @@ mod tests {
         assert!(
             format!("{err:#}").contains("already locked to exit slot"),
             "{err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Draft 5, P5: the residual of PR 38 closed. The user locks S at N1 only (a malicious N3
+    /// keeps its record back). Two hours after S the user moves N1 and N2 to S2: both fence S.
+    /// When N3 later shows its record for S, no `Cert_2(S)` brings N1 or N2 back to S, and N1's
+    /// old record for S no longer counts, because its later record for S2 shows that it moved.
+    #[test]
+    fn fence_stops_a_moved_slot_from_coming_back() {
+        let dir = std::env::temp_dir().join(format!("nostracle-fence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n1 = FileStorage::open(dir.join("n1.json")).unwrap();
+        let n2 = FileStorage::open(dir.join("n2.json")).unwrap();
+
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 30 * 86_400;
+        let now_lock = opened + 3 * 86_400;
+        let slot_s = ((now_lock / 600) + 1) * 600;
+        let (req_s, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot_s);
+        evaluate_and_lock_exit_request(&sk(0x21), &req_s, now_lock, None, &n1).unwrap();
+
+        // Two hours after S, S counts one lock: the user moves N1 to S2, and N1 fences S.
+        let later = slot_s + REQUESTER_REPLACE_AFTER_SECS;
+        let slot_s2 = ((later / 600) + 1) * 600;
+        let (req_s2, _) = make_v6_exit_request("short", "USD", 0x33, opened, ends_at, slot_s2);
+        let sub_quorum = SlotState {
+            prices: Some(3),
+            locks: Some(1),
+            signed: false,
+        };
+        let moved = evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x21),
+            &req_s2,
+            later,
+            None,
+            &n1,
+            sub_quorum,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(moved.target_slot_epoch, slot_s2);
+        assert!(n1.is_fenced(&req_s.vtxo_outpoint, slot_s));
+        assert!(!n1.is_fenced(&req_s.vtxo_outpoint, slot_s2));
+
+        // N2 locks S2 too; N1's earlier lock on S gave way, so N2 fences S as well.
+        evaluate_and_lock_exit_request_with_peer_state(
+            &sk(0x22),
+            &req_s2,
+            later,
+            None,
+            &n2,
+            SlotState::default(),
+            &[PeerSlot {
+                slot: slot_s,
+                requester: xhex(0x33),
+                state: sub_quorum,
+            }],
+        )
+        .unwrap();
+        assert!(n2.is_fenced(&req_s.vtxo_outpoint, slot_s));
+
+        // N3 now shows its record for S. Even a full `Cert_2(S)` brings neither back to S.
+        let mut join_s = req_s.clone();
+        join_s.lock_records = vec![
+            test_lock_record(&req_s, 0x21),
+            test_lock_record(&req_s, 0x22),
+            test_lock_record(&req_s, 0x23),
+        ];
+        for (k, st) in [(0x21, &n1), (0x22, &n2)] {
+            let err =
+                evaluate_and_lock_exit_request(&sk(k), &join_s, later + 60, None, st).unwrap_err();
+            assert!(format!("{err:#}").contains("is fenced"), "{err:#}");
+            assert_eq!(
+                st.get_exit_lock(&req_s.vtxo_outpoint)
+                    .unwrap()
+                    .target_slot_epoch,
+                slot_s2
+            );
+        }
+
+        // A Nostracle that never saw S (no fence) does not count N1's old record for S either:
+        // N1's later record for S2 shows that it moved off. N3 alone is no `Cert_2`.
+        let own = xhex(0x22);
+        let view = manifest_view(&req_s);
+        let stale = vec![
+            test_lock_record(&req_s, 0x21),
+            test_lock_record(&req_s, 0x23),
+            test_lock_record(&req_s2, 0x21),
+        ];
+        let peers = cert_peers(&view, slot_s, &xhex(0x33), &own, &stale);
+        assert_eq!(peers.into_iter().collect::<Vec<_>>(), vec![xhex(0x23)]);
+        let mut stale_join = req_s.clone();
+        stale_join.lock_records = stale;
+        let fresh = FileStorage::open(dir.join("n2-fresh.json")).unwrap();
+        assert!(
+            evaluate_and_lock_exit_request(&sk(0x22), &stale_join, later + 60, None, &fresh)
+                .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

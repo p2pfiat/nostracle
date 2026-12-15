@@ -90,6 +90,10 @@ struct State {
     /// `blind::freeze_slot_price`.
     #[serde(default)]
     frozen_slots: BTreeMap<String, Vec<SlotAttestationProof>>,
+    /// Draft 5, P5: per `vtxo_outpoint`, the slots this Nostracle moved off, or let a peer's
+    /// earlier lock give way on. It never locks, joins or signs them again.
+    #[serde(default)]
+    fences: BTreeMap<String, BTreeSet<u64>>,
 }
 
 pub struct FileStorage {
@@ -279,11 +283,46 @@ impl FileStorage {
         vtxo_outpoint: &str,
         lock: ExitRequestLock,
     ) -> Result<ExitRequestLock> {
+        self.fence_and_lock(vtxo_outpoint, lock, true, &[])
+    }
+
+    /// Draft 5, P5: write `lock` and fence `fence` in one step, so a crash can never leave a
+    /// moved lock without its fence. `replace`: replace an existing lock; otherwise an existing
+    /// lock is returned as it is and nothing is written.
+    pub fn fence_and_lock(
+        &self,
+        vtxo_outpoint: &str,
+        lock: ExitRequestLock,
+        replace: bool,
+        fence: &[u64],
+    ) -> Result<ExitRequestLock> {
         let key = vtxo_outpoint.trim().to_lowercase();
         let mut st = self.state.lock().unwrap();
+        if !replace {
+            if let Some(existing) = st.exit_locks.get(&key) {
+                return Ok(existing.clone());
+            }
+        }
+        if !fence.is_empty() {
+            st.fences
+                .entry(key.clone())
+                .or_default()
+                .extend(fence.iter().copied());
+        }
         st.exit_locks.insert(key, lock.clone());
         self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(lock)
+    }
+
+    /// Whether this Nostracle fenced `slot` for `vtxo_outpoint` (draft 5, P5).
+    pub fn is_fenced(&self, vtxo_outpoint: &str, slot: u64) -> bool {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state
+            .lock()
+            .unwrap()
+            .fences
+            .get(&key)
+            .is_some_and(|f| f.contains(&slot))
     }
 
     pub fn is_missed(&self, event_id: &str) -> bool {

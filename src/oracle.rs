@@ -1216,12 +1216,9 @@ impl Service {
             };
             // The peers' records for the requested slot may make a `Cert_2`, so this Nostracle
             // can join it late (draft 5, P3).
+            // All of them: a later record of a peer shows that it moved off a slot (P5).
             for p in peer_locks.iter().flatten() {
-                if p.slot == rpc.params.target_slot_epoch
-                    && p.requester
-                        .eq_ignore_ascii_case(rpc.params.requester_pubkey_hex.trim())
-                    && !rpc.params.lock_records.contains(&p.record_json)
-                {
+                if !rpc.params.lock_records.contains(&p.record_json) {
                     rpc.params.lock_records.push(p.record_json.clone());
                 }
             }
@@ -1465,6 +1462,20 @@ impl Service {
             // a lock that fewer than the threshold took can never be signed by a quorum
             state.locks = peer_locks.map(|locks| locks_on_slot(locks, slot, holder, own));
         }
+        if attest_closed || (fence_over && counterparty) || requester_may {
+            // Draft 5, P5: a peer that signed the slot with a `Cert_2` and its prices refuses the
+            // fence. Unknown: nothing may move.
+            match self
+                .peer_signed_slot(client, &blind::manifest_view(req), slot)
+                .await
+            {
+                Some(signed) => state.signed = signed,
+                None => {
+                    state.prices = None;
+                    state.locks = None;
+                }
+            }
+        }
         state
     }
 
@@ -1502,22 +1513,15 @@ impl Service {
         Some(priced.intersection(&quorum).count())
     }
 
-    /// Add the peers' `kind: 8882` records for the request's slot that the relays hold, when the
-    /// request does not carry a `Cert_2` itself (draft 5, P3). The dispute checks them.
+    /// Add all the peers' `kind: 8882` records that the relays hold (draft 5, P3). The dispute
+    /// checks them: a record a requester leaves out cannot hide that a peer moved off a slot (P5).
     async fn supplement_lock_records(&self, client: &Client, req: &mut dispute::DisputeRequest) {
-        let Some(lock) = self.oracle.storage.get_exit_lock(&req.vtxo_outpoint) else {
-            return;
-        };
-        let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
-        let have = blind::cert_peers(
-            req,
-            lock.target_slot_epoch,
-            &lock.requester_pubkey_hex,
-            &own,
-            &req.lock_records,
-        )
-        .len();
-        if have + 1 >= blind::cert_size(req.oracle_quorum_threshold) {
+        if self
+            .oracle
+            .storage
+            .get_exit_lock(&req.vtxo_outpoint)
+            .is_none()
+        {
             return;
         }
         for p in self
@@ -1526,13 +1530,55 @@ impl Service {
             .into_iter()
             .flatten()
         {
-            if p.slot == lock.target_slot_epoch
-                && p.requester.eq_ignore_ascii_case(&lock.requester_pubkey_hex)
-                && !req.lock_records.contains(&p.record_json)
-            {
+            if !req.lock_records.contains(&p.record_json) {
                 req.lock_records.push(p.record_json);
             }
         }
+    }
+
+    /// Whether a quorum peer's `kind: 8881` record shows a signature for `slot` backed by a
+    /// `Cert_2` and the slot's prices (`blind::peer_signed_slot`). `None` when the relays cannot
+    /// be read.
+    async fn peer_signed_slot(
+        &self,
+        client: &Client,
+        req: &dispute::DisputeRequest,
+        slot: u64,
+    ) -> Option<bool> {
+        if !enough_relays(client, self.cfg.min_working_relays).await {
+            return None;
+        }
+        let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
+        let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+        for opk in req
+            .oracle_pubkeys_hex
+            .iter()
+            .map(|p| p.trim().to_lowercase())
+        {
+            if opk == own {
+                continue;
+            }
+            let Ok(author) = PublicKey::from_hex(&opk) else {
+                continue;
+            };
+            let filter = Filter::new()
+                .kind(Kind::Custom(dispute::KIND_DISPUTE_SIGNATURE))
+                .custom_tag(SingleLetterTag::lowercase(Alphabet::X), outpoint.clone())
+                .author(author)
+                .limit(25);
+            let events = client
+                .fetch_events(filter, Duration::from_secs(2))
+                .await
+                .ok()?;
+            if events.into_iter().any(|ev| {
+                ev.pubkey == author
+                    && ev.verify().is_ok()
+                    && blind::peer_signed_slot(req, &opk, &ev.content, slot)
+            }) {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester

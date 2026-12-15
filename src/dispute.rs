@@ -1637,6 +1637,13 @@ pub fn evaluate_and_sign_dispute_locked(
             req.target_slot_epoch,
             lock.target_slot_epoch
         );
+        // Draft 5, P5: never a fenced slot (the lock cannot name one; this guards the storage).
+        ensure!(
+            !storage.is_fenced(&req.vtxo_outpoint, lock.target_slot_epoch),
+            "slot {} of {} is fenced; this Nostracle never signs it",
+            lock.target_slot_epoch,
+            req.vtxo_outpoint
+        );
         // Draft 5, P3: a payout for a slot needs the locks of enough Nostracles on it (`Cert_2`):
         // this one's plus its peers' signed `kind: 8882` records, for the same requester.
         let need = crate::blind::cert_size(req.oracle_quorum_threshold);
@@ -1873,6 +1880,13 @@ pub fn signature_record(req: &DisputeRequest, res: &DisputeResponse) -> (String,
         "party_sig_hex": req.party_sig_hex.as_deref().map(|s| s.trim().to_lowercase()),
     });
     let mut content = content;
+    if req.manifest_version >= 6 {
+        // Draft 5, P5 and P6: the slot, its `Cert_2` and its prices, so a peer can check that this
+        // slot was signed as an honest Nostracle would, and never let it give way.
+        content["target_slot_epoch"] = serde_json::json!(req.target_slot_epoch);
+        content["lock_records"] = serde_json::json!(req.lock_records);
+        content["slot_attestations"] = serde_json::json!(req.slot_attestations);
+    }
     if crate::offchain::is_ark(req) {
         // with these, anyone can finish the offchain dispute and submit it to Arkade
         content["dispute_mode"] = serde_json::json!(crate::offchain::ARK_MODE);
