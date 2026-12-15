@@ -464,6 +464,58 @@ impl Chain {
         bail!("cannot check the coin on Arkade: {last}")
     }
 
+    /// Before the checkpoint of an Ark stage-1 lock is released (draft 5, P8): the coin must not
+    /// be onchain, nor swept, or its Ark payout and an L1 payout could both complete. The coin
+    /// may already show as spent: the server signed the Ark transaction.
+    pub async fn check_ark_offchain(&self, req: &DisputeRequest) -> Result<()> {
+        if self.ark_urls.is_empty() {
+            return Ok(());
+        }
+        let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
+        let mut last = String::new();
+        for base in &self.ark_urls {
+            match self.ark_coin_at(base, &op).await {
+                Ok(Some(coin)) => {
+                    ensure!(
+                        !coin.is_unrolled,
+                        "the coin is onchain; use an onchain dispute"
+                    );
+                    ensure!(!coin.is_swept, "the coin was swept by Arkade");
+                    return self.check_not_onchain(&op).await;
+                }
+                Ok(None) => bail!("Arkade does not know the coin"),
+                Err(e) => last = format!("{e:#}"),
+            }
+        }
+        bail!("cannot check the coin on Arkade: {last}")
+    }
+
+    /// The coin's transaction is not on the Bitcoin chain, also not in the mempool: a check that
+    /// does not trust the Arkade indexer alone. Skipped when no Esplora server is set.
+    async fn check_not_onchain(&self, op: &OutPoint) -> Result<()> {
+        if self.urls.is_empty() {
+            return Ok(());
+        }
+        let mut last = String::new();
+        for base in &self.urls {
+            let res = match self.get(format!("{base}/tx/{}", op.txid)).await {
+                Ok(res) => res,
+                Err(e) => {
+                    last = format!("{e:#}");
+                    continue;
+                }
+            };
+            if res.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            if res.status().is_success() {
+                bail!("the coin is onchain; use an onchain dispute");
+            }
+            last = format!("HTTP {}", res.status());
+        }
+        bail!("cannot check that the coin is not onchain: {last}")
+    }
+
     /// Phase-1 L1 coin existence check (no `raw_tx_hex` yet): verifies the coin is confirmed,
     /// unspent, and matches the manifest's amount and script.
     pub async fn check_l1_coin_exists(&self, req: &DisputeRequest) -> Result<()> {

@@ -312,6 +312,10 @@ pub struct DisputeResponse {
     pub ck_sighash_hex: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ck_signature_hex: String,
+    /// Draft 5, P8: an Ark lock of which only the first stage (the arkTx) was signed, recorded
+    /// so since this flag exists. Older locks read `false`, so they never give way to an L1 payout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ark_stage_one: bool,
 }
 
 /// Canonical v2/v3 dispute field: committed leaf hashes, lowercased, sorted, comma-joined.
@@ -1428,6 +1432,7 @@ pub(crate) fn evaluate_and_sign_dispute_ctx(
         ark_signature_hex: String::new(),
         ck_sighash_hex: String::new(),
         ck_signature_hex: String::new(),
+        ark_stage_one: false,
     })
 }
 
@@ -1495,8 +1500,29 @@ pub fn evaluate_and_sign_dispute_locked(
 
     // 2. Check existing single-sign lock for this vtxo_outpoint
     if let Some(existing) = storage.get_dispute_lock(&req.vtxo_outpoint) {
+        // An Ark lock and an L1 lock never complete each other's payouts. The only way across is
+        // an Ark stage-1 lock giving way to the L1 payout (draft 5, P8).
+        let ark_lock = !existing.ark_signature_hex.is_empty();
         if crate::offchain::is_ark(req) {
+            ensure!(
+                ark_lock,
+                "vtxo_outpoint {} already signed for dispute tx {} onchain; no Ark payout",
+                req.vtxo_outpoint,
+                existing.txid_hex
+            );
+            // the release of the checkpoint is stored by the caller once it is published, see
+            // `note_checkpoint_released`
             return crate::offchain::resign_locked(oracle_sk, req, existing, now);
+        }
+        if ark_lock {
+            ensure!(
+                req.manifest_version >= 6 && is_ark_stage_one(&existing),
+                "vtxo_outpoint {} already signed for dispute tx {} (sighash {}) on Arkade; single-sign lock prevents cherry-picking",
+                req.vtxo_outpoint,
+                existing.txid_hex,
+                existing.sighash_hex
+            );
+            return ark_lock_to_l1(oracle_sk, req, &existing, min_fee_sats, now, storage);
         }
         let tx = parse_dispute_tx(req)?;
         let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
@@ -1633,7 +1659,115 @@ pub fn evaluate_and_sign_dispute_locked(
         forcing_override.as_deref(),
         near_expiry_override,
     )?;
-    storage.record_dispute_lock(&req.vtxo_outpoint, resp)
+    // A first signature that already releases the checkpoint is stored as stage 1 until the
+    // release is published (`note_checkpoint_released`).
+    let mut to_store = resp.clone();
+    if crate::offchain::is_ark(req) && !to_store.ck_signature_hex.is_empty() {
+        to_store.ck_signature_hex.clear();
+        to_store.ark_stage_one = true;
+    }
+    let stored = storage.record_dispute_lock(&req.vtxo_outpoint, to_store.clone())?;
+    if stored.txid_hex != to_store.txid_hex || stored.sighash_hex != to_store.sighash_hex {
+        return Ok(stored);
+    }
+    Ok(resp)
+}
+
+/// Store that the checkpoint of an Ark lock is released: the Ark payout can complete from then
+/// on, so the lock no longer gives way to an L1 payout (draft 5, P8). Also when the release is for
+/// a v7 Round-2 fallback leaf, whose Ark transaction has another txid than the stage-1 lock.
+/// Returns whether this call moved the lock out of stage 1, so only that move is undone when
+/// publishing fails (`note_checkpoint_withheld`).
+pub fn note_checkpoint_released(
+    storage: &crate::storage::FileStorage,
+    vtxo_outpoint: &str,
+    res: &DisputeResponse,
+) -> Result<bool> {
+    if res.ck_signature_hex.is_empty() {
+        return Ok(false);
+    }
+    match storage.get_dispute_lock(vtxo_outpoint) {
+        Some(lock) if is_ark_stage_one(&lock) => {
+            let mut done = res.clone();
+            done.ark_stage_one = false;
+            storage.replace_dispute_lock(vtxo_outpoint, done)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Undo `note_checkpoint_released` when the release could not be published: nobody holds the
+/// checkpoint signature, so the lock is at stage 1 again and can give way to an L1 payout. Only
+/// for the release `res` itself, which `note_checkpoint_released` stored as the lock.
+pub fn note_checkpoint_withheld(
+    storage: &crate::storage::FileStorage,
+    vtxo_outpoint: &str,
+    res: &DisputeResponse,
+) -> Result<()> {
+    if let Some(lock) = storage.get_dispute_lock(vtxo_outpoint) {
+        if !lock.ark_signature_hex.is_empty()
+            && !lock.ck_signature_hex.is_empty()
+            && lock.txid_hex == res.txid_hex
+            && lock.ck_signature_hex == res.ck_signature_hex
+        {
+            let mut back = lock;
+            back.ck_signature_hex.clear();
+            back.ark_stage_one = true;
+            storage.replace_dispute_lock(vtxo_outpoint, back)?;
+        }
+    }
+    Ok(())
+}
+
+/// An Ark lock of which only the first stage (the arkTx) was signed: the checkpoint signature was
+/// withheld, so the Ark payout cannot complete without this Nostracle.
+pub fn is_ark_stage_one(lock: &DisputeResponse) -> bool {
+    lock.ark_stage_one && !lock.ark_signature_hex.is_empty() && lock.ck_signature_hex.is_empty()
+}
+
+/// Draft 5, P8 (gap D): an Ark stage-1 lock gives way to the L1 payout of the same coin, for the
+/// same slot and at the price frozen in the lock, once the coin is onchain past its exit delay
+/// (the caller checks that, see `is_first_signature`). The L1 payout then replaces the lock, so
+/// the Ark payout can never complete with this Nostracle.
+fn ark_lock_to_l1(
+    oracle_sk: &SecretKey,
+    req: &DisputeRequest,
+    ark_lock: &DisputeResponse,
+    min_fee_sats: u64,
+    now: u64,
+    storage: &crate::storage::FileStorage,
+) -> Result<DisputeResponse> {
+    let own = oracle_xonly(oracle_sk);
+    if req.manifest_version >= 7 {
+        verify_v7_manifest_fields(req, Some(&own))?;
+    } else {
+        verify_v6_manifest_fields(req, Some(&own))?;
+    }
+    let lock = storage
+        .get_exit_lock(&req.vtxo_outpoint)
+        .context("an Ark lock without its Phase-1 exit request")?;
+    ensure!(
+        req.target_slot_epoch == lock.target_slot_epoch
+            && req.dispute_timestamp == lock.target_slot_epoch,
+        "the L1 payout must be for the slot of the Ark lock ({}), not {}",
+        lock.target_slot_epoch,
+        req.target_slot_epoch
+    );
+    ensure!(
+        ark_lock.live_spot_price > 0.0,
+        "the Ark lock carries no price"
+    );
+    let resp = evaluate_and_sign_dispute_ctx(
+        oracle_sk,
+        req,
+        ark_lock.live_spot_price,
+        min_fee_sats,
+        now,
+        Some(&lock.requester_pubkey_hex),
+        Some(lock.near_ark_expiry),
+    )?;
+    storage.replace_dispute_lock(&req.vtxo_outpoint, resp)
 }
 
 /// Whether signing this request would be the first signature for its coin. Requests that will be
@@ -1667,7 +1801,20 @@ pub fn is_first_signature(
         let leaf_hash = check_dispute_leaf(req, &oracle_xonly(oracle_sk))?;
         check_party(req, &parse_dispute_tx(req)?, leaf_hash, now)?;
     }
-    Ok(storage.get_dispute_lock(&req.vtxo_outpoint).is_none())
+    // Two more requests need the chain check again (draft 5, P8):
+    // - an L1 payout against an Ark stage-1 lock: the coin must be onchain past its delay;
+    // - the release of the checkpoint for a stage-1 lock: the coin must still be offchain.
+    Ok(match storage.get_dispute_lock(&req.vtxo_outpoint) {
+        None => true,
+        Some(lock) if is_ark_stage_one(&lock) => {
+            if crate::offchain::is_ark(req) {
+                crate::offchain::is_ark_checkpoint_stage(req)
+            } else {
+                req.manifest_version >= 6
+            }
+        }
+        Some(_) => false,
+    })
 }
 
 /// Kind of the public record of a dispute signature.
