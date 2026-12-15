@@ -48,8 +48,9 @@ pub const TWO_ORACLE_MAX_SPREAD: f64 = 0.01;
 /// passed after the end of the slot (`target_slot_epoch + slot_interval_secs`).
 pub const SLOT_FENCE_SECS: u64 = 60;
 /// Draft 5, P5: the requester may replace its own slot only when it can never be priced, and only
-/// this long after the slot, so it cannot take a second look at the price (gap C).
-pub const REQUESTER_REPLACE_AFTER_SECS: u64 = 3_600;
+/// this long after the slot, so it cannot take a second look at the price (gap C). Two hours, so
+/// it is well past `max_attest_delay_secs` (default 1 h): a slow honest peer has attested by then.
+pub const REQUESTER_REPLACE_AFTER_SECS: u64 = 7_200;
 /// Long side may force an early exit if Arkade batch expiry is within 24 hours.
 pub const ARK_EXPIRY_GRACE_SECS: u64 = 86_400;
 
@@ -302,13 +303,14 @@ pub fn evaluate_and_lock_exit_request(
     )
 }
 
-/// Whether a lock on `existing` may give way to a new slot (draft 5, P5). Never once this
-/// Nostracle signed a payout for the coin.
-/// - The counterparty: once the slot is over plus `SLOT_FENCE_SECS`. The requester had a whole
-///   slot interval to finish it.
-/// - The requester itself: only when the slot can never be priced (`existing_slot_prices`, the
-///   number of quorum attestations known for it, is below the threshold) and only
-///   `REQUESTER_REPLACE_AFTER_SECS` after it.
+/// Whether a lock on `existing` may give way to a new slot (draft 5, P5). Only a slot that can
+/// never be priced (`existing_slot_prices`, the number of quorum attestations known for it, is
+/// below the threshold) gives way; a priced slot is finished by either party at its price, so
+/// moving it would only hand someone a second price. Never once this Nostracle signed a payout.
+/// - The counterparty: once the slot is over plus `SLOT_FENCE_SECS`.
+/// - The requester itself: only `REQUESTER_REPLACE_AFTER_SECS` after it.
+///
+/// The caller gives `existing_slot_prices` only once no Nostracle may still attest the slot.
 pub fn may_replace_exit_lock(
     existing: &ExitRequestLock,
     requester: &str,
@@ -322,6 +324,9 @@ pub fn may_replace_exit_lock(
         return false;
     }
     let slot = existing.target_slot_epoch;
+    if !existing_slot_prices.is_some_and(|n| n < usize::from(threshold)) {
+        return false;
+    }
     if !requester
         .trim()
         .eq_ignore_ascii_case(&existing.requester_pubkey_hex)
@@ -331,8 +336,7 @@ pub fn may_replace_exit_lock(
                 .saturating_add(slot_interval_secs)
                 .saturating_add(SLOT_FENCE_SECS);
     }
-    existing_slot_prices.is_some_and(|n| n < usize::from(threshold))
-        && now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
+    now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
 }
 
 /// Same as `evaluate_and_lock_exit_request`, but a lock on another slot may give way to this one
@@ -1050,10 +1054,14 @@ mod tests {
             evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, prices)
         };
 
-        // The counterparty: only after the slot5, its interval and the fence, whatever the prices.
+        // The counterparty: never for a slot that can be priced, or while its count is unknown ...
         let storage3 = lock_at("events3.json");
-        assert!(relock(0x44, fence - 1, &storage3, Some(3)).is_err());
-        let replaced = relock(0x44, fence, &storage3, Some(3)).unwrap();
+        assert!(relock(0x44, fence + 9_000, &storage3, Some(3)).is_err());
+        assert!(relock(0x44, fence + 9_000, &storage3, Some(2)).is_err());
+        assert!(relock(0x44, fence + 9_000, &storage3, None).is_err());
+        // ... and for one that cannot, only after the slot, its interval and the fence.
+        assert!(relock(0x44, fence - 1, &storage3, Some(1)).is_err());
+        let replaced = relock(0x44, fence, &storage3, Some(1)).unwrap();
         assert_eq!(replaced.target_slot_epoch, next_slot(fence));
         assert_eq!(replaced.requester_pubkey_hex, xhex(0x44));
 
@@ -1658,6 +1666,7 @@ mod tests {
             l.sighash_hex = "cd".repeat(32);
             l.ark_signature_hex = "ef".repeat(64);
             l.ck_signature_hex = ck.to_string();
+            l.ark_stage_one = ck.is_empty();
             l.live_spot_price = price;
             l
         };
@@ -1688,6 +1697,15 @@ mod tests {
         assert!(
             evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &other_price)
                 .is_err()
+        );
+
+        // A lock stored before stage 1 was recorded: it may have been completed, so it holds.
+        let mut legacy = ark_lock(60_000.0, "");
+        legacy.ark_stage_one = false;
+        let n1_legacy = at_n("n1-legacy.json", legacy);
+        assert!(!crate::dispute::is_first_signature(&sk(0x21), &r, slot + 10, &n1_legacy).unwrap());
+        assert!(
+            evaluate_and_sign_dispute_locked(&sk(0x21), &r, 0.0, 0, slot + 10, &n1_legacy).is_err()
         );
 
         // Checkpoint released: the Ark payout can complete, so the lock holds.

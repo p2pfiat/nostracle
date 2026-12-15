@@ -464,6 +464,32 @@ impl Chain {
         bail!("cannot check the coin on Arkade: {last}")
     }
 
+    /// Before the checkpoint of an Ark stage-1 lock is released (draft 5, P8): the coin must not
+    /// be onchain, nor swept, or its Ark payout and an L1 payout could both complete. The coin
+    /// may already show as spent: the server signed the Ark transaction.
+    pub async fn check_ark_offchain(&self, req: &DisputeRequest) -> Result<()> {
+        if self.ark_urls.is_empty() {
+            return Ok(());
+        }
+        let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
+        let mut last = String::new();
+        for base in &self.ark_urls {
+            match self.ark_coin_at(base, &op).await {
+                Ok(Some(coin)) => {
+                    ensure!(
+                        !coin.is_unrolled,
+                        "the coin is onchain; use an onchain dispute"
+                    );
+                    ensure!(!coin.is_swept, "the coin was swept by Arkade");
+                    return Ok(());
+                }
+                Ok(None) => bail!("Arkade does not know the coin"),
+                Err(e) => last = format!("{e:#}"),
+            }
+        }
+        bail!("cannot check the coin on Arkade: {last}")
+    }
+
     /// Phase-1 L1 coin existence check (no `raw_tx_hex` yet): verifies the coin is confirmed,
     /// unspent, and matches the manifest's amount and script.
     pub async fn check_l1_coin_exists(&self, req: &DisputeRequest) -> Result<()> {

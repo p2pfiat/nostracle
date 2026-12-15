@@ -1072,7 +1072,20 @@ impl Service {
         });
         if is_ark_ck_release {
             if let Some(res) = &reply.result {
-                if !self.publish_signature(client, &rpc.params, res).await {
+                // Stored before it is published, so a crash in between can only block the L1
+                // payout, never allow it next to a completed Ark payout (draft 5, P8).
+                let outpoint = &rpc.params.vtxo_outpoint;
+                let stored = dispute::note_checkpoint_released(&self.oracle.storage, outpoint, res);
+                if let Err(e) = &stored {
+                    reply = refuse(format!("cannot store the checkpoint release: {e:#}"));
+                } else if !self.publish_signature(client, &rpc.params, res).await {
+                    if matches!(stored, Ok(true)) {
+                        if let Err(e) =
+                            dispute::note_checkpoint_withheld(&self.oracle.storage, outpoint, res)
+                        {
+                            log::warn!("cannot undo the checkpoint release: {e:#}");
+                        }
+                    }
                     reply = refuse(
                         "failed to publish final_ark_tx_b64 to any Nostr relay; withholding ck_signature_hex"
                             .into(),
@@ -1127,7 +1140,15 @@ impl Service {
     /// for the same transaction and only complete it.
     async fn check_onchain(&self, req: &dispute::DisputeRequest) -> Result<()> {
         if dispute::is_first_signature(&self.oracle_sk, req, now(), &self.oracle.storage)? {
-            if crate::offchain::is_ark(req) {
+            let locked = self
+                .oracle
+                .storage
+                .get_dispute_lock(&req.vtxo_outpoint)
+                .is_some();
+            if crate::offchain::is_ark(req) && locked {
+                // the release of the checkpoint of an Ark stage-1 lock
+                self.chain.check_ark_offchain(req).await?;
+            } else if crate::offchain::is_ark(req) {
                 self.chain.check_ark(req).await?;
             } else {
                 self.chain.check(req).await?;
@@ -1164,14 +1185,25 @@ impl Service {
             let existing = self.oracle.storage.get_exit_lock(&rpc.params.vtxo_outpoint);
             // Draft 5, P5: how many quorum prices exist for the slot this coin is locked to.
             // Below the threshold the slot can never be priced and may give way to a new one.
+            // Counted only once no Nostracle may still attest it, and never once this
+            // Nostracle signed a payout for the coin (no lookups for a request that must fail).
+            let attest_closed = |slot: u64| {
+                now()
+                    >= slot
+                        .saturating_add(self.cfg.max_attest_delay_secs)
+                        .saturating_add(blind::SLOT_FENCE_SECS)
+            };
+            let unsigned = self
+                .oracle
+                .storage
+                .get_dispute_lock(&rpc.params.vtxo_outpoint)
+                .is_none();
             let existing_slot_prices = match existing.as_ref() {
                 Some(ex)
                     if ex.target_slot_epoch != rpc.params.target_slot_epoch
                         && rpc.params.slot_interval_secs > 0
-                        && now()
-                            >= ex
-                                .target_slot_epoch
-                                .saturating_add(rpc.params.slot_interval_secs) =>
+                        && unsigned
+                        && attest_closed(ex.target_slot_epoch) =>
                 {
                     self.count_slot_prices(
                         client,
@@ -1195,7 +1227,19 @@ impl Service {
                     "this Nostracle publishes no price for slot {}",
                     rpc.params.target_slot_epoch
                 ))
-            } else if !new_slot {
+            } else if existing.as_ref().is_some_and(|ex| {
+                !new_slot
+                    || !blind::may_replace_exit_lock(
+                        ex,
+                        &rpc.params.requester_pubkey_hex,
+                        rpc.params.slot_interval_secs,
+                        rpc.params.oracle_quorum_threshold,
+                        existing_slot_prices,
+                        !unsigned,
+                        now(),
+                    )
+            }) {
+                // a retry of the same slot, or a move that will be refused: no chain lookups
                 Ok(None)
             } else if crate::offchain::is_ark(&view) {
                 self.chain.check_ark_expiry(&view).await
@@ -1314,8 +1358,7 @@ impl Service {
         proofs
     }
 
-    /// Valid `kind: 88` + `kind: 89` pairs for `slot` from the relays, one per oracle of `quorum`
-    /// that is not in `skip`, as `(oracle_pubkey_hex, proof)`. `None` when the relays cannot be read.
+    /// See the free function `fetch_slot_attestations`.
     async fn fetch_slot_attestations(
         &self,
         client: &Client,
@@ -1324,76 +1367,16 @@ impl Service {
         quorum: &HashSet<String>,
         skip: &HashSet<String>,
     ) -> Option<Vec<(String, blind::SlotAttestationProof)>> {
-        let fiat = Fiat::from_code(currency.trim())?;
-        let expected_event_id = format!("{}-{}", fiat.pair(), slot);
-        let missing_pks: Vec<PublicKey> = quorum
-            .iter()
-            .filter(|s| !skip.contains(*s))
-            .filter_map(|s| PublicKey::from_hex(s).ok())
-            .collect();
-        if missing_pks.is_empty() {
-            return Some(vec![]);
-        }
-        let ann_filter = Filter::new()
-            .kind(Kind::Custom(nip88::KIND_ANNOUNCEMENT))
-            .authors(missing_pks)
-            .limit(100);
-        let ann_events = client
-            .fetch_events(ann_filter, Duration::from_secs(2))
-            .await
-            .ok()?;
-        let mut matched_anns: HashMap<EventId, (Event, kormir::OracleAnnouncement)> =
-            HashMap::new();
-        for ev in ann_events.into_iter() {
-            if let Ok(ann) = nip88::verify_announcement(&ev) {
-                if ann.oracle_event.event_id == expected_event_id
-                    && ann.oracle_event.event_maturity_epoch as u64 == slot
-                {
-                    matched_anns.insert(ev.id, (ev, ann));
-                }
-            }
-        }
-        if matched_anns.is_empty() {
-            return Some(vec![]);
-        }
-        let att_filter = Filter::new()
-            .kind(Kind::Custom(nip88::KIND_ATTESTATION))
-            .events(matched_anns.keys().copied())
-            .limit(50);
-        let att_events = client
-            .fetch_events(att_filter, Duration::from_secs(2))
-            .await
-            .ok()?;
-        let mut found: Vec<(String, blind::SlotAttestationProof)> = vec![];
-        let mut seen: HashSet<String> = skip.clone();
-        for att_ev in att_events.into_iter() {
-            for e_tag in nip88::tag_values(&att_ev, "e") {
-                let Some(id_hex) = e_tag.first() else {
-                    continue;
-                };
-                let Ok(ann_id) = EventId::from_hex(id_hex) else {
-                    continue;
-                };
-                let Some((ann_ev, ann)) = matched_anns.get(&ann_id) else {
-                    continue;
-                };
-                let opk = hex::encode(ann.oracle_public_key.serialize()).to_lowercase();
-                if !quorum.contains(&opk) || seen.contains(&opk) {
-                    continue;
-                }
-                if nip88::verify_attestation(&att_ev, ann_ev, ann).is_ok() {
-                    seen.insert(opk.clone());
-                    found.push((
-                        opk,
-                        blind::SlotAttestationProof {
-                            announcement_event_json: ann_ev.as_json(),
-                            attestation_event_json: att_ev.as_json(),
-                        },
-                    ));
-                }
-            }
-        }
-        Some(found)
+        fetch_slot_attestations(
+            client,
+            currency,
+            slot,
+            quorum,
+            skip,
+            self.cfg.max_attest_delay_secs,
+            self.cfg.min_working_relays,
+        )
+        .await
     }
 
     /// Make a Phase-1 exit request lock public on Nostr (`kind: 8882`, `#x: outpoint`).
@@ -1650,6 +1633,102 @@ pub fn status(cfg: &Config) -> Result<Status> {
     }
     s.healthy = s.problems.is_empty();
     Ok(s)
+}
+
+/// Valid `kind: 88` + `kind: 89` pairs for `slot` from the relays, one per oracle of `quorum`
+/// that is not in `skip`, as `(oracle_pubkey_hex, proof)`. `None` when fewer relays are
+/// connected than `min_working_relays`, or a read fails: then nothing proves a price is missing.
+///
+/// Each oracle's attestations are read by author and within the time it may attest the slot,
+/// so events of other authors, or the oracle's many announcements of later events, cannot push
+/// them out of a limit. The announcements are then read by id.
+pub async fn fetch_slot_attestations(
+    client: &Client,
+    currency: &str,
+    slot: u64,
+    quorum: &HashSet<String>,
+    skip: &HashSet<String>,
+    max_attest_delay_secs: u64,
+    min_working_relays: usize,
+) -> Option<Vec<(String, blind::SlotAttestationProof)>> {
+    let fiat = Fiat::from_code(currency.trim())?;
+    let expected_event_id = format!("{}-{}", fiat.pair(), slot);
+    let connected = client
+        .relays()
+        .await
+        .values()
+        .filter(|r| r.is_connected())
+        .count();
+    if connected < min_working_relays.max(1) {
+        return None;
+    }
+    let until = slot
+        .saturating_add(max_attest_delay_secs)
+        .saturating_add(600);
+    let mut found: Vec<(String, blind::SlotAttestationProof)> = vec![];
+    for opk in quorum.iter().filter(|p| !skip.contains(*p)) {
+        let Ok(author) = PublicKey::from_hex(opk) else {
+            continue;
+        };
+        let att_filter = Filter::new()
+            .kind(Kind::Custom(nip88::KIND_ATTESTATION))
+            .author(author)
+            .since(Timestamp::from(slot.saturating_sub(60)))
+            .until(Timestamp::from(until))
+            .limit(500);
+        let atts = client
+            .fetch_events(att_filter, Duration::from_secs(2))
+            .await
+            .ok()?;
+        let ids: HashSet<EventId> = atts
+            .iter()
+            .flat_map(|ev| nip88::tag_values(ev, "e"))
+            .filter_map(|t| t.first().and_then(|h| EventId::from_hex(h).ok()))
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let ann_filter = Filter::new()
+            .kind(Kind::Custom(nip88::KIND_ANNOUNCEMENT))
+            .author(author)
+            .ids(ids);
+        let anns = client
+            .fetch_events(ann_filter, Duration::from_secs(2))
+            .await
+            .ok()?;
+        let mut matched: HashMap<EventId, (Event, kormir::OracleAnnouncement)> = HashMap::new();
+        for ev in anns.into_iter() {
+            if let Ok(ann) = nip88::verify_announcement(&ev) {
+                if ann.oracle_event.event_id == expected_event_id
+                    && ann.oracle_event.event_maturity_epoch as u64 == slot
+                    && hex::encode(ann.oracle_public_key.serialize()).to_lowercase() == *opk
+                {
+                    matched.insert(ev.id, (ev, ann));
+                }
+            }
+        }
+        'att: for att_ev in atts.into_iter() {
+            for e_tag in nip88::tag_values(&att_ev, "e") {
+                let Some(ann_id) = e_tag.first().and_then(|h| EventId::from_hex(h).ok()) else {
+                    continue;
+                };
+                let Some((ann_ev, ann)) = matched.get(&ann_id) else {
+                    continue;
+                };
+                if nip88::verify_attestation(&att_ev, ann_ev, ann).is_ok() {
+                    found.push((
+                        opk.clone(),
+                        blind::SlotAttestationProof {
+                            announcement_event_json: ann_ev.as_json(),
+                            attestation_event_json: att_ev.as_json(),
+                        },
+                    ));
+                    break 'att;
+                }
+            }
+        }
+    }
+    Some(found)
 }
 
 #[cfg(test)]

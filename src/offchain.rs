@@ -536,6 +536,7 @@ fn sign_ark_stage(
                 ark_signature_hex: ark_sig,
                 ck_sighash_hex: hex::encode(d.ck_sighash),
                 ck_signature_hex: String::new(),
+                ark_stage_one: true,
                 ..base
             })
         }
@@ -552,6 +553,7 @@ fn sign_ark_stage(
                 ark_signature_hex: ark_sig,
                 ck_sighash_hex,
                 ck_signature_hex: ck_sig,
+                ark_stage_one: false,
                 ..base
             })
         }
@@ -587,6 +589,7 @@ pub fn evaluate_and_sign(
         ark_signature_hex: String::new(),
         ck_sighash_hex: String::new(),
         ck_signature_hex: String::new(),
+        ark_stage_one: false,
     };
     sign_ark_stage(oracle_sk, req, &d, base)
 }
@@ -637,6 +640,7 @@ pub(crate) fn evaluate_and_sign_exact_ctx(
         ark_signature_hex: String::new(),
         ck_sighash_hex: String::new(),
         ck_signature_hex: String::new(),
+        ark_stage_one: false,
     };
     sign_ark_stage(oracle_sk, req, &d, base)
 }
@@ -1519,6 +1523,68 @@ mod tests {
             );
         }
         base64::engine::general_purpose::STANDARD.encode(psbt.serialize())
+    }
+
+    /// Draft 5, P8: an Ark lock is stored at stage 1, the release of its checkpoint only through
+    /// `note_checkpoint_released` (once it is published), and an L1 lock never completes an Ark
+    /// payout.
+    #[test]
+    fn ark_stage_one_is_stored_and_the_release_only_when_published() {
+        use crate::dispute::{
+            is_ark_stage_one, note_checkpoint_released, note_checkpoint_withheld,
+        };
+        let fx = build_two_phase_fixture();
+        let dir = std::env::temp_dir().join(format!("nostracle-stage1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = crate::storage::FileStorage::open(dir.join("events.json")).unwrap();
+        let op = fx.req.vtxo_outpoint.clone();
+        let lock = || storage.get_dispute_lock(&op).unwrap();
+
+        let mut stage1_req = fx.req.clone();
+        stage1_req.ark_stage = "ark".into();
+        let res1 =
+            evaluate_and_sign_dispute_locked(&fx.o1, &stage1_req, SPOT, 0, NOW, &storage).unwrap();
+        assert!(res1.ark_stage_one);
+        assert!(is_ark_stage_one(&lock()));
+
+        // Stage 2 releases the checkpoint signature, but does not store the release itself.
+        let mut stage2_req = fx.req.clone();
+        stage2_req.ark_stage = "checkpoint".into();
+        stage2_req.final_ark_tx_b64 = build_final_ark_psbt_b64(
+            &fx,
+            &[
+                (&fx.party, TapSighashType::Default),
+                (&fx.o1, TapSighashType::Default),
+                (&fx.o2, TapSighashType::Default),
+                (&fx.server, TapSighashType::Default),
+            ],
+            true,
+        );
+        let res2 =
+            evaluate_and_sign_dispute_locked(&fx.o1, &stage2_req, SPOT, 0, NOW, &storage).unwrap();
+        assert!(!res2.ck_signature_hex.is_empty());
+        assert!(is_ark_stage_one(&lock()));
+
+        // Stored before publishing; undone when publishing fails; a second store is no move.
+        assert!(note_checkpoint_released(&storage, &op, &res2).unwrap());
+        assert!(!is_ark_stage_one(&lock()));
+        note_checkpoint_withheld(&storage, &op, &res2).unwrap();
+        assert!(is_ark_stage_one(&lock()));
+        assert!(note_checkpoint_released(&storage, &op, &res2).unwrap());
+        assert!(!note_checkpoint_released(&storage, &op, &res2).unwrap());
+        assert_eq!(lock().ck_signature_hex, res2.ck_signature_hex);
+
+        // A coin bound to an onchain payout never gets an Ark payout.
+        let l1_store = crate::storage::FileStorage::open(dir.join("l1.json")).unwrap();
+        let mut l1_lock = res1.clone();
+        l1_lock.ark_signature_hex.clear();
+        l1_lock.ark_stage_one = false;
+        l1_lock.txid_hex = "ab".repeat(32);
+        l1_store.record_dispute_lock(&op, l1_lock).unwrap();
+        let err = evaluate_and_sign_dispute_locked(&fx.o1, &stage1_req, SPOT, 0, NOW, &l1_store)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("no Ark payout"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
