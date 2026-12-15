@@ -88,7 +88,15 @@ async fn slot_prices_survive_spam_and_dead_relays_prove_nothing() {
         .unwrap();
     assert_eq!(found.len(), 1);
 
+    // With one relay configured, a minimum of 2 asks for that one relay only.
+    let found = fetch_slot_attestations(&client, "USD", slot, &quorum, &HashSet::new(), 3_600, 2)
+        .await
+        .expect("all configured relays are connected");
+    assert_eq!(found.len(), 2);
+
     // Too few connected relays: unknown, never "no price".
+    client.add_relay("ws://127.0.0.1:1").await.unwrap();
+    client.connect().await;
     assert!(
         fetch_slot_attestations(&client, "USD", slot, &quorum, &HashSet::new(), 3_600, 2)
             .await

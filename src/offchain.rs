@@ -1574,6 +1574,18 @@ mod tests {
         assert!(!note_checkpoint_released(&storage, &op, &res2).unwrap());
         assert_eq!(lock().ck_signature_hex, res2.ck_signature_hex);
 
+        // A release for a v7 Round-2 fallback leaf has another Ark txid; it still ends stage 1.
+        let fb_store = crate::storage::FileStorage::open(dir.join("fallback.json")).unwrap();
+        fb_store.record_dispute_lock(&op, res1.clone()).unwrap();
+        let mut fallback = res2.clone();
+        fallback.txid_hex = "cd".repeat(32);
+        assert!(note_checkpoint_released(&fb_store, &op, &fallback).unwrap());
+        let fb_lock = fb_store.get_dispute_lock(&op).unwrap();
+        assert!(!is_ark_stage_one(&fb_lock));
+        assert_eq!(fb_lock.txid_hex, fallback.txid_hex);
+        note_checkpoint_withheld(&fb_store, &op, &fallback).unwrap();
+        assert!(is_ark_stage_one(&fb_store.get_dispute_lock(&op).unwrap()));
+
         // A coin bound to an onchain payout never gets an Ark payout.
         let l1_store = crate::storage::FileStorage::open(dir.join("l1.json")).unwrap();
         let mut l1_lock = res1.clone();

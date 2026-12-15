@@ -1674,9 +1674,10 @@ pub fn evaluate_and_sign_dispute_locked(
 }
 
 /// Store that the checkpoint of an Ark lock is released: the Ark payout can complete from then
-/// on, so the lock no longer gives way to an L1 payout (draft 5, P8). Returns whether this call
-/// moved the lock out of stage 1, so only that move is undone when publishing fails
-/// (`note_checkpoint_withheld`).
+/// on, so the lock no longer gives way to an L1 payout (draft 5, P8). Also when the release is for
+/// a v7 Round-2 fallback leaf, whose Ark transaction has another txid than the stage-1 lock.
+/// Returns whether this call moved the lock out of stage 1, so only that move is undone when
+/// publishing fails (`note_checkpoint_withheld`).
 pub fn note_checkpoint_released(
     storage: &crate::storage::FileStorage,
     vtxo_outpoint: &str,
@@ -1686,7 +1687,7 @@ pub fn note_checkpoint_released(
         return Ok(false);
     }
     match storage.get_dispute_lock(vtxo_outpoint) {
-        Some(lock) if is_ark_stage_one(&lock) && lock.txid_hex == res.txid_hex => {
+        Some(lock) if is_ark_stage_one(&lock) => {
             let mut done = res.clone();
             done.ark_stage_one = false;
             storage.replace_dispute_lock(vtxo_outpoint, done)?;
@@ -1697,7 +1698,8 @@ pub fn note_checkpoint_released(
 }
 
 /// Undo `note_checkpoint_released` when the release could not be published: nobody holds the
-/// checkpoint signature, so the lock is at stage 1 again and can give way to an L1 payout.
+/// checkpoint signature, so the lock is at stage 1 again and can give way to an L1 payout. Only
+/// for the release `res` itself, which `note_checkpoint_released` stored as the lock.
 pub fn note_checkpoint_withheld(
     storage: &crate::storage::FileStorage,
     vtxo_outpoint: &str,
@@ -1707,6 +1709,7 @@ pub fn note_checkpoint_withheld(
         if !lock.ark_signature_hex.is_empty()
             && !lock.ck_signature_hex.is_empty()
             && lock.txid_hex == res.txid_hex
+            && lock.ck_signature_hex == res.ck_signature_hex
         {
             let mut back = lock;
             back.ck_signature_hex.clear();

@@ -299,56 +299,77 @@ pub fn evaluate_and_lock_exit_request(
         now,
         ark_expires_at,
         storage,
-        None,
+        SlotState::default(),
     )
 }
 
-/// Whether a lock on `existing` may give way to a new slot (draft 5, P5). Only a slot that can
-/// never be priced (`existing_slot_prices`, the number of quorum attestations known for it, is
-/// below the threshold) gives way; a priced slot is finished by either party at its price, so
-/// moving it would only hand someone a second price. Never once this Nostracle signed a payout.
-/// - The counterparty: once the slot is over plus `SLOT_FENCE_SECS`.
-/// - The requester itself: only `REQUESTER_REPLACE_AFTER_SECS` after it.
-///
-/// The caller gives `existing_slot_prices` only once no Nostracle may still attest the slot.
+/// What this Nostracle knows about the slot a coin is locked to, for `may_replace_exit_lock`.
+/// `None`: unknown, for example when too few relays answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlotState {
+    /// Quorum attestations of the slot, counted once no Nostracle may still attest it.
+    pub prices: Option<usize>,
+    /// Quorum Nostracles that locked the coin to the slot (this one included), from their
+    /// `kind: 8882` records, counted once the slot and its fence are over.
+    pub locks: Option<usize>,
+}
+
+impl SlotState {
+    pub fn prices(prices: Option<usize>) -> Self {
+        Self {
+            prices,
+            locks: None,
+        }
+    }
+}
+
+/// Whether a lock on `existing` may give way to a new slot (draft 5, P5). Never once this
+/// Nostracle signed a payout for the coin. A slot that a quorum locked and priced is finished by
+/// either party at its price (P4); moving it would hand someone a second price.
+/// - The counterparty: once the slot, its interval and `SLOT_FENCE_SECS` are over, when the slot
+///   can never be priced (fewer prices than the threshold), or when fewer than the threshold
+///   locked it, so no quorum can ever sign it.
+/// - The requester itself: only when the slot can never be priced, and only
+///   `REQUESTER_REPLACE_AFTER_SECS` after it, so it cannot take a second look at the price.
 pub fn may_replace_exit_lock(
     existing: &ExitRequestLock,
     requester: &str,
     slot_interval_secs: u64,
     threshold: u8,
-    existing_slot_prices: Option<usize>,
+    slot_state: SlotState,
     signed: bool,
     now: u64,
 ) -> bool {
     if signed || slot_interval_secs == 0 {
         return false;
     }
+    let k = usize::from(threshold);
     let slot = existing.target_slot_epoch;
-    if !existing_slot_prices.is_some_and(|n| n < usize::from(threshold)) {
-        return false;
-    }
+    let unpriceable = slot_state.prices.is_some_and(|n| n < k);
     if !requester
         .trim()
         .eq_ignore_ascii_case(&existing.requester_pubkey_hex)
     {
-        return now
-            >= slot
-                .saturating_add(slot_interval_secs)
-                .saturating_add(SLOT_FENCE_SECS);
+        let sub_quorum = slot_state.locks.is_some_and(|n| n < k);
+        return (unpriceable || sub_quorum)
+            && now
+                >= slot
+                    .saturating_add(slot_interval_secs)
+                    .saturating_add(SLOT_FENCE_SECS);
     }
-    now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
+    unpriceable && now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS)
 }
 
 /// Same as `evaluate_and_lock_exit_request`, but a lock on another slot may give way to this one
-/// under the rules of `may_replace_exit_lock`. `existing_slot_prices` is the number of quorum
-/// attestations this Nostracle knows for the locked slot (`None`: unknown).
+/// under the rules of `may_replace_exit_lock`, with `existing_slot` what this Nostracle knows
+/// about the locked slot.
 pub fn evaluate_and_lock_exit_request_with_peer_state(
     oracle_sk: &SecretKey,
     req: &ExitRequest,
     now: u64,
     ark_expires_at: Option<u64>,
     storage: &FileStorage,
-    existing_slot_prices: Option<usize>,
+    existing_slot: SlotState,
 ) -> Result<ExitRequestLock> {
     ensure!(
         matches!(req.manifest_version, 6..=8),
@@ -418,7 +439,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             &requester,
             req.slot_interval_secs,
             req.oracle_quorum_threshold,
-            existing_slot_prices,
+            existing_slot,
             storage.get_dispute_lock(&req.vtxo_outpoint).is_some(),
             now,
         );
@@ -1049,9 +1070,12 @@ mod tests {
             st
         };
         let next_slot = |t: u64| ((t / 600) + 1) * 600;
-        let relock = |party: u8, t: u64, st: &FileStorage, prices: Option<usize>| {
+        let relock_state = |party: u8, t: u64, st: &FileStorage, state: SlotState| {
             let (r, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next_slot(t));
-            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, prices)
+            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, state)
+        };
+        let relock = |party: u8, t: u64, st: &FileStorage, prices: Option<usize>| {
+            relock_state(party, t, st, SlotState::prices(prices))
         };
 
         // The counterparty: never for a slot that can be priced, or while its count is unknown ...
@@ -1069,7 +1093,7 @@ mod tests {
         let storage4 = lock_at("events4.json");
         assert!(relock(0x33, slot5 + 7_200, &storage4, Some(2)).is_err());
         assert!(relock(0x33, slot5 + 7_200, &storage4, None).is_err());
-        // ... and for one that cannot, only an hour after it.
+        // ... and for one that cannot, only 2 hours after it.
         assert!(relock(
             0x33,
             slot5 + REQUESTER_REPLACE_AFTER_SECS - 1,
@@ -1086,13 +1110,35 @@ mod tests {
         .unwrap();
         assert_eq!(relocked.requester_pubkey_hex, xhex(0x33));
 
+        // A priced slot that fewer than the threshold locked can never be signed by a quorum:
+        // the counterparty may move it after the fence, the requester may not.
+        let storage6 = lock_at("events6.json");
+        let sub_quorum = SlotState {
+            prices: Some(2),
+            locks: Some(1),
+        };
+        let full_quorum = SlotState {
+            prices: Some(2),
+            locks: Some(2),
+        };
+        let unknown = SlotState {
+            prices: Some(2),
+            locks: None,
+        };
+        assert!(relock_state(0x44, fence + 9_000, &storage6, full_quorum).is_err());
+        assert!(relock_state(0x44, fence + 9_000, &storage6, unknown).is_err());
+        assert!(relock_state(0x33, slot5 + 9_000, &storage6, sub_quorum).is_err());
+        assert!(relock_state(0x44, fence - 1, &storage6, sub_quorum).is_err());
+        let moved = relock_state(0x44, fence, &storage6, sub_quorum).unwrap();
+        assert_eq!(moved.requester_pubkey_hex, xhex(0x44));
+
         // Nobody, once this Nostracle signed a payout for the coin.
         assert!(may_replace_exit_lock(
             &replaced,
             &xhex(0x33),
             600,
             2,
-            Some(0),
+            SlotState::prices(Some(0)),
             false,
             slot5 + 9_000
         ));
@@ -1101,7 +1147,7 @@ mod tests {
             &xhex(0x33),
             600,
             2,
-            Some(0),
+            SlotState::prices(Some(0)),
             true,
             slot5 + 9_000
         ));
@@ -1566,7 +1612,14 @@ mod tests {
         let relock = |party: u8, t: u64, st: &FileStorage| {
             let next = ((t / 600) + 1) * 600;
             let (r, _) = make_v6_exit_request("short", "USD", party, opened, ends_at, next);
-            evaluate_and_lock_exit_request_with_peer_state(&sk(0x21), &r, t, None, st, Some(1))
+            evaluate_and_lock_exit_request_with_peer_state(
+                &sk(0x21),
+                &r,
+                t,
+                None,
+                st,
+                SlotState::prices(Some(1)),
+            )
         };
         // The user, at once after the fence.
         let n1 = locked("n1.json");
