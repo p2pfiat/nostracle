@@ -620,6 +620,42 @@ pub fn exit_request_record(req: &ExitRequest, lock: &ExitRequestLock) -> (String
     (outpoint, content.to_string())
 }
 
+/// The slot of a peer's `kind: 8882` record (`exit_request_record`) for the contract of `req`,
+/// written by `author_hex`. `None` unless it names this coin and this manifest, its requester is
+/// the user or the LP, and it carries that requester's valid signature: a Nostracle cannot invent
+/// a lock to block or move an exit.
+pub fn peer_lock_record_slot(req: &ExitRequest, author_hex: &str, content: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|x| x.trim().to_lowercase())
+    };
+    if field("oracle_pubkey_hex")? != author_hex.trim().to_lowercase()
+        || field("vtxo_outpoint")? != req.vtxo_outpoint.trim().to_lowercase()
+    {
+        return None;
+    }
+    let manifest_hash = compute_manifest_hash_v6_fields(&manifest_view(req));
+    if field("manifest_hash_hex")? != hex::encode(manifest_hash) {
+        return None;
+    }
+    let requester = field("requester_pubkey_hex")?;
+    if requester != req.user_pubkey_hex.trim().to_lowercase()
+        && requester != req.lp_pubkey_hex.trim().to_lowercase()
+    {
+        return None;
+    }
+    let slot = v.get("target_slot_epoch").and_then(|x| x.as_u64())?;
+    let pk = XOnlyPublicKey::from_slice(&hex::decode(&requester).ok()?).ok()?;
+    let sig = SchnorrSig::from_slice(&hex::decode(field("exit_request_sig_hex")?).ok()?).ok()?;
+    let digest = compute_exit_request_hash(&manifest_hash, &requester, slot);
+    Secp256k1::verification_only()
+        .verify_schnorr(&sig, &Message::from_digest(digest), &pk)
+        .ok()?;
+    Some(slot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1570,6 +1606,42 @@ mod tests {
         assert_eq!(all, 60_000.0);
         assert_eq!(with_n2, 60_050.0);
         assert_eq!(with_n3, 59_950.0);
+    }
+
+    #[test]
+    fn peer_lock_records_must_be_signed_by_a_party() {
+        let dir = std::env::temp_dir().join(format!("nostracle-peer-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = FileStorage::open(dir.join("events.json")).unwrap();
+        let opened = 1_795_000_000u64;
+        let ends_at = opened + 86_400;
+        let now_lock = ends_at + 100;
+        let slot = ((now_lock / 600) + 1) * 600;
+        let (req, _) = make_v6_exit_request("short", "USD", 0x44, opened, ends_at, slot);
+        let lock = evaluate_and_lock_exit_request(&sk(0x21), &req, now_lock, None, &st).unwrap();
+        let (_, content) = exit_request_record(&req, &lock);
+        assert_eq!(
+            peer_lock_record_slot(&req, &xhex(0x21), &content),
+            Some(slot)
+        );
+
+        // Another author, another contract, or a record without the requester's signature.
+        assert_eq!(peer_lock_record_slot(&req, &xhex(0x22), &content), None);
+        let (other, _) = make_v6_exit_request("short", "EUR", 0x44, opened, ends_at, slot);
+        assert_eq!(peer_lock_record_slot(&other, &xhex(0x21), &content), None);
+        let mut v: serde_json::Value = serde_json::from_str(&content).unwrap();
+        v["target_slot_epoch"] = serde_json::json!(slot + 600);
+        assert_eq!(
+            peer_lock_record_slot(&req, &xhex(0x21), &v.to_string()),
+            None
+        );
+        let mut v: serde_json::Value = serde_json::from_str(&content).unwrap();
+        v["requester_pubkey_hex"] = serde_json::json!(xhex(0x21));
+        assert_eq!(
+            peer_lock_record_slot(&req, &xhex(0x21), &v.to_string()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// GAP C, closed by draft 5 P5. The LP locks S at N1 and N2 (k = 2 locks). N2 misses S, and

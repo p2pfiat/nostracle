@@ -1344,12 +1344,7 @@ impl Service {
                 .ok()?;
             let took_it = events.into_iter().any(|ev| {
                 ev.verify().is_ok()
-                    && serde_json::from_str::<serde_json::Value>(&ev.content).is_ok_and(|v| {
-                        v.get("vtxo_outpoint")
-                            .and_then(|x| x.as_str())
-                            .is_some_and(|op| op.trim().eq_ignore_ascii_case(&outpoint))
-                            && v.get("target_slot_epoch").and_then(|x| x.as_u64()) == Some(slot)
-                    })
+                    && blind::peer_lock_record_slot(req, &opk, &ev.content) == Some(slot)
             });
             if took_it {
                 locked.insert(opk);
