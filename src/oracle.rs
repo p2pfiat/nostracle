@@ -1363,7 +1363,8 @@ impl Service {
                 .await
                 .ok()?;
             for ev in events.into_iter() {
-                if ev.verify().is_err() {
+                // a relay may return events of another author
+                if ev.pubkey != author || ev.verify().is_err() {
                     continue;
                 }
                 if let Some((slot, requester)) = blind::peer_lock_record(req, &opk, &ev.content) {
