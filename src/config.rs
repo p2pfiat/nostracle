@@ -87,6 +87,8 @@ pub struct PeerApi {
     /// Tor's SOCKS proxy for calls to peers, `socks5h://host:port` (the `h`: `.onion` names are
     /// resolved by Tor, never by local DNS).
     pub tor_socks: Option<String>,
+    /// Peer addresses by pubkey (hex), which win over the peers' address events.
+    pub peers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

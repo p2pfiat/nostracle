@@ -1285,11 +1285,9 @@ mod tests {
         slot_epoch: u64,
         price: i64,
     ) -> SlotAttestationProof {
-        let dir = std::env::temp_dir().join(format!(
-            "nostracle-blind-proof-{oracle_sk_byte}-{slot_epoch}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        // a directory of its own: tests running side by side may make the same proof
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let storage = FileStorage::open(dir.join("events.json")).unwrap();
         let oracle = Oracle::from_signing_key(storage, sk(oracle_sk_byte)).unwrap();
         let ev_id = format!("{}-{slot_epoch}", fiat.pair());
@@ -1309,7 +1307,6 @@ mod tests {
         let ann_ev =
             announcement_event(&keys, &ann, &["wss://relay.example".into()], None).unwrap();
         let att_ev = attestation_event(&keys, &att, fiat.code(), ann_ev.id).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         SlotAttestationProof {
             announcement_event_json: ann_ev.as_json(),
             attestation_event_json: att_ev.as_json(),
@@ -2980,5 +2977,171 @@ mod tests {
         assert!(coin.manifest.lock_records.is_empty());
         assert_eq!(coin.manifest.vtxo_outpoint, req.vtxo_outpoint);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sign_intent_answers_and_the_senders_decision() {
+        use crate::intent::{
+            answer_intent, check_intent, decide, IntentStatus, Outcome, SignIntent,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let opened = 1_795_000_200u64;
+        let ends_at = opened + 86_400;
+        let slot = opened + 43_200;
+        let (exit_req, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
+        let mut manifest = manifest_view(&exit_req);
+        manifest.lock_records = vec![
+            test_lock_record(&exit_req, 0x21),
+            test_lock_record(&exit_req, 0x23),
+        ];
+        manifest.slot_attestations = vec![p1.clone(), p2, p3];
+        let intent = SignIntent {
+            manifest: manifest.clone(),
+            slot,
+            requester: xhex(0x33),
+            created_at: slot + 120,
+        };
+        let (n1, n2) = (xhex(0x21), xhex(0x22));
+
+        // The sender's own record, a `Cert_2` and priced attestations.
+        check_intent(&intent, &n1, &n2).unwrap();
+        assert!(check_intent(&intent, &n2, &n2).is_err()); // from itself
+        assert!(check_intent(&intent, &xhex(0x24), &n2).is_err()); // not in the quorum
+        let mut no_own = intent.clone();
+        no_own.manifest.lock_records = vec![test_lock_record(&exit_req, 0x23)];
+        assert!(check_intent(&no_own, &n1, &n2).is_err());
+        let mut no_cert = intent.clone();
+        no_cert.manifest.lock_records = vec![test_lock_record(&exit_req, 0x21)];
+        assert!(check_intent(&no_cert, &n1, &n2).is_err());
+        let mut one_price = intent.clone();
+        one_price.manifest.slot_attestations = vec![p1];
+        assert!(check_intent(&one_price, &n1, &n2).is_err());
+        let mut stranger = intent.clone();
+        stranger.requester = xhex(0x55);
+        assert!(check_intent(&stranger, &n1, &n2).is_err());
+
+        // `ok`: the receiver commits the slot and never fences it.
+        let fresh = FileStorage::open(dir.path().join("fresh.json")).unwrap();
+        let ok = answer_intent(&fresh, &intent, &n1, &n2);
+        assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
+        assert!(ok.answers(&intent));
+        assert!(fresh.is_committed(&exit_req.vtxo_outpoint, slot));
+        assert!(fresh.fence_slot(&exit_req.vtxo_outpoint, slot).is_err());
+        let mut later = intent.clone();
+        later.created_at += 1;
+        assert!(!ok.answers(&later));
+        assert_eq!(
+            answer_intent(&fresh, &no_cert, &n1, &n2).status,
+            IntentStatus::Invalid
+        );
+
+        // `fenced`
+        let fenced = FileStorage::open(dir.path().join("fenced.json")).unwrap();
+        fenced.fence_slot(&exit_req.vtxo_outpoint, slot).unwrap();
+        let f = answer_intent(&fenced, &intent, &n1, &n2);
+        assert_eq!(f.status, IntentStatus::Fenced);
+        assert!(!fenced.is_committed(&exit_req.vtxo_outpoint, slot));
+
+        // `earlier`: the receiver holds slot - 600, with its record
+        let earlier_slot = slot - 600;
+        let (earlier_req, _) =
+            make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, earlier_slot);
+        let holder = FileStorage::open(dir.path().join("holder.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &earlier_req, earlier_slot - 60, None, &holder)
+            .unwrap();
+        let record = test_lock_record(&earlier_req, 0x22);
+        holder
+            .keep_coin_record(
+                &earlier_req.vtxo_outpoint,
+                &manifest_view(&earlier_req),
+                &format!("8882|{earlier_slot}|{}", xhex(0x33)),
+                &record,
+            )
+            .unwrap();
+        let e = answer_intent(&holder, &intent, &n1, &n2);
+        assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
+        assert_eq!(e.lock_records, vec![record.clone()]);
+        assert!(!holder.is_committed(&exit_req.vtxo_outpoint, slot));
+
+        // The sender's decision.
+        let sender = FileStorage::open(dir.path().join("sender.json")).unwrap();
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), ok.clone())], &[], &sender),
+            Outcome::Sign
+        );
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), e.clone())], &[], &sender),
+            Outcome::Earlier {
+                slot: earlier_slot,
+                requester: xhex(0x33)
+            }
+        );
+        // an `earlier` that its own record does not back is ignored
+        let mut unbacked = e.clone();
+        unbacked.lock_records = vec![test_lock_record(&earlier_req, 0x23)];
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), unbacked)], &[], &sender),
+            Outcome::Sign
+        );
+        // nor one for a slot the sender fenced
+        let sender_fenced = FileStorage::open(dir.path().join("sender-fenced.json")).unwrap();
+        sender_fenced
+            .fence_slot(&exit_req.vtxo_outpoint, earlier_slot)
+            .unwrap();
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), e)], &[], &sender_fenced),
+            Outcome::Sign
+        );
+        // until C3, any fence stops the signature
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), ok), (xhex(0x23), f)], &[], &sender),
+            Outcome::Fenced { peer: xhex(0x23) }
+        );
+
+        // Over HTTP: a signed `sign-intent` gets a signed answer bound to it.
+        let served = FileStorage::open(dir.path().join("served.json")).unwrap();
+        let state = crate::peer_api::ApiState::new(served.clone(), sk(0x22));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, crate::peer_api::router(state)).await });
+        let http = reqwest::Client::new();
+        let now = crate::oracle::now();
+        let mut live = intent.clone();
+        live.created_at = now;
+        let env = crate::peer_api::Envelope::sign(
+            &sk(0x21),
+            "sign-intent",
+            crate::intent::SIGN_INTENT_PATH,
+            &live,
+            now,
+        )
+        .unwrap();
+        let answer = crate::intent::post_intent(&http, &url, &env, &n2)
+            .await
+            .unwrap();
+        assert_eq!(answer.status, IntentStatus::Ok, "{}", answer.reason);
+        assert!(answer.answers(&live));
+        assert!(served.is_committed(&exit_req.vtxo_outpoint, slot));
+        // an answer is only taken from the peer it was asked of
+        assert!(crate::intent::post_intent(&http, &url, &env, &xhex(0x23))
+            .await
+            .is_err());
+        // the intent's time must be the envelope's
+        let mut skewed = live.clone();
+        skewed.created_at -= 1;
+        let bad = crate::peer_api::Envelope::sign(
+            &sk(0x21),
+            "sign-intent",
+            crate::intent::SIGN_INTENT_PATH,
+            &skewed,
+            now,
+        )
+        .unwrap();
+        assert!(crate::intent::post_intent(&http, &url, &bad, &n2)
+            .await
+            .is_err());
     }
 }

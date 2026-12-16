@@ -106,9 +106,9 @@ pub struct Service {
     published_exit_reqs: RefCell<HashSet<String>>,
     topup: RefCell<TopUp>,
     backfill: RefCell<Backfill>,
-    /// Part C: the client for calls to peers, through Tor (`peer_api.tor_socks`).
-    #[allow(dead_code)] // used by the peer calls of C2
-    peer_http: Option<reqwest::Client>,
+    /// Part C: what a peer call needs (`peer_api.tor_socks` set), and the calls' shared state.
+    peer_ctx: Option<crate::intent::PeerCtx>,
+    peer_calls: crate::intent::PeerCalls,
 }
 
 /// May this event's attestation be published for everyone at time `t`?
@@ -179,6 +179,19 @@ impl Service {
             .transpose()
             .context("peer_api.tor_socks")?;
         let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
+        let peer_ctx = peer_http.map(|http| crate::intent::PeerCtx {
+            http,
+            nostr: nostr.clone(),
+            secret: key,
+            own_hex: hex::encode(dispute::oracle_xonly(&key).serialize()),
+            storage: oracle.storage.clone(),
+            overrides: cfg
+                .peer_api
+                .peers
+                .iter()
+                .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+                .collect(),
+        });
         Ok(Self {
             topup: RefCell::new(topup),
             backfill: RefCell::default(),
@@ -193,7 +206,8 @@ impl Service {
             zapper,
             last_zap_scan: Cell::new(0),
             seen_dispute_wraps: RefCell::new(HashSet::new()),
-            peer_http,
+            peer_ctx,
+            peer_calls: crate::intent::PeerCalls::default(),
         })
     }
 
@@ -1035,7 +1049,11 @@ impl Service {
                     rpc.params.slot_attestations =
                         self.supplement_slot_attestations(client, &rpc.params).await;
                     self.supplement_lock_records(client, &mut rpc.params).await;
-                    match self.check_onchain(&rpc.params).await {
+                    let checked = match self.sign_intent_gate(&rpc.params) {
+                        Ok(()) => self.check_onchain(&rpc.params).await,
+                        Err(e) => Err(e),
+                    };
+                    match checked {
                         Ok(()) => {
                             log::info!(
                                 "signing v6 blind dispute {} ({cur_code} @ slot {})",
@@ -1183,6 +1201,52 @@ impl Service {
 
     /// Before the first signature for a coin: it must be onchain, see `chain`. Later requests are
     /// for the same transaction and only complete it.
+    /// Part C, B1: before the first signature for a coin, tell the peers (`sign-intent`) and sign
+    /// only on their answers. The peers are asked in a task of its own; until they answered (or
+    /// Δ passed) the request is refused with "retry". Off without `peer_api.tor_socks`.
+    fn sign_intent_gate(&self, req: &dispute::DisputeRequest) -> Result<()> {
+        let Some(ctx) = &self.peer_ctx else {
+            return Ok(());
+        };
+        let storage = &self.oracle.storage;
+        if storage.get_dispute_lock(&req.vtxo_outpoint).is_some() {
+            return Ok(()); // the same payout again: already committed
+        }
+        let Some(lock) = storage.get_exit_lock(&req.vtxo_outpoint) else {
+            return Ok(()); // refused later: no Phase-1 lock
+        };
+        let mut manifest = req.clone();
+        if let Some(own) = self.own_lock_record(&req.vtxo_outpoint) {
+            if !manifest.lock_records.contains(&own) {
+                manifest.lock_records.push(own);
+            }
+        }
+        let intent = crate::intent::SignIntent {
+            manifest,
+            slot: lock.target_slot_epoch,
+            requester: lock.requester_pubkey_hex.trim().to_lowercase(),
+            created_at: now(),
+        };
+        if crate::intent::check_evidence(&intent, &ctx.own_hex).is_err() {
+            return Ok(()); // not signable yet: signing refuses it with its own reason
+        }
+        use crate::intent::Outcome;
+        match self.peer_calls.intent_outcome(ctx, intent, now()) {
+            Some(Outcome::Sign) => Ok(()),
+            None | Some(Outcome::Wait) => Err(anyhow!(
+                "asking the other Nostracles first (sign-intent); retry in a minute"
+            )),
+            Some(Outcome::Earlier { slot, requester }) => Err(anyhow!(
+                "a peer holds the earlier slot {slot} of this coin for {requester}; not signing slot {}",
+                lock.target_slot_epoch
+            )),
+            Some(Outcome::Fenced { peer }) => Err(anyhow!(
+                "Nostracle {peer} fenced slot {}; not signing it",
+                lock.target_slot_epoch
+            )),
+        }
+    }
+
     async fn check_onchain(&self, req: &dispute::DisputeRequest) -> Result<()> {
         if dispute::is_first_signature(&self.oracle_sk, req, now(), &self.oracle.storage)? {
             let locked = self
@@ -1245,11 +1309,37 @@ impl Service {
             let lock_wanted = new_slot && rpc.params.slot_interval_secs > 0 && unsigned;
             // The peers' locks on this coin (draft 5, P2 and P5); read only for a new or moved
             // lock. `None`: unknown.
-            let peer_locks = if lock_wanted {
+            let mut peer_locks = if lock_wanted {
                 self.peer_exit_locks(client, &view).await
             } else {
                 Some(vec![])
             };
+            // Part C, B0: the peers' own coin views, read over the peer API in a task of its own
+            // and used once they arrived; B1 catches what they miss.
+            if let (true, Some(ctx), Some(locks)) = (lock_wanted, &self.peer_ctx, &mut peer_locks) {
+                for (peer, json) in self.peer_calls.peer_view_records(ctx, &view, t) {
+                    if locks.iter().any(|p| p.record_json == json) {
+                        continue;
+                    }
+                    let Ok(ev) = Event::from_json(&json) else {
+                        continue;
+                    };
+                    if ev.pubkey.to_hex() != peer || ev.verify().is_err() {
+                        continue;
+                    }
+                    if let Some((slot, requester)) =
+                        blind::lock_record_of(&view, &peer, &ev.content)
+                    {
+                        locks.push(PeerLock {
+                            oracle: peer,
+                            slot,
+                            requester,
+                            locked_at: blind::record_locked_at(&ev.content),
+                            record_json: json,
+                        });
+                    }
+                }
+            }
             // The peers' records for the requested slot may make a `Cert_2`, so this Nostracle
             // can join it late (draft 5, P3).
             // All of them: each valid record counts in a `Cert_2` (part C, 3.5).
