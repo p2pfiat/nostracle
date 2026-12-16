@@ -46,6 +46,8 @@ pub const MAX_STATE_BYTES: usize = 192 * 1024;
 /// could otherwise make its own so large that an honest statement holding it is refused.
 pub const MAX_RECORD_BYTES: usize = 4 * 1024;
 pub const MAX_PROOF_BYTES: usize = 16 * 1024;
+/// The same for the contract terms (`terms`) in a state message.
+pub const MAX_TERMS_BYTES: usize = 48 * 1024;
 
 /// Why a round runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -157,8 +159,9 @@ pub fn earliest_start(manifest: &DisputeRequest, slot: u64, reason: Reason) -> u
 pub struct Facts {
     /// (Nostracle, requester) of the valid lock records on the slot.
     locks: BTreeSet<(String, String)>,
-    /// Per Nostracle, the prices it attested, the first two only. Two different ones show that it
-    /// is malicious, whichever two they are, so the sets still agree where it matters.
+    /// Per Nostracle, the first price it attested, and one more if that is the first to agree with
+    /// another Nostracle's (`agree`). Which first price a malicious one showed may differ between
+    /// Nostracles; whether two agree does not, as an honest one's price is in its own statement.
     prices: BTreeMap<String, BTreeSet<u64>>,
     /// (Nostracle, requester) of the commitments they state.
     committed: BTreeSet<(String, String)>,
@@ -178,7 +181,12 @@ impl Facts {
         for record in &statement.lock_records {
             new |= self.add_record(manifest, slot, record);
         }
-        for proof in &statement.slot_attestations {
+        // twice, so the order within a statement does not matter (`prices`)
+        for proof in statement
+            .slot_attestations
+            .iter()
+            .chain(&statement.slot_attestations)
+        {
             new |= self.add_proof(manifest, slot, proof);
         }
         if let Some(r) = &statement.committed_for {
@@ -222,8 +230,22 @@ impl Facts {
         ) else {
             return false;
         };
-        let seen = self.prices.entry(author).or_default();
-        seen.len() < 2 && seen.insert(price)
+        let counts = !self.prices.contains_key(&author)
+            || !self.two_agree()
+                && self
+                    .prices
+                    .iter()
+                    .any(|(a, ps)| *a != author && ps.iter().any(|p| agree(*p, price)));
+        counts && self.prices.entry(author).or_default().insert(price)
+    }
+
+    /// Whether two Nostracles attested prices that agree.
+    fn two_agree(&self) -> bool {
+        self.prices.iter().any(|(a, ps)| {
+            self.prices
+                .iter()
+                .any(|(b, qs)| a < b && ps.iter().any(|p| qs.iter().any(|q| agree(*p, *q))))
+        })
     }
 
     /// The parties for whom the slot has a `Cert_2`.
@@ -239,14 +261,7 @@ impl Facts {
     /// for some set of them: enough Nostracles, and two that stand alone must agree.
     fn priced(&self, manifest: &DisputeRequest) -> bool {
         let n = self.prices.len();
-        if n < blind::cert_size(manifest.oracle_quorum_threshold) {
-            return false;
-        }
-        if n > 2 || self.prices.values().any(|p| p.len() > 1) {
-            return true;
-        }
-        let p: Vec<f64> = self.prices.values().flatten().map(|p| *p as f64).collect();
-        (p[1] - p[0]).abs() / ((p[0] + p[1]) / 2.0) <= TWO_ORACLE_MAX_SPREAD
+        n >= blind::cert_size(manifest.oracle_quorum_threshold) && (n > 2 || self.two_agree())
     }
 
     /// What the round decides on these facts.
@@ -276,6 +291,7 @@ impl Statement {
     /// `MAX_STATE_BYTES` whatever a malicious Nostracle published.
     fn tidy(&self, manifest: &DisputeRequest, slot: u64) -> Self {
         let mut facts = Facts::default();
+        let proofs = &self.slot_attestations;
         Self {
             lock_records: self
                 .lock_records
@@ -283,15 +299,54 @@ impl Statement {
                 .filter(|r| facts.add_record(manifest, slot, r))
                 .cloned()
                 .collect(),
-            slot_attestations: self
-                .slot_attestations
+            slot_attestations: proofs
                 .iter()
+                .chain(proofs) // as in `Facts::add`
                 .filter(|p| facts.add_proof(manifest, slot, p))
                 .cloned()
                 .collect(),
             committed_for: self.committed_for.clone(),
         }
     }
+}
+
+/// Whether two prices alone can price a slot, as `blind::verify_slot_median_price` says.
+fn agree(a: u64, b: u64) -> bool {
+    let (a, b) = (a as f64, b as f64);
+    (a - b).abs() / ((a + b) / 2.0) <= TWO_ORACLE_MAX_SPREAD
+}
+
+/// The contract in `manifest` without what belongs to one request: transactions, signatures on
+/// them, records and attestations. The manifest hash covers none of those, so a malicious
+/// Nostracle could fill them until an honest one's own message is too large
+/// (Antigravity's review of PR 44).
+pub fn terms(manifest: &DisputeRequest) -> DisputeRequest {
+    let mut m = manifest.clone();
+    for s in [
+        &mut m.raw_tx_hex,
+        &mut m.raw_ck_tx_hex,
+        &mut m.checkpoint_tapscript_hex,
+        &mut m.final_ark_tx_b64,
+        &mut m.ark_stage,
+        &mut m.dispute_mode,
+    ] {
+        s.clear();
+    }
+    for s in [
+        &mut m.sighash_hex,
+        &mut m.ark_sighash_hex,
+        &mut m.ck_sighash_hex,
+        &mut m.user_exit_sig_hex,
+        &mut m.party_sig_hex,
+        &mut m.party_ark_sig_hex,
+        &mut m.party_ck_sig_hex,
+    ] {
+        *s = None;
+    }
+    m.near_ark_expiry = false;
+    m.lock_records.clear();
+    m.slot_attestations.clear();
+    m
 }
 
 fn parties(manifest: &DisputeRequest) -> BTreeSet<String> {
@@ -316,7 +371,13 @@ fn open_state(env: &Envelope) -> Result<(String, StateMsg)> {
         env.payload_json.len() <= MAX_STATE_BYTES,
         "the state message is too large"
     );
-    let (signer, msg): (String, StateMsg) = env.open_any_age(KIND_STATE, ROUND_PATH)?;
+    let (signer, mut msg): (String, StateMsg) = env.open_any_age(KIND_STATE, ROUND_PATH)?;
+    // what is left may still be padded (spaces, the fields of other versions): one limit for all
+    msg.manifest = terms(&msg.manifest);
+    ensure!(
+        serde_json::to_string(&msg.manifest)?.len() <= MAX_TERMS_BYTES,
+        "the contract terms are too large"
+    );
     ensure!(
         msg.manifest.manifest_version >= 6,
         "not a blind-oracle contract"
@@ -406,9 +467,7 @@ impl Round {
         now: u64,
     ) -> Result<(Self, Vec<Action>)> {
         let own = own_hex.trim().to_lowercase();
-        let mut manifest = manifest.clone();
-        manifest.lock_records.clear();
-        manifest.slot_attestations.clear();
+        let manifest = terms(manifest);
         let key = RoundKey {
             outpoint: manifest.vtxo_outpoint.trim().to_lowercase(),
             manifest_hash_hex: hex::encode(dispute::compute_manifest_hash_v6_fields(&manifest)),
@@ -738,7 +797,29 @@ mod tests {
         }
     }
 
+    /// A signed payout, as a dispute lock keeps it.
+    fn signed() -> dispute::DisputeResponse {
+        serde_json::from_value(serde_json::json!({
+            "contract_id": "c", "oracle_pubkey_hex": xhex(N[0]), "currency": "EUR",
+            "live_spot_price": 60_000.0, "user_payout_sats": 1, "lp_payout_sats": 1,
+            "bounty_sats": 0, "accrued_fiat": 0.0, "sighash_hex": "", "signature_hex": "",
+            "txid_hex": "t", "leaf_hash_hex": "",
+        }))
+        .unwrap()
+    }
+
     impl Coin {
+        /// N1's lock of the slot for the higher requester.
+        fn lock(&self) -> blind::ExitRequestLock {
+            serde_json::from_value(serde_json::json!({
+                "contract_id": "c", "vtxo_outpoint": self.manifest.vtxo_outpoint,
+                "manifest_hash_hex": self.key(Reason::SubQuorum).manifest_hash_hex,
+                "oracle_pubkey_hex": xhex(N[0]), "requester_pubkey_hex": self.hi,
+                "target_slot_epoch": SLOT, "exit_request_sig_hex": "", "locked_at": 1,
+            }))
+            .unwrap()
+        }
+
         fn says(
             &self,
             locks: &[(u8, usize)],
@@ -1233,6 +1314,28 @@ mod tests {
             coin.says(&[(n1, 1), (n3, 1)], &[(n1, 0), (n3, 1)], None),
         )];
         assert_eq!(decide(&apart, Reason::Unpriceable), RoundOutcome::Fence);
+        // nor do more of them by one Nostracle: no price set could ever sign the slot, and a
+        // kept slot never gives way (Antigravity's review of PR 44)
+        let junk = [(
+            n1,
+            coin.says(&[(n1, 1), (n3, 1)], &[(n1, 0), (n3, 1), (n3, 2)], None),
+        )];
+        assert_eq!(decide(&junk, Reason::Unpriceable), RoundOutcome::Fence);
+        // but junk cannot hide the price that did sign it, in whatever order it comes
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+            let mut prices: Vec<(u8, usize)> = order.iter().map(|i| (n3, *i)).collect();
+            prices.push((n1, 0));
+            let hidden = [(n1, coin.says(&[(n1, 1), (n3, 1)], &prices, None))];
+            assert_eq!(decide(&hidden, Reason::Unpriceable), keep(&coin.hi, true));
+            assert_eq!(
+                hidden[0]
+                    .1
+                    .tidy(&coin.manifest, SLOT)
+                    .slot_attestations
+                    .len(),
+                if order[0] == 0 { 2 } else { 3 }
+            );
+        }
 
         // Crossed `sign-intent`s: N1 is committed to one party, N2 to the other, and N3 takes
         // either side or both. One outcome each time.
@@ -1292,7 +1395,8 @@ mod tests {
         big.slot_attestations.extend(coin.proofs[&N[2]].clone());
         let tidy = big.tidy(&coin.manifest, SLOT);
         assert_eq!(tidy.lock_records.len(), 6);
-        assert_eq!(tidy.slot_attestations.len(), 4);
+        // N1 and N2 agree, so one price of N3 is enough
+        assert_eq!(tidy.slot_attestations.len(), 3);
         let largest_proof = coin.proofs[&N[0]][0].announcement_event_json.len()
             + coin.proofs[&N[0]][0].attestation_event_json.len();
         assert!(largest_proof < MAX_PROOF_BYTES / 2, "{largest_proof}");
@@ -1312,11 +1416,35 @@ mod tests {
         };
         // room for two proofs and two records of N3 at their limits, JSON escapes included
         let room = 2 * 2 * (MAX_PROOF_BYTES + MAX_RECORD_BYTES);
+        let room = room + MAX_TERMS_BYTES;
         assert!(
             env.payload_json.len() + room < MAX_STATE_BYTES,
             "{}",
             env.payload_json.len()
         );
+
+        // N3 starts a round and fills the contract it shows, in fields the manifest hash does not
+        // cover: N1, with a `Cert_2`, joins like N2, with nothing (Antigravity's review of PR 44).
+        type Fill = fn(&mut DisputeRequest, String);
+        let fills: [(Fill, usize, bool); 4] = [
+            (|m, s| m.raw_tx_hex = s, 180_000, true),
+            (|m, s| m.final_ark_tx_b64 = s, 180_000, true),
+            (|m, s| m.lock_records = vec![s], 180_000, true),
+            // left in the terms: the same limit for both
+            (|m, s| m.dispute_script_hex = s, 180_000, false),
+        ];
+        for (fill, size, joins) in fills {
+            let nothing = Statement::default();
+            let env = coin.state(N[2], N[2], t0, Reason::SubQuorum, nothing.clone());
+            let mut msg: StateMsg = serde_json::from_str(&env.payload_json).unwrap();
+            fill(&mut msg.manifest, "a".repeat(size));
+            let env = Envelope::sign(&sk(N[2]), KIND_STATE, ROUND_PATH, &msg, t0).unwrap();
+            let join = |n: u8, s: &Statement| {
+                Round::join(&sk(n), &xhex(n), &env, |_, _| s.clone(), t0 + 1)
+            };
+            assert_eq!(join(N[0], &small).is_ok(), joins);
+            assert_eq!(join(N[1], &nothing).is_ok(), joins);
+        }
     }
 
     #[tokio::test]
@@ -1351,23 +1479,11 @@ mod tests {
 
         // signed: neither fenced nor turned to the other requester
         let st3 = FileStorage::open(dir.path().join("db3.json")).unwrap();
-        let lock = serde_json::json!({
-            "contract_id": "c", "vtxo_outpoint": out, "manifest_hash_hex": key.manifest_hash_hex,
-            "oracle_pubkey_hex": xhex(N[0]), "requester_pubkey_hex": coin.hi,
-            "target_slot_epoch": SLOT, "exit_request_sig_hex": "", "locked_at": 1,
-        });
-        st3.record_exit_lock(&out, serde_json::from_value(lock).unwrap())
-            .unwrap();
-        let signed = serde_json::json!({
-            "contract_id": "c", "oracle_pubkey_hex": xhex(N[0]), "currency": "EUR",
-            "live_spot_price": 60_000.0, "user_payout_sats": 1, "lp_payout_sats": 1,
-            "bounty_sats": 0, "accrued_fiat": 0.0, "sighash_hex": "", "signature_hex": "",
-            "txid_hex": "t", "leaf_hash_hex": "",
-        });
-        st3.record_dispute_lock(&out, serde_json::from_value(signed).unwrap())
-            .unwrap();
+        st3.record_exit_lock(&out, coin.lock()).unwrap();
+        st3.record_dispute_lock(&out, signed()).unwrap();
         assert!(st3.apply_round(&gone, &RoundOutcome::Fence).is_err());
         assert!(st3.apply_round(&key, &keep(&coin.lo, true)).is_err());
+        assert!(st3.apply_round(&key, &keep(&coin.lo, false)).is_err());
         assert!(st3.rounds_for(&out).is_empty());
         st3.apply_round(&key, &keep(&coin.hi, true)).unwrap();
 
@@ -1416,6 +1532,20 @@ mod tests {
             .apply_round(&coin.key(Reason::SubQuorum), &RoundOutcome::Fence)
             .is_err());
         assert!(st.rounds_for(&out).is_empty());
+        // twice: a retry must not find what was never written
+        for _ in 0..2 {
+            assert!(st.record_exit_lock(&out, coin.lock()).is_err());
+            assert!(st.record_dispute_lock(&out, signed()).is_err());
+            assert!(st.replace_dispute_lock(&out, signed()).is_err());
+            assert!(st.freeze_slot("k", coin.proofs[&N[0]].clone()).is_err());
+            assert!(st
+                .keep_coin_record(&out, &coin.manifest, "8882|1|a", "{}")
+                .is_err());
+        }
+        assert!(st.get_exit_lock(&out).is_none());
+        assert!(st.get_dispute_lock(&out).is_none());
+        assert!(st.get_frozen_slot("k").is_none());
+        assert!(st.coin_records(&out).is_none());
         std::fs::remove_dir(&block).unwrap();
         st.commit_slot(&out, SLOT, &coin.lo).unwrap();
         assert!(FileStorage::open(&path).unwrap().is_committed(&out, SLOT));
