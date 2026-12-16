@@ -254,7 +254,10 @@ pub fn answer_intent(
             return answer;
         }
     }
-    match storage.commit_slot(&outpoint, intent.slot) {
+    // Committed for the intent's requester: this Nostracle may still join that lock (P4), and
+    // never moves to another. A slot fenced, or committed for the other requester, meanwhile is
+    // answered `fenced`: the sender must not sign it.
+    match storage.commit_slot(&outpoint, intent.slot, &intent.requester) {
         Ok(()) => IntentAnswer::to(intent, IntentStatus::Ok, ""),
         Err(e) => IntentAnswer::to(intent, IntentStatus::Fenced, format!("{e:#}")),
     }
@@ -395,10 +398,11 @@ impl PeerCalls {
             let outcome = calls.run_intent(&ctx, &intent).await;
             log::info!("sign-intent {key}: {outcome:?}");
             if outcome == Outcome::Sign {
-                if let Err(e) = ctx
-                    .storage
-                    .commit_slot(&intent.manifest.vtxo_outpoint, intent.slot)
-                {
+                if let Err(e) = ctx.storage.commit_slot(
+                    &intent.manifest.vtxo_outpoint,
+                    intent.slot,
+                    &intent.requester,
+                ) {
                     log::warn!("sign-intent {key}: {e:#}");
                 }
             }

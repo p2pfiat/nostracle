@@ -593,12 +593,20 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             now,
         ) || (joining
             && !signed
-            && !existing_slot.committed
-            && !storage.is_committed(&req.vtxo_outpoint, existing.target_slot_epoch)
-            && (existing.target_slot_epoch > req.target_slot_epoch
+            && ((!existing_slot.committed
+                && !storage.is_committed(&req.vtxo_outpoint, existing.target_slot_epoch)
+                && (existing.target_slot_epoch > req.target_slot_epoch
+                    || (existing.target_slot_epoch == req.target_slot_epoch
+                        && (!existing.certified
+                            || requester
+                                < existing.requester_pubkey_hex.trim().to_lowercase()))))
+                // Part C: a committed slot is never left, but its lock joins the requester it
+                // was committed for, so this Nostracle can co-sign that `Cert_2` (P4;
+                // Antigravity's re-review of PR 43).
                 || (existing.target_slot_epoch == req.target_slot_epoch
-                    && (!existing.certified
-                        || requester < existing.requester_pubkey_hex.trim().to_lowercase()))));
+                    && storage
+                        .committed_requester(&req.vtxo_outpoint, req.target_slot_epoch)
+                        .is_some_and(|r| r == requester))));
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -2749,7 +2757,8 @@ mod tests {
         // lock, for an earlier slot or for a lower requester on the same slot.
         let n2e = FileStorage::open(dir.join("n2e.json")).unwrap();
         evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2e).unwrap();
-        n2e.commit_slot(&lp_req.vtxo_outpoint, slot_s2).unwrap();
+        n2e.commit_slot(&lp_req.vtxo_outpoint, slot_s2, &xhex(0x44))
+            .unwrap();
         assert!(evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2e).is_err());
         assert!(
             evaluate_and_lock_exit_request(&sk(0x22), &user_s2_join, now_lp, None, &n2e).is_err()
@@ -2758,6 +2767,35 @@ mod tests {
         assert_eq!(kept.target_slot_epoch, slot_s2);
         assert_eq!(kept.requester_pubkey_hex, xhex(0x44));
         assert!(!n2e.is_fenced(&lp_req.vtxo_outpoint, slot_s2));
+
+        // But a slot committed for the user's payout (a peer's `sign-intent`) lets the LP's
+        // lock on it join the user's `Cert_2`, so N2 can co-sign it (P4; the re-review of
+        // PR 43). The slot stays, and the lock never moves to another requester again.
+        let n2f = FileStorage::open(dir.join("n2f.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2f).unwrap();
+        n2f.commit_slot(&lp_req.vtxo_outpoint, slot_s2, &xhex(0x33))
+            .unwrap();
+        assert!(n2f
+            .commit_slot(&lp_req.vtxo_outpoint, slot_s2, &xhex(0x44))
+            .is_err());
+        assert!(evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2f).is_err());
+        let joined =
+            evaluate_and_lock_exit_request(&sk(0x22), &user_s2_join, now_lp, None, &n2f).unwrap();
+        assert_eq!(joined.target_slot_epoch, slot_s2);
+        assert_eq!(joined.requester_pubkey_hex, xhex(0x33));
+        assert!(!n2f.is_fenced(&lp_req.vtxo_outpoint, slot_s2));
+        let mut lp_back = lp_req.clone();
+        lp_back.lock_records = vec![
+            test_lock_record(&lp_req, 0x21),
+            test_lock_record(&lp_req, 0x23),
+        ];
+        assert!(evaluate_and_lock_exit_request(&sk(0x22), &lp_back, now_lp, None, &n2f).is_err());
+        assert_eq!(
+            n2f.get_exit_lock(&lp_req.vtxo_outpoint)
+                .unwrap()
+                .requester_pubkey_hex,
+            xhex(0x33)
+        );
 
         // No flip-flop (Antigravity's re-review of PR 39): a malicious N3 that locked S2 for both
         // parties gives each a `Cert_2` with an honest peer. However the two are sent, in any
@@ -2912,10 +2950,10 @@ mod tests {
         let out = req.vtxo_outpoint.clone();
         {
             let st = FileStorage::open(&path).unwrap();
-            st.commit_slot(&out, slot).unwrap();
+            st.commit_slot(&out, slot, "").unwrap();
             assert!(st.fence_slot(&out, slot).is_err());
             st.fence_slot(&out, slot + 600).unwrap();
-            assert!(st.commit_slot(&out, slot + 600).is_err());
+            assert!(st.commit_slot(&out, slot + 600, "").is_err());
             let mut view = manifest_view(&req);
             view.lock_records = vec![test_lock_record(&req, 0x21)];
             st.keep_coin_record(&out, &view, "8882|1", "{\"kind\":8882}")
@@ -2939,7 +2977,7 @@ mod tests {
             };
             let held = FileStorage::open(dir.join("held.json")).unwrap();
             held.fence_and_lock(&out, lock_on(slot), true, &[]).unwrap();
-            held.commit_slot(&out, slot).unwrap();
+            held.commit_slot(&out, slot, "").unwrap();
             assert!(held
                 .fence_and_lock(&out, lock_on(slot + 600), true, &[])
                 .is_err());
@@ -3235,6 +3273,20 @@ mod tests {
         let alone = holder();
         let ok = answer_intent(&alone, &intent, &n1, &n2);
         assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
+        // committed for the higher requester: N2 may join that lock, never another
+        assert_eq!(
+            alone.committed_requester(&lo.vtxo_outpoint, slot),
+            Some(hi_key.clone())
+        );
+        let mut for_lo = intent.clone();
+        for_lo.requester = lo_key.clone();
+        for_lo.manifest.lock_records =
+            vec![test_lock_record(&lo, 0x21), test_lock_record(&lo, 0x23)];
+        // a later intent for the other requester on that slot is stopped
+        assert_eq!(
+            answer_intent(&alone, &for_lo, &n1, &n2).status,
+            IntentStatus::Fenced
+        );
 
         // With N3's record for (slot, lo) as well, it has a `Cert_2`: `earlier`, and the sender
         // reaches the same verdict from the answer and the records it knows.

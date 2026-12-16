@@ -98,6 +98,11 @@ struct State {
     /// round that decided to keep the slot). They never give way.
     #[serde(default)]
     committed: BTreeMap<String, BTreeSet<u64>>,
+    /// Part C: per `vtxo_outpoint` and committed slot, the requester it was committed for. On
+    /// that slot a lock may still move to this requester (a `Cert_2` join), never to another:
+    /// the requester sets who pays the fees, so it is part of the payout.
+    #[serde(default)]
+    committed_requesters: BTreeMap<String, BTreeMap<u64, String>>,
     /// Part C: per `vtxo_outpoint`, the contract terms and the signed `kind: 8882` / `kind: 8881`
     /// records this Nostracle published, to serve its peers directly.
     #[serde(default)]
@@ -346,6 +351,13 @@ impl FileStorage {
                             .eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()))
             })
             .map(|e| e.target_slot_epoch);
+        // another requester on the same slot is no move when the slot was committed for it
+        let to_committed = st
+            .committed_requesters
+            .get(&key)
+            .and_then(|m| m.get(&lock.target_slot_epoch))
+            .is_some_and(|r| r.eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()));
+        let moved_off = moved_off.filter(|s| !(*s == lock.target_slot_epoch && to_committed));
         if let Some(c) = committed {
             let hit = fence.iter().chain(moved_off.iter()).find(|s| c.contains(s));
             anyhow::ensure!(hit.is_none(), "slot {} of {key} is committed", hit.unwrap());
@@ -377,17 +389,48 @@ impl FileStorage {
     }
 
     /// Mark `slot` of `vtxo_outpoint` committed (part C). Refused for a fenced slot.
-    pub fn commit_slot(&self, vtxo_outpoint: &str, slot: u64) -> Result<()> {
+    ///
+    /// The slot is committed for `requester` (empty: none named). Refused when it is fenced, or
+    /// committed for another requester already.
+    pub fn commit_slot(&self, vtxo_outpoint: &str, slot: u64, requester: &str) -> Result<()> {
         let key = vtxo_outpoint.trim().to_lowercase();
+        let requester = requester.trim().to_lowercase();
         let mut st = self.state.lock().unwrap();
         anyhow::ensure!(
             !st.fences.get(&key).is_some_and(|f| f.contains(&slot)),
             "slot {slot} of {key} is fenced"
         );
-        if st.committed.entry(key).or_default().insert(slot) {
+        let mut changed = false;
+        if !requester.is_empty() {
+            let by_slot = st.committed_requesters.entry(key.clone()).or_default();
+            match by_slot.get(&slot) {
+                Some(r) => anyhow::ensure!(
+                    *r == requester,
+                    "slot {slot} of {key} is committed for requester {r}"
+                ),
+                None => {
+                    by_slot.insert(slot, requester);
+                    changed = true;
+                }
+            }
+        }
+        changed |= st.committed.entry(key).or_default().insert(slot);
+        if changed {
             self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(())
+    }
+
+    /// The requester `slot` of `vtxo_outpoint` was committed for, if one was named.
+    pub fn committed_requester(&self, vtxo_outpoint: &str, slot: u64) -> Option<String> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state
+            .lock()
+            .unwrap()
+            .committed_requesters
+            .get(&key)?
+            .get(&slot)
+            .cloned()
     }
 
     /// Whether `slot` of `vtxo_outpoint` is committed (part C).

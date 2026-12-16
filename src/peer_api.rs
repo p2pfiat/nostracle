@@ -632,7 +632,7 @@ mod tests {
         storage
             .fence_slot(&format!("{}:0", TXID.to_uppercase()), 1_200)
             .unwrap();
-        storage.commit_slot(&format!("{TXID}:0"), 600).unwrap();
+        storage.commit_slot(&format!("{TXID}:0"), 600, "").unwrap();
         let state = ApiState::new(storage, sk(0x21));
         let me = state.pubkey_hex.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
