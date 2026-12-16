@@ -106,6 +106,9 @@ pub struct Service {
     published_exit_reqs: RefCell<HashSet<String>>,
     topup: RefCell<TopUp>,
     backfill: RefCell<Backfill>,
+    /// Part C: the client for calls to peers, through Tor (`peer_api.tor_socks`).
+    #[allow(dead_code)] // used by the peer calls of C2
+    peer_http: Option<reqwest::Client>,
 }
 
 /// May this event's attestation be published for everyone at time `t`?
@@ -168,6 +171,13 @@ impl Service {
             _ => None,
         };
         let chain = Chain::new(http.clone(), &cfg.chain_urls, &cfg.ark_urls);
+        let peer_http = cfg
+            .peer_api
+            .tor_socks
+            .as_deref()
+            .map(crate::peer_api::tor_client)
+            .transpose()
+            .context("peer_api.tor_socks")?;
         let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
         Ok(Self {
             topup: RefCell::new(topup),
@@ -183,7 +193,33 @@ impl Service {
             zapper,
             last_zap_scan: Cell::new(0),
             seen_dispute_wraps: RefCell::new(HashSet::new()),
+            peer_http,
         })
+    }
+
+    /// Part C: serve the peer API in its own task, if `peer_api.listen` is set. The task shares
+    /// the storage and never touches the main loop.
+    pub fn spawn_peer_api(&self) {
+        let Some(listen) = self.cfg.peer_api.listen.clone() else {
+            return;
+        };
+        let state = crate::peer_api::ApiState::new(self.oracle.storage.clone(), self.oracle_sk);
+        tokio::spawn(async move {
+            if let Err(e) = crate::peer_api::serve(&listen, state).await {
+                log::error!("{e:#}");
+            }
+        });
+    }
+
+    /// Part C: publish this Nostracle's onion address (`kind: 30078`), if one is configured.
+    pub async fn publish_peer_address(&self) -> Result<()> {
+        let (Some(client), Some(url)) = (&self.nostr, &self.cfg.peer_api.onion_address) else {
+            return Ok(());
+        };
+        let ev = crate::peer_api::address_event(&self.oracle.nostr_keys(), url)?;
+        let ok = self.send(client, &ev).await.len();
+        log::info!("peer api address {url} accepted by {ok} relays");
+        Ok(())
     }
 
     pub async fn publish_profile(&self) -> Result<()> {

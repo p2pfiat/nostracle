@@ -84,3 +84,23 @@ fn explicit_series_still_get_the_blind_slot_series() {
     );
     cfg.check().unwrap();
 }
+
+#[test]
+fn the_peer_api_is_off_unless_configured() {
+    assert!(example().peer_api.listen.is_none());
+    let on = format!(
+        "{}\n[peer_api]\nlisten = \"0.0.0.0:8790\"\nonion_address = \"http://x.onion\"\ntor_socks = \"socks5h://172.30.90.10:9050\"\n",
+        include_str!("../config.example.toml")
+    );
+    let cfg: Config = toml::from_str(&on).unwrap();
+    assert_eq!(cfg.peer_api.listen.as_deref(), Some("0.0.0.0:8790"));
+    assert_eq!(
+        cfg.peer_api.tor_socks.as_deref(),
+        Some("socks5h://172.30.90.10:9050")
+    );
+    let typo = format!(
+        "{}\n[peer_api]\nlisen = \"x\"\n",
+        include_str!("../config.example.toml")
+    );
+    assert!(toml::from_str::<Config>(&typo).is_err());
+}

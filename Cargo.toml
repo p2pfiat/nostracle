@@ -10,8 +10,9 @@ repository = "https://github.com/p2pfiat/nostracle"
 kormir = { version = "1.1.2", features = ["nostr"] }
 nostr-sdk = { version = "0.44", features = ["nip59"] }
 lightning-invoice = "0.34"
-tokio = { version = "1", features = ["macros", "rt", "time", "signal"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "signal", "net", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

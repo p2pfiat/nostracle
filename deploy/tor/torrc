@@ -1,0 +1,15 @@
+# Peer API over Tor (part C). The addresses match deploy/docker-compose.peer-api.yml: Tor needs
+# IP addresses as targets, not container names.
+DataDirectory /var/lib/tor
+SocksPort 0.0.0.0:9050
+SocksPolicy accept 172.30.90.0/24
+SocksPolicy reject *
+
+HiddenServiceDir /var/lib/tor/nostracle-1
+HiddenServicePort 80 172.30.90.11:8790
+
+HiddenServiceDir /var/lib/tor/nostracle-2
+HiddenServicePort 80 172.30.90.12:8790
+
+HiddenServiceDir /var/lib/tor/nostracle-3
+HiddenServicePort 80 172.30.90.13:8790
