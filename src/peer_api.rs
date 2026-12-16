@@ -111,6 +111,34 @@ impl Envelope {
         env.sig = hex::encode(secp.sign_schnorr_no_aux_rand(&msg, &keypair).serialize());
         Ok(env)
     }
+
+    /// Whether the signature is the signer's.
+    fn verify(&self) -> Result<()> {
+        let pk =
+            XOnlyPublicKey::from_slice(&hex::decode(&self.signer).context("signer is not hex")?)
+                .context("signer is not a pubkey")?;
+        let sig = Signature::from_slice(&hex::decode(&self.sig).context("sig is not hex")?)
+            .context("sig is not a signature")?;
+        SECP.verify_schnorr(&sig, &Message::from_digest(self.digest()), &pk)
+            .map_err(|_| anyhow!("bad signature"))
+    }
+
+    /// The signer (lower case) and payload of a message of this type and path, however old. For
+    /// messages that carry their own time binding (a round's `started_at`) or that are kept as a
+    /// proof; anything else goes through [`open`].
+    pub fn open_any_age<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        path: &str,
+    ) -> Result<(String, T)> {
+        ensure!(
+            self.kind == kind && self.path == path,
+            "expected a {kind} message for {path}"
+        );
+        self.verify()?;
+        let payload = serde_json::from_str(&self.payload_json).context("not a valid payload")?;
+        Ok((self.signer.to_lowercase(), payload))
+    }
 }
 
 /// Check `env` and return its payload: the right type and path, the expected signer if one is
@@ -144,12 +172,7 @@ pub fn open(
         now <= env.served_at.saturating_add(DELTA_SECS),
         "older than {DELTA_SECS} s"
     );
-    let pk = XOnlyPublicKey::from_slice(&hex::decode(&env.signer).context("signer is not hex")?)
-        .context("signer is not a pubkey")?;
-    let sig = Signature::from_slice(&hex::decode(&env.sig).context("sig is not hex")?)
-        .context("sig is not a signature")?;
-    SECP.verify_schnorr(&sig, &Message::from_digest(env.digest()), &pk)
-        .map_err(|_| anyhow!("bad signature"))?;
+    env.verify()?;
     serde_json::from_str(&env.payload_json).context("payload is not JSON")
 }
 

@@ -688,6 +688,49 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     storage.fence_and_lock(&req.vtxo_outpoint, lock, replacing_abandoned, &fence)
 }
 
+fn slot_event_id(currency: &str, slot_epoch: u64) -> Result<String> {
+    let fiat = Fiat::from_code(currency.trim())
+        .with_context(|| format!("unsupported currency {currency}"))?;
+    Ok(format!("{}-{slot_epoch}", fiat.pair()))
+}
+
+/// The quorum Nostracle and the price of one attestation proof for `slot_epoch`.
+pub(crate) fn slot_proof_price(
+    currency: &str,
+    slot_epoch: u64,
+    oracle_pubkeys_hex: &[String],
+    proof: &SlotAttestationProof,
+) -> Result<(String, u64)> {
+    let expected_event_id = slot_event_id(currency, slot_epoch)?;
+    let ann_ev = Event::from_json(&proof.announcement_event_json)
+        .context("invalid slot announcement_event_json")?;
+    let att_ev = Event::from_json(&proof.attestation_event_json)
+        .context("invalid slot attestation_event_json")?;
+    let ann = nip88::verify_announcement(&ann_ev).context("invalid slot kind:88 announcement")?;
+    ensure!(
+        ann.oracle_event.event_id == expected_event_id,
+        "slot announcement event_id {} != expected {expected_event_id}",
+        ann.oracle_event.event_id
+    );
+    ensure!(
+        ann.oracle_event.event_maturity_epoch as u64 == slot_epoch,
+        "slot announcement maturity {} != {slot_epoch}",
+        ann.oracle_event.event_maturity_epoch
+    );
+    let (att, _signed_val) = nip88::verify_attestation(&att_ev, &ann_ev, &ann)
+        .context("invalid slot kind:89 attestation")?;
+    let oracle_hex = hex::encode(ann.oracle_public_key.serialize()).to_lowercase();
+    ensure!(
+        oracle_pubkeys_hex
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(&oracle_hex)),
+        "slot attestation oracle {oracle_hex} is not in manifest oracle_pubkeys_hex"
+    );
+    let price_u64 = decode_attested_price(&att)?;
+    ensure!(price_u64 > 0, "attested slot price must be > 0");
+    Ok((oracle_hex, price_u64))
+}
+
 /// Verify Nostr `kind: 88` + `kind: 89` attestation proofs for `slot_epoch`, enforce anti-omission
 /// & quorum rules, and return the exact deterministic slot settlement price `P_slot`.
 #[allow(clippy::too_many_arguments)]
@@ -705,9 +748,7 @@ pub fn verify_slot_median_price(
         now >= slot_epoch,
         "target slot {slot_epoch} has not matured yet (oracle time {now})"
     );
-    let fiat = Fiat::from_code(currency.trim())
-        .with_context(|| format!("unsupported currency {currency}"))?;
-    let expected_event_id = format!("{}-{slot_epoch}", fiat.pair());
+    let expected_event_id = slot_event_id(currency, slot_epoch)?;
     let quorum_set: HashSet<String> = oracle_pubkeys_hex
         .iter()
         .map(|p| p.trim().to_lowercase())
@@ -721,31 +762,8 @@ pub fn verify_slot_median_price(
 
     let mut prices_by_oracle: BTreeMap<String, f64> = BTreeMap::new();
     for proof in proofs {
-        let ann_ev = Event::from_json(&proof.announcement_event_json)
-            .context("invalid slot announcement_event_json")?;
-        let att_ev = Event::from_json(&proof.attestation_event_json)
-            .context("invalid slot attestation_event_json")?;
-        let ann =
-            nip88::verify_announcement(&ann_ev).context("invalid slot kind:88 announcement")?;
-        ensure!(
-            ann.oracle_event.event_id == expected_event_id,
-            "slot announcement event_id {} != expected {expected_event_id}",
-            ann.oracle_event.event_id
-        );
-        ensure!(
-            ann.oracle_event.event_maturity_epoch as u64 == slot_epoch,
-            "slot announcement maturity {} != {slot_epoch}",
-            ann.oracle_event.event_maturity_epoch
-        );
-        let (att, _signed_val) = nip88::verify_attestation(&att_ev, &ann_ev, &ann)
-            .context("invalid slot kind:89 attestation")?;
-        let oracle_hex = hex::encode(ann.oracle_public_key.serialize()).to_lowercase();
-        ensure!(
-            quorum_set.contains(&oracle_hex),
-            "slot attestation oracle {oracle_hex} is not in manifest oracle_pubkeys_hex"
-        );
-        let price_u64 = decode_attested_price(&att)?;
-        ensure!(price_u64 > 0, "attested slot price must be > 0");
+        let (oracle_hex, price_u64) =
+            slot_proof_price(currency, slot_epoch, oracle_pubkeys_hex, proof)?;
         ensure!(
             prices_by_oracle
                 .insert(oracle_hex.clone(), price_u64 as f64)
@@ -1151,7 +1169,7 @@ pub(crate) fn test_lock_record(req: &ExitRequest, peer: u8) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dispute::{
         compute_manifest_hash, dispute_rpc_reply_locked, evaluate_and_sign_dispute_locked,
@@ -1172,7 +1190,7 @@ mod tests {
     use kormir::Oracle;
     use nostr_sdk::Keys;
 
-    fn sk(b: u8) -> SecretKey {
+    pub(crate) fn sk(b: u8) -> SecretKey {
         SecretKey::from_slice(&[b; 32]).unwrap()
     }
 
@@ -1180,7 +1198,7 @@ mod tests {
         Keypair::from_secret_key(&Secp256k1::new(), &sk(b))
     }
 
-    fn xhex(b: u8) -> String {
+    pub(crate) fn xhex(b: u8) -> String {
         hex::encode(kp(b).x_only_public_key().0.serialize())
     }
 
@@ -1212,7 +1230,7 @@ mod tests {
         )
     }
 
-    fn make_v6_exit_request(
+    pub(crate) fn make_v6_exit_request(
         side: &str,
         currency: &str,
         requester: u8,
@@ -1287,7 +1305,7 @@ mod tests {
         (req, leaves)
     }
 
-    async fn make_slot_proof(
+    pub(crate) async fn make_slot_proof(
         oracle_sk_byte: u8,
         fiat: Fiat,
         slot_epoch: u64,
