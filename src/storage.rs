@@ -12,6 +12,8 @@
 
 use crate::blind::{ExitRequestLock, SlotAttestationProof};
 use crate::dispute::{DisputeRequest, DisputeResponse};
+use crate::peer_api::Envelope;
+use crate::round::{RoundKey, RoundOutcome};
 use anyhow::{Context, Result};
 use kormir::error::Error as KError;
 use kormir::storage::{OracleEventData, Storage};
@@ -107,6 +109,63 @@ struct State {
     /// records this Nostracle published, to serve its peers directly.
     #[serde(default)]
     coins: BTreeMap<String, CoinRecords>,
+    /// Part C, 3.4: per `vtxo_outpoint`, the rounds that decided on a slot.
+    #[serde(default)]
+    rounds: BTreeMap<String, Vec<StoredRound>>,
+}
+
+/// A round that was decided, with the Nostracles' signed words on its outcome (part C). Two of
+/// them are a proof for a Nostracle that missed the round (`round::outcome_proven`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredRound {
+    pub key: RoundKey,
+    pub outcome: RoundOutcome,
+    #[serde(default)]
+    pub proof: Vec<Envelope>,
+}
+
+/// What decides which slot of a coin may be signed, as it was before a change: put back when the
+/// change cannot be written, so memory never promises what a restart would forget.
+struct CoinBefore {
+    key: String,
+    lock: Option<ExitRequestLock>,
+    signed: Option<DisputeResponse>,
+    coin: Option<CoinRecords>,
+    fences: Option<BTreeSet<u64>>,
+    committed: Option<BTreeSet<u64>>,
+    requesters: Option<BTreeMap<u64, String>>,
+    rounds: Option<Vec<StoredRound>>,
+}
+
+impl CoinBefore {
+    fn of(st: &State, key: &str) -> Self {
+        Self {
+            key: key.to_string(),
+            lock: st.exit_locks.get(key).cloned(),
+            signed: st.dispute_locks.get(key).cloned(),
+            coin: st.coins.get(key).cloned(),
+            fences: st.fences.get(key).cloned(),
+            committed: st.committed.get(key).cloned(),
+            requesters: st.committed_requesters.get(key).cloned(),
+            rounds: st.rounds.get(key).cloned(),
+        }
+    }
+
+    fn put_back(self, st: &mut State) {
+        fn set<T>(map: &mut BTreeMap<String, T>, key: &str, old: Option<T>) {
+            match old {
+                Some(v) => map.insert(key.to_string(), v),
+                None => map.remove(key),
+            };
+        }
+        set(&mut st.exit_locks, &self.key, self.lock);
+        set(&mut st.dispute_locks, &self.key, self.signed);
+        set(&mut st.coins, &self.key, self.coin);
+        set(&mut st.fences, &self.key, self.fences);
+        set(&mut st.committed, &self.key, self.committed);
+        set(&mut st.committed_requesters, &self.key, self.requesters);
+        set(&mut st.rounds, &self.key, self.rounds);
+    }
 }
 
 /// What a Nostracle keeps of one coin for its peers (part C).
@@ -177,6 +236,14 @@ impl FileStorage {
         })
     }
 
+    /// Write the state, or put `before` back when that fails.
+    fn persist_or_undo(&self, st: &mut State, before: CoinBefore) -> Result<()> {
+        self.persist(st).map_err(|e| {
+            before.put_back(st);
+            anyhow::anyhow!("{e}")
+        })
+    }
+
     pub fn list_events(&self) -> Vec<OracleEventData> {
         self.state
             .lock()
@@ -241,8 +308,9 @@ impl FileStorage {
         if let Some(existing) = st.dispute_locks.get(&key) {
             return Ok(existing.clone());
         }
+        let before = CoinBefore::of(&st, &key);
         st.dispute_locks.insert(key, resp.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(resp)
     }
 
@@ -255,8 +323,9 @@ impl FileStorage {
     ) -> Result<DisputeResponse> {
         let key = vtxo_outpoint.trim().to_lowercase();
         let mut st = self.state.lock().unwrap();
+        let before = CoinBefore::of(&st, &key);
         st.dispute_locks.insert(key, resp.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(resp)
     }
 
@@ -276,7 +345,10 @@ impl FileStorage {
             return Ok(existing.clone());
         }
         st.frozen_slots.insert(key.to_string(), proofs.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Err(e) = self.persist(&st) {
+            st.frozen_slots.remove(key);
+            anyhow::bail!("{e}");
+        }
         Ok(proofs)
     }
 
@@ -297,8 +369,9 @@ impl FileStorage {
         if let Some(existing) = st.exit_locks.get(&key) {
             return Ok(existing.clone());
         }
+        let before = CoinBefore::of(&st, &key);
         st.exit_locks.insert(key, lock.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(lock)
     }
 
@@ -362,6 +435,7 @@ impl FileStorage {
             let hit = fence.iter().chain(moved_off.iter()).find(|s| c.contains(s));
             anyhow::ensure!(hit.is_none(), "slot {} of {key} is committed", hit.unwrap());
         }
+        let before = CoinBefore::of(&st, &key);
         if !fence.is_empty() {
             st.fences
                 .entry(key.clone())
@@ -369,7 +443,7 @@ impl FileStorage {
                 .extend(fence.iter().copied());
         }
         st.exit_locks.insert(key, lock.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(lock)
     }
 
@@ -382,8 +456,9 @@ impl FileStorage {
             !st.committed.get(&key).is_some_and(|c| c.contains(&slot)),
             "slot {slot} of {key} is committed"
         );
+        let before = CoinBefore::of(&st, &key);
         if st.fences.entry(key).or_default().insert(slot) {
-            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.persist_or_undo(&mut st, before)?;
         }
         Ok(())
     }
@@ -400,25 +475,133 @@ impl FileStorage {
             !st.fences.get(&key).is_some_and(|f| f.contains(&slot)),
             "slot {slot} of {key} is fenced"
         );
-        let mut changed = false;
-        if !requester.is_empty() {
-            let by_slot = st.committed_requesters.entry(key.clone()).or_default();
-            match by_slot.get(&slot) {
-                Some(r) => anyhow::ensure!(
-                    *r == requester,
-                    "slot {slot} of {key} is committed for requester {r}"
-                ),
-                None => {
-                    by_slot.insert(slot, requester);
-                    changed = true;
-                }
-            }
+        if let Some(r) = st
+            .committed_requesters
+            .get(&key)
+            .and_then(|m| m.get(&slot))
+            .filter(|r| !requester.is_empty() && **r != requester)
+        {
+            anyhow::bail!("slot {slot} of {key} is committed for requester {r}");
         }
-        changed |= st.committed.entry(key).or_default().insert(slot);
+        let before = CoinBefore::of(&st, &key);
+        let mut changed = st.committed.entry(key.clone()).or_default().insert(slot);
+        if !requester.is_empty() {
+            changed |= st
+                .committed_requesters
+                .entry(key)
+                .or_default()
+                .insert(slot, requester)
+                .is_none();
+        }
         if changed {
-            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.persist_or_undo(&mut st, before)?;
         }
         Ok(())
+    }
+
+    /// Store what a round decided, and do it, in one write (part C, 3.4): fence the slot, or
+    /// commit it for the requester the round kept.
+    ///
+    /// A round may move a commitment to the other requester, never once this Nostracle signed. Anything that contradicts what it already did is refused and nothing is
+    /// written: that cannot happen while the honest Nostracles reach each other, so it fails
+    /// closed.
+    pub fn apply_round(&self, round: &RoundKey, outcome: &RoundOutcome) -> Result<()> {
+        let key = round.outpoint.trim().to_lowercase();
+        let slot = round.slot;
+        let mut st = self.state.lock().unwrap();
+        if let Some(r) = st
+            .rounds
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .find(|r| r.key == *round)
+        {
+            anyhow::ensure!(
+                r.outcome == *outcome,
+                "a round on slot {slot} of {key} was decided differently before"
+            );
+            return Ok(());
+        }
+        let fenced = st.fences.get(&key).is_some_and(|f| f.contains(&slot));
+        let committed = st.committed.get(&key).is_some_and(|c| c.contains(&slot));
+        // the requester this Nostracle signed the slot for, if it did
+        let signed_for = st
+            .exit_locks
+            .get(&key)
+            .filter(|l| l.target_slot_epoch == slot && st.dispute_locks.contains_key(&key))
+            .map(|l| l.requester_pubkey_hex.trim().to_lowercase());
+        match outcome {
+            RoundOutcome::Fence => anyhow::ensure!(
+                !committed && signed_for.is_none(),
+                "a round fenced slot {slot} of {key}, which is committed here"
+            ),
+            RoundOutcome::Keep { requester, .. } => {
+                anyhow::ensure!(
+                    !fenced,
+                    "a round kept slot {slot} of {key}, which is fenced here"
+                );
+                anyhow::ensure!(
+                    signed_for
+                        .as_ref()
+                        .is_none_or(|r| r.eq_ignore_ascii_case(requester.trim())),
+                    "a round kept slot {slot} of {key} for {requester}; it is signed for {} here",
+                    signed_for.as_deref().unwrap_or_default()
+                );
+            }
+        }
+        let before = CoinBefore::of(&st, &key);
+        match outcome {
+            RoundOutcome::Fence => {
+                st.fences.entry(key.clone()).or_default().insert(slot);
+            }
+            RoundOutcome::Keep {
+                requester,
+                priced: true,
+            } => {
+                st.committed.entry(key.clone()).or_default().insert(slot);
+                st.committed_requesters
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(slot, requester.trim().to_lowercase());
+            }
+            // locked but not priced: an `unpriceable` round may still fence it
+            RoundOutcome::Keep { priced: false, .. } => {}
+        }
+        st.rounds.entry(key).or_default().push(StoredRound {
+            key: round.clone(),
+            outcome: outcome.clone(),
+            proof: vec![],
+        });
+        self.persist_or_undo(&mut st, before)
+    }
+
+    /// Add a Nostracle's signed word to a decided round, one per signer. The caller checked it.
+    pub fn add_round_proof(&self, round: &RoundKey, word: Envelope) -> Result<()> {
+        let key = round.outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        let before = CoinBefore::of(&st, &key);
+        let Some(r) = st
+            .rounds
+            .get_mut(&key)
+            .and_then(|rs| rs.iter_mut().find(|r| r.key == *round))
+        else {
+            anyhow::bail!("no such round was decided here");
+        };
+        if r.proof
+            .iter()
+            .any(|w| w.signer.eq_ignore_ascii_case(&word.signer))
+        {
+            return Ok(());
+        }
+        r.proof.push(word);
+        self.persist_or_undo(&mut st, before)
+    }
+
+    /// The rounds decided for `vtxo_outpoint` (part C).
+    pub fn rounds_for(&self, vtxo_outpoint: &str) -> Vec<StoredRound> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let st = self.state.lock().unwrap();
+        st.rounds.get(&key).cloned().unwrap_or_default()
     }
 
     /// The requester `slot` of `vtxo_outpoint` was committed for, if one was named.
@@ -459,6 +642,7 @@ impl FileStorage {
         let mut terms = manifest.clone();
         terms.lock_records.clear();
         terms.slot_attestations.clear();
+        let before = CoinBefore::of(&st, &key);
         let coin = st.coins.entry(key).or_insert_with(|| CoinRecords {
             manifest: terms,
             records: BTreeMap::new(),
@@ -466,7 +650,7 @@ impl FileStorage {
         if !coin.records.contains_key(record_key) {
             coin.records
                 .insert(record_key.to_string(), record_json.to_string());
-            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.persist_or_undo(&mut st, before)?;
         }
         Ok(())
     }
