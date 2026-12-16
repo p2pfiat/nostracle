@@ -1,6 +1,8 @@
 # Peer API over Tor (build step 3, part C), on top of the three-Nostracle compose file:
 #   docker compose -f docker-compose.yml -f deploy/docker-compose.peer-api.yml up -d --build
-# No port is published on the host. See deploy/tor/README.md.
+# No port is published on the host. The Nostracles stay on the default network too.
+# Check first that 172.30.90.0/24 is free: docker network inspect $(docker network ls -q) | grep Subnet
+# See deploy/tor/README.md.
 services:
   tor:
     build: deploy/tor
@@ -15,16 +17,19 @@ services:
 
   nostracle:
     networks:
+      default: {}
       peerapi:
         ipv4_address: 172.30.90.11
 
   nostracle-2:
     networks:
+      default: {}
       peerapi:
         ipv4_address: 172.30.90.12
 
   nostracle-3:
     networks:
+      default: {}
       peerapi:
         ipv4_address: 172.30.90.13
 

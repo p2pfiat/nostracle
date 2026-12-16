@@ -59,6 +59,11 @@ pub struct Envelope {
     pub sig: String,
 }
 
+/// One context for every signature and check (Antigravity's review of PR 42: a new one per
+/// request costs CPU under a flood).
+static SECP: std::sync::LazyLock<Secp256k1<kormir::bitcoin::secp256k1::All>> =
+    std::sync::LazyLock::new(Secp256k1::new);
+
 fn tagged_hash(data: &[u8]) -> [u8; 32] {
     let tag = sha256::Hash::hash(TAG.as_bytes());
     let mut engine = sha256::Hash::engine();
@@ -90,8 +95,8 @@ impl Envelope {
         payload: &impl Serialize,
         now: u64,
     ) -> Result<Self> {
-        let secp = Secp256k1::new();
-        let keypair = Keypair::from_secret_key(&secp, secret);
+        let secp = &*SECP;
+        let keypair = Keypair::from_secret_key(secp, secret);
         let mut env = Self {
             kind: kind.to_string(),
             path: path.to_string(),
@@ -141,8 +146,7 @@ pub fn open(
         .context("signer is not a pubkey")?;
     let sig = Signature::from_slice(&hex::decode(&env.sig).context("sig is not hex")?)
         .context("sig is not a signature")?;
-    Secp256k1::verification_only()
-        .verify_schnorr(&sig, &Message::from_digest(env.digest()), &pk)
+    SECP.verify_schnorr(&sig, &Message::from_digest(env.digest()), &pk)
         .map_err(|_| anyhow!("bad signature"))?;
     serde_json::from_str(&env.payload_json).context("payload is not JSON")
 }
@@ -213,7 +217,7 @@ pub struct ApiState {
 impl ApiState {
     pub fn new(storage: FileStorage, secret: SecretKey) -> Self {
         let pubkey_hex = hex::encode(
-            Keypair::from_secret_key(&Secp256k1::new(), &secret)
+            Keypair::from_secret_key(&SECP, &secret)
                 .x_only_public_key()
                 .0
                 .serialize(),
@@ -284,7 +288,7 @@ async fn coin(State(st): State<ApiState>, Path(outpoint): Path<String>) -> ApiRe
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let outpoint = outpoint.trim().to_lowercase();
-    if outpoint.len() > 80 {
+    if !valid_outpoint(&outpoint) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let s = &st.storage;
@@ -330,24 +334,56 @@ async fn slot(
     st.signed("slot", &slot_path(fiat.code(), slot), &view)
 }
 
+/// `txid:vout`: 64 hex digits, a colon and a number.
+fn valid_outpoint(outpoint: &str) -> bool {
+    let Some((txid, vout)) = outpoint.split_once(':') else {
+        return false;
+    };
+    txid.len() == 64
+        && txid.chars().all(|c| c.is_ascii_hexdigit())
+        && !vout.is_empty()
+        && vout.len() <= 10
+        && vout.chars().all(|c| c.is_ascii_digit())
+}
+
 /// The `kind: 30078` event that publishes this Nostracle's onion address.
 pub fn address_event(keys: &Keys, url: &str) -> Result<Event> {
-    ensure!(valid_peer_url(url), "not an http(s) URL: {url}");
+    ensure!(
+        valid_onion_url(url),
+        "not an http://<v3 onion> address: {url}"
+    );
     let content = serde_json::json!({ "url": url.trim() }).to_string();
     Ok(EventBuilder::new(Kind::Custom(KIND_PEER_ADDRESS), content)
         .tag(Tag::identifier(PEER_ADDRESS_D))
         .sign_with_keys(keys)?)
 }
 
-fn valid_peer_url(url: &str) -> bool {
-    let url = url.trim();
-    (url.starts_with("http://") || url.starts_with("https://"))
-        && url.len() <= 200
-        && !url.chars().any(char::is_whitespace)
+/// `http://<56 base32 characters>.onion`, with an optional port and nothing else: no user,
+/// path, query or fragment. A malicious peer must not be able to send honest Nostracles to a
+/// clearnet host through Tor exits (Antigravity's review of PR 42). Addresses from the config
+/// (`peer_api.peers`) are not limited this way.
+pub fn valid_onion_url(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    let Some(label) = host.strip_suffix(".onion") else {
+        return false;
+    };
+    label.len() == 56
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|n| n > 0))
 }
 
 /// A peer's address from `events`: its valid `kind: 30078` event with our `d` tag and the
-/// highest `created_at`. A wrong address costs only liveness: every answer is signed.
+/// highest `created_at` (the lowest id on a tie, as NIP-01 orders replaceable events). A wrong
+/// address costs only liveness: every answer is signed.
 pub fn peer_address(events: &[Event], author_hex: &str) -> Option<String> {
     events
         .iter()
@@ -357,7 +393,7 @@ pub fn peer_address(events: &[Event], author_hex: &str) -> Option<String> {
                 && e.tags.identifier() == Some(PEER_ADDRESS_D)
                 && e.verify().is_ok()
         })
-        .max_by_key(|e| e.created_at)
+        .max_by(|a, b| a.created_at.cmp(&b.created_at).then(b.id.cmp(&a.id)))
         .and_then(|e| {
             serde_json::from_str::<serde_json::Value>(&e.content)
                 .ok()?
@@ -365,7 +401,7 @@ pub fn peer_address(events: &[Event], author_hex: &str) -> Option<String> {
                 .as_str()
                 .map(|u| u.trim().to_string())
         })
-        .filter(|u| valid_peer_url(u))
+        .filter(|u| valid_onion_url(u))
 }
 
 /// The HTTP client for calls to peers: through Tor's SOCKS proxy only (`socks5h://`, so
@@ -377,6 +413,7 @@ pub fn tor_client(socks: &str) -> Result<reqwest::Client> {
     );
     Ok(reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(socks.trim())?)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(ATTEMPT_SECS))
         .user_agent(concat!("nostracle/", env!("CARGO_PKG_VERSION")))
         .build()?)
@@ -439,21 +476,24 @@ mod tests {
             .signer
     }
 
+    const OLD: &str = "http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion";
+    const NEW: &str = "http://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.onion";
+
     #[test]
     fn the_address_event_is_read_back_latest_first() {
         let keys = Keys::new(nostr_sdk::SecretKey::from_slice(&[0x21; 32]).unwrap());
         let old = EventBuilder::new(
             Kind::Custom(KIND_PEER_ADDRESS),
-            r#"{"url":"http://old.onion"}"#,
+            format!(r#"{{"url":"{OLD}"}}"#),
         )
         .tag(Tag::identifier(PEER_ADDRESS_D))
         .custom_created_at(nostr_sdk::Timestamp::from(1_000))
         .sign_with_keys(&keys)
         .unwrap();
-        let new = address_event(&keys, "http://new.onion").unwrap();
+        let new = address_event(&keys, NEW).unwrap();
         let other_d = EventBuilder::new(
             Kind::Custom(KIND_PEER_ADDRESS),
-            r#"{"url":"http://elsewhere.onion"}"#,
+            format!(r#"{{"url":"{NEW}x"}}"#),
         )
         .tag(Tag::identifier("something-else"))
         .sign_with_keys(&keys)
@@ -461,14 +501,36 @@ mod tests {
         let author = keys.public_key().to_hex();
         assert_eq!(
             peer_address(&[old.clone(), new, other_d], &author).as_deref(),
-            Some("http://new.onion")
+            Some(NEW)
         );
         assert_eq!(
             peer_address(std::slice::from_ref(&old), &author).as_deref(),
-            Some("http://old.onion")
+            Some(OLD)
         );
         assert!(peer_address(&[old], &"00".repeat(32)).is_none());
         assert!(address_event(&keys, "ftp://x.onion").is_err());
+        // only a v3 onion, with nothing after its port
+        for bad in [
+            "http://example.com",
+            "https://new.onion",
+            "http://abc.onion",
+            &format!("{NEW}/path"),
+            &format!("{NEW}?q=1"),
+            &format!("http://user@{}", &NEW[7..]),
+        ] {
+            assert!(!valid_onion_url(bad), "{bad}");
+        }
+        assert!(valid_onion_url(&format!("{NEW}:8080")));
+        assert!(valid_onion_url(&format!("{NEW}/")));
+        // a clearnet address in a peer's event is ignored
+        let clearnet = EventBuilder::new(
+            Kind::Custom(KIND_PEER_ADDRESS),
+            r#"{"url":"http://example.com"}"#,
+        )
+        .tag(Tag::identifier(PEER_ADDRESS_D))
+        .sign_with_keys(&keys)
+        .unwrap();
+        assert!(peer_address(&[clearnet], &author).is_none());
     }
 
     #[test]
@@ -478,27 +540,28 @@ mod tests {
         assert!(tor_client("http://tor:9050").is_err());
     }
 
+    const TXID: &str = "abababababababababababababababababababababababababababababababab";
+
     #[tokio::test(flavor = "current_thread")]
     async fn the_server_answers_signed_views() {
         let dir = tempfile::tempdir().unwrap();
         let storage = FileStorage::open(dir.path().join("db.json")).unwrap();
-        storage.fence_slot("AB:0", 1_200).unwrap();
-        storage.commit_slot("ab:0", 600).unwrap();
+        storage
+            .fence_slot(&format!("{}:0", TXID.to_uppercase()), 1_200)
+            .unwrap();
+        storage.commit_slot(&format!("{TXID}:0"), 600).unwrap();
         let state = ApiState::new(storage, sk(0x21));
         let me = state.pubkey_hex.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, router(state)).await });
         let http = reqwest::Client::new();
-        let get = |path: &'static str| {
+        let get_url = |path: &str| {
             let http = http.clone();
-            async move {
-                http.get(format!("http://{addr}{path}"))
-                    .send()
-                    .await
-                    .unwrap()
-            }
+            let url = format!("http://{addr}{path}");
+            async move { http.get(url).send().await.unwrap() }
         };
+        let get = |path: &'static str| get_url(path);
         let now = crate::oracle::now();
 
         let info: Envelope = get("/v1/info").await.json().await.unwrap();
@@ -506,9 +569,18 @@ mod tests {
         assert_eq!(v["pubkey"], me);
 
         // `:` and `%3A`, any case: one canonical coin
-        for path in ["/v1/coins/ab:0", "/v1/coins/AB%3A0"] {
-            let env: Envelope = get(path).await.json().await.unwrap();
-            let v = open(&env, "coin", &coin_path("ab:0"), Some(&me), now).unwrap();
+        let colon = format!("/v1/coins/{TXID}:0");
+        let encoded = format!("/v1/coins/{}%3A0", TXID.to_uppercase());
+        for path in [colon, encoded] {
+            let env: Envelope = get_url(&path).await.json().await.unwrap();
+            let v = open(
+                &env,
+                "coin",
+                &coin_path(&format!("{TXID}:0")),
+                Some(&me),
+                now,
+            )
+            .unwrap();
             let view: CoinView = serde_json::from_value(v).unwrap();
             assert_eq!(view.fences, vec![1_200]);
             assert_eq!(view.committed, vec![600]);
@@ -530,5 +602,14 @@ mod tests {
         assert_eq!(view.event_id, "btcusd-1800000000");
         assert!(view.announcement.is_none());
         assert_eq!(get("/v1/slots/gbp/1").await.status(), StatusCode::NOT_FOUND);
+        // not an outpoint
+        assert_eq!(
+            get("/v1/coins/ab:0").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            get("/v1/coins/..%2Fx").await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
