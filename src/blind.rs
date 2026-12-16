@@ -1564,6 +1564,24 @@ mod tests {
             "not json".into(),
         ];
         cert_err(&bad_cert);
+        // Part C: the slot committed for the other requester (another payout: it sets who pays the
+        // fees) is never signed for this one; committed for this one, it is.
+        let other = FileStorage::open(dir.join("other_requester.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &other).unwrap();
+        other
+            .commit_slot(&exit_req.vtxo_outpoint, slot, &xhex(0x44))
+            .unwrap();
+        let err =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &other)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("committed for requester"),
+            "{err:#}"
+        );
+        assert!(other.get_dispute_lock(&exit_req.vtxo_outpoint).is_none());
+        storage
+            .commit_slot(&exit_req.vtxo_outpoint, slot, &xhex(0x33))
+            .unwrap();
         let res =
             evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &storage)
                 .unwrap();
@@ -3320,6 +3338,77 @@ mod tests {
         );
         // without N3's record, the answerer's alone is no `Cert_2`
         assert_eq!(decide(&intent, &[(n2, e)], &[], &sender), Outcome::Sign);
+    }
+
+    /// Two `sign-intent`s that cross: N1 holds (slot, lo) and N2 (slot, hi), both with N3's
+    /// record. Each commits the slot for the other's requester and answers `ok`, so both senders
+    /// decide to sign. Neither may: that would be two payouts.
+    #[tokio::test]
+    async fn crossed_sign_intents_never_sign_two_requesters() {
+        use crate::intent::{
+            answer_intent, decide, settle_outcome, IntentStatus, Outcome, SignIntent,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let opened = 1_795_000_200u64;
+        let ends_at = opened + 42_600;
+        let slot = opened + 43_200;
+        let (a, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let (b, _) = make_v6_exit_request("short", "EUR", 0x44, opened, ends_at, slot);
+        let (lo, hi) = if xhex(0x33) < xhex(0x44) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let proofs = vec![
+            make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await,
+            make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await,
+            make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await,
+        ];
+        let side = |req: &ExitRequest, own: u8| {
+            let st = FileStorage::open(dir.path().join(format!("{}.json", rand_name()))).unwrap();
+            evaluate_and_lock_exit_request(&sk(own), req, slot - 60, None, &st).unwrap();
+            let requester = req.requester_pubkey_hex.trim().to_lowercase();
+            st.keep_coin_record(
+                &req.vtxo_outpoint,
+                &manifest_view(req),
+                &format!("8882|{slot}|{requester}"),
+                &test_lock_record(req, own),
+            )
+            .unwrap();
+            let mut manifest = manifest_view(req);
+            manifest.lock_records = vec![test_lock_record(req, own), test_lock_record(req, 0x23)];
+            manifest.slot_attestations = proofs.clone();
+            let intent = SignIntent {
+                manifest,
+                slot,
+                requester,
+                created_at: slot + 120,
+            };
+            (st, intent)
+        };
+        let (st1, i1) = side(&lo, 0x21);
+        let (st2, i2) = side(&hi, 0x22);
+        let (n1, n2) = (xhex(0x21), xhex(0x22));
+        let from_n2 = answer_intent(&st2, &i1, &n1, &n2);
+        let from_n1 = answer_intent(&st1, &i2, &n2, &n1);
+        assert_eq!(from_n2.status, IntentStatus::Ok, "{}", from_n2.reason);
+        assert_eq!(from_n1.status, IntentStatus::Ok, "{}", from_n1.reason);
+        let d1 = decide(&i1, &[(n2, from_n2)], &[], &st1);
+        let d2 = decide(&i2, &[(n1, from_n1)], &[], &st2);
+        assert_eq!((&d1, &d2), (&Outcome::Sign, &Outcome::Sign));
+        assert_eq!(settle_outcome(&st1, &i1, d1), None);
+        assert_eq!(settle_outcome(&st2, &i2, d2), None);
+
+        // Not crossed: N1 committed its own slot first, and N2's intent is then stopped.
+        let (st1, i1) = side(&lo, 0x21);
+        assert_eq!(
+            settle_outcome(&st1, &i1, Outcome::Sign),
+            Some(Outcome::Sign)
+        );
+        assert_eq!(
+            answer_intent(&st1, &i2, &xhex(0x22), &xhex(0x21)).status,
+            IntentStatus::Fenced
+        );
     }
 
     fn rand_name() -> String {

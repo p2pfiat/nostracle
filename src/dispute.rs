@@ -1644,6 +1644,17 @@ pub fn evaluate_and_sign_dispute_locked(
             lock.target_slot_epoch,
             req.vtxo_outpoint
         );
+        // Part C, B1: a slot committed for one requester is never signed for the other. The
+        // requester sets who pays the fees, so that would be a second payout.
+        if let Some(r) = storage.committed_requester(&req.vtxo_outpoint, lock.target_slot_epoch) {
+            ensure!(
+                r.eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()),
+                "slot {} of {} is committed for requester {r}; not signing it for {}",
+                lock.target_slot_epoch,
+                req.vtxo_outpoint,
+                lock.requester_pubkey_hex
+            );
+        }
         // Draft 5, P3: a payout for a slot needs the locks of enough Nostracles on it (`Cert_2`):
         // this one's plus its peers' signed `kind: 8882` records, for the same requester.
         let need = crate::blind::cert_size(req.oracle_quorum_threshold);

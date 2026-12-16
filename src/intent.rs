@@ -335,6 +335,27 @@ pub fn decide(
     outcome
 }
 
+/// Commit the slot before an `Outcome::Sign` is used. `None`: the commit failed, so there is no
+/// outcome and nothing may be signed. The slot may meanwhile have been fenced, or committed for
+/// the other requester by a peer's intent that crossed this one.
+pub fn settle_outcome(
+    storage: &FileStorage,
+    intent: &SignIntent,
+    outcome: Outcome,
+) -> Option<Outcome> {
+    if outcome == Outcome::Sign {
+        if let Err(e) = storage.commit_slot(
+            &intent.manifest.vtxo_outpoint,
+            intent.slot,
+            &intent.requester,
+        ) {
+            log::warn!("sign-intent: not signing: {e:#}");
+            return None;
+        }
+    }
+    Some(outcome)
+}
+
 /// The state the peer calls share between the main loop and their tasks.
 #[derive(Clone, Default)]
 pub struct PeerCalls {
@@ -397,21 +418,13 @@ impl PeerCalls {
         tokio::spawn(async move {
             let outcome = calls.run_intent(&ctx, &intent).await;
             log::info!("sign-intent {key}: {outcome:?}");
-            if outcome == Outcome::Sign {
-                if let Err(e) = ctx.storage.commit_slot(
-                    &intent.manifest.vtxo_outpoint,
-                    intent.slot,
-                    &intent.requester,
-                ) {
-                    log::warn!("sign-intent {key}: {e:#}");
-                }
-            }
-            calls
-                .inner
-                .lock()
-                .unwrap()
-                .intents
-                .insert(key, (crate::oracle::now(), Some(outcome)));
+            let outcome = settle_outcome(&ctx.storage, &intent, outcome);
+            let intents = &mut calls.inner.lock().unwrap().intents;
+            match outcome {
+                Some(o) => intents.insert(key, (crate::oracle::now(), Some(o))),
+                // not committed: a retry asks again
+                None => intents.remove(&key),
+            };
         });
         None
     }

@@ -1218,6 +1218,16 @@ impl Service {
         if lock.manifest_hash_hex != hex::encode(dispute::compute_manifest_hash_v6_fields(req)) {
             return Ok(()); // refused later: another contract than the lock's
         }
+        // Committed for the other requester by a peer's intent: signing would refuse it, so do not
+        // ask the peers. This Nostracle can still join that requester's `Cert_2`.
+        if let Some(r) = storage.committed_requester(&req.vtxo_outpoint, lock.target_slot_epoch) {
+            anyhow::ensure!(
+                r.eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()),
+                "slot {} is committed for requester {r}; not signing it for {}",
+                lock.target_slot_epoch,
+                lock.requester_pubkey_hex
+            );
+        }
         let mut manifest = req.clone();
         // The price signing would use: a frozen set wins over the request's attestations
         // (`blind::slot_price`), so the peers are shown that one.
