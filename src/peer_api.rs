@@ -378,6 +378,9 @@ async fn round(
     let (ctx, calls) = st.peers.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let no_use = |e: anyhow::Error| {
         log::info!("{} from {}: {e:#}", env.kind, env.signer);
+        if e.is::<crate::rounds::NotStored>() {
+            return StatusCode::SERVICE_UNAVAILABLE; // send it again
+        }
         StatusCode::BAD_REQUEST
     };
     let me = ctx.me();

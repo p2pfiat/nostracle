@@ -484,8 +484,8 @@ struct PeerCallsInner {
     addresses: HashMap<String, (u64, String)>,
     /// B0 fetches running, per outpoint.
     fetching: HashMap<String, u64>,
-    /// Catching up, per outpoint: since when.
-    catching_up: HashMap<String, u64>,
+    /// Catching up, per outpoint: since when, and whether this Nostracle knew the coin.
+    catching_up: HashMap<String, (u64, bool)>,
     /// When it last tried to, per outpoint.
     tried: HashMap<String, u64>,
 }
@@ -715,7 +715,7 @@ impl PeerCalls {
             if let Err(e) = noted {
                 log::warn!("peers may not reach this Nostracle: {e:#}");
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
 
@@ -734,37 +734,47 @@ impl PeerCalls {
         };
         coins.extend(behind);
         coins.sort_by_key(tried);
-        coins.truncate(CATCH_UP_AT_ONCE.saturating_sub(inner.catching_up.len()));
+        let busy = inner.catching_up.values().filter(|(_, known)| *known);
+        coins.truncate(CATCH_UP_AT_ONCE.saturating_sub(busy.count()));
         coins
     }
 
     /// Read what the peers decided on a coin (`Rounds::catch_up`), in a task of its own. Not
-    /// before the rounds that this Nostracle missed have ended.
+    /// before the rounds that this Nostracle missed have ended. A coin it does not know is looked
+    /// up first, and has its own limit: strangers can ask for made-up ones
+    /// (Antigravity's review of PR 46).
     pub fn catch_up(&self, ctx: &PeerCtx, manifest: &DisputeRequest, now: u64) {
         let outpoint = manifest.vtxo_outpoint.trim().to_lowercase();
-        let ended = ctx
-            .storage
-            .outages()
-            .last()
-            .is_none_or(|(_, to)| now > to.saturating_add(rounds::SETTLE_SECS));
+        let known = knows_contract(&ctx.storage, manifest);
+        let (absence, back_at) = ctx.storage.last_absence();
         {
             let mut inner = self.inner.lock().unwrap();
             // twice Δ: also the pause after a try that no peer answered
             inner
                 .catching_up
-                .retain(|_, at| now <= at.saturating_add(2 * peer_api::DELTA_SECS));
-            if !ended
+                .retain(|_, (at, _)| now <= at.saturating_add(2 * peer_api::DELTA_SECS));
+            let busy = inner.catching_up.values().filter(|(_, k)| *k == known);
+            let limit = if known { 4 } else { 1 } * CATCH_UP_AT_ONCE;
+            if now <= back_at.saturating_add(rounds::SETTLE_SECS)
+                || busy.count() >= limit
                 || inner.catching_up.contains_key(&outpoint)
-                || inner.catching_up.len() >= 4 * CATCH_UP_AT_ONCE
             {
                 return;
             }
-            inner.catching_up.insert(outpoint.clone(), now);
+            inner.catching_up.insert(outpoint.clone(), (now, known));
             inner.tried.retain(|_, at| now <= at.saturating_add(86_400));
             inner.tried.insert(outpoint.clone(), now);
         }
         let (calls, ctx, manifest) = (self.clone(), ctx.clone(), manifest.clone());
         tokio::spawn(async move {
+            let done = || calls.inner.lock().unwrap().catching_up.remove(&outpoint);
+            if !known {
+                if let Err(e) = ctx.chain.check_coin(&manifest).await {
+                    log::info!("not catching up on {outpoint}: {e:#}");
+                    done();
+                    return;
+                }
+            }
             let reads = peers_of(&manifest, &ctx.own_hex).into_iter().map(|peer| {
                 let (calls, ctx, outpoint) = (calls.clone(), ctx.clone(), outpoint.clone());
                 async move {
@@ -786,11 +796,16 @@ impl PeerCalls {
             });
             let views: Vec<_> = join_spawned(reads).await.into_iter().flatten().collect();
             let now = crate::oracle::now();
+            if ctx.storage.last_absence().0 != absence {
+                // away again meanwhile: what it read may be too old
+                done();
+                return;
+            }
             match ctx.rounds.catch_up(&ctx.me(), &manifest, &views, now) {
                 Ok(out) => {
                     log::info!("caught up on {outpoint}");
                     calls.send_rounds(&ctx, out);
-                    calls.inner.lock().unwrap().catching_up.remove(&outpoint);
+                    done();
                 }
                 Err(e) => log::warn!("catching up on {outpoint}: {e:#}"),
             }

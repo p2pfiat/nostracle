@@ -1693,6 +1693,21 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("is committed"), "{err:#}");
         sign("events-plain.json", &|_| ()).unwrap();
+        // once signed, no later claim takes the payout away: it can be served again
+        let st = FileStorage::open(dir.join("events-plain.json")).unwrap();
+        st.doubt_slot(crate::storage::StoredRound {
+            key: crate::rounds::key_of(
+                &manifest_view(&exit_req),
+                slot,
+                crate::round::Reason::SubQuorum,
+            ),
+            outcome: crate::round::RoundOutcome::Fence,
+            proof: vec![],
+        })
+        .unwrap();
+        st.note_outage(slot, slot + 5_000, slot + 5_000).unwrap();
+        assert!(st.is_caught_up(out, 0));
+        evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &st).unwrap();
 
         // 3. After the grace (1 h), 2-of-3 proofs (p1 + p2 -> mean 60,050 EUR) work and counterparty (LP 0x44) can also finish!
         let mut r2 = dreq.clone();

@@ -123,7 +123,13 @@ struct State {
     /// Part C, 3.6: when this Nostracle was away for too long to have seen every round (from, to).
     #[serde(default)]
     outages: Vec<(u64, u64)>,
-    /// Per `vtxo_outpoint`, when it last caught up with its peers.
+    /// How many absences there were, and when the last one ended. Catching up counts by this
+    /// number, not by the time: a clock can be set back.
+    #[serde(default)]
+    absences: u64,
+    #[serde(default)]
+    back_at: u64,
+    /// Per `vtxo_outpoint`, the number of the last absence it caught up on.
     #[serde(default)]
     caught_up: BTreeMap<String, u64>,
     /// Per `vtxo_outpoint`, the slots that one peer alone says were fenced while this Nostracle
@@ -253,6 +259,13 @@ impl State {
             .iter()
             .copied()
             .find(|c| *c != slot && !fenced.is_some_and(|f| f.contains(c)))
+    }
+
+    /// See `FileStorage::is_caught_up`.
+    fn caught_up_on(&self, key: &str, opened_at: u64) -> bool {
+        self.dispute_locks.contains_key(key)
+            || self.outages.last().is_none_or(|(_, end)| opened_at > *end)
+            || self.caught_up.get(key) == Some(&self.absences)
     }
 
     /// The requester a `requester` round picked for `slot`.
@@ -940,19 +953,25 @@ impl FileStorage {
         noted.or(any.then_some(0))
     }
 
-    /// Note that this Nostracle may have missed what its peers decided from `from` to `to`.
-    pub fn note_outage(&self, from: u64, to: u64) -> Result<()> {
+    /// Note that this Nostracle may have missed what its peers decided from `from` to `to`, and
+    /// that it is back at `back_at` (before `to` when the clock was set back).
+    pub fn note_outage(&self, from: u64, to: u64, back_at: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        let before = st.outages.clone();
+        let before = (st.outages.clone(), st.absences, st.back_at);
         match st.outages.last_mut() {
-            Some((_, end)) if from <= *end => *end = to.max(*end),
+            Some((start, end)) if from <= *end => {
+                *start = from.min(*start);
+                *end = to.max(*end);
+            }
             _ => st.outages.push((from, to)),
         }
         // longer ago than any contract runs
         st.outages
             .retain(|(_, end)| end.saturating_add(400 * 86_400) >= to);
+        st.absences += 1;
+        st.back_at = back_at;
         self.persist(&st).map_err(|e| {
-            st.outages = before;
+            (st.outages, st.absences, st.back_at) = before;
             anyhow::anyhow!("{e}")
         })
     }
@@ -961,20 +980,26 @@ impl FileStorage {
         self.state.lock().unwrap().outages.clone()
     }
 
-    /// Whether this Nostracle knows what its peers decided on the coin: it was never away since
-    /// the contract opened, or it caught up afterwards.
-    pub fn is_caught_up(&self, vtxo_outpoint: &str, opened_at: u64) -> bool {
-        let key = vtxo_outpoint.trim().to_lowercase();
+    /// The number of the last absence (0: none) and when it ended.
+    pub fn last_absence(&self) -> (u64, u64) {
         let st = self.state.lock().unwrap();
-        st.outages.last().is_none_or(|(_, end)| {
-            opened_at > *end || st.caught_up.get(&key).is_some_and(|t| t > end)
-        })
+        (st.absences, st.back_at)
     }
 
-    pub fn note_caught_up(&self, vtxo_outpoint: &str, t: u64) -> Result<()> {
+    /// Whether this Nostracle knows what its peers decided on the coin: it was never away since
+    /// the contract opened, or it caught up afterwards. Nothing they decided changes a coin it
+    /// signed.
+    pub fn is_caught_up(&self, vtxo_outpoint: &str, opened_at: u64) -> bool {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state.lock().unwrap().caught_up_on(&key, opened_at)
+    }
+
+    /// It caught up on the last absence.
+    pub fn note_caught_up(&self, vtxo_outpoint: &str) -> Result<()> {
         let key = vtxo_outpoint.trim().to_lowercase();
         let mut st = self.state.lock().unwrap();
-        let before = st.caught_up.insert(key.clone(), t);
+        let absence = st.absences;
+        let before = st.caught_up.insert(key.clone(), absence);
         self.persist(&st).map_err(|e| {
             match before {
                 Some(b) => st.caught_up.insert(key, b),
@@ -987,16 +1012,10 @@ impl FileStorage {
     /// The terms of the coins this Nostracle has not signed and still has to catch up on.
     pub fn coins_behind(&self) -> Vec<DisputeRequest> {
         let st = self.state.lock().unwrap();
-        let Some((_, end)) = st.outages.last() else {
-            return vec![];
-        };
         st.coins
             .iter()
             .filter(|(k, c)| {
-                c.manifest.manifest_version >= 6
-                    && !st.dispute_locks.contains_key(*k)
-                    && c.manifest.opened_at <= *end
-                    && st.caught_up.get(*k).is_none_or(|t| t <= end)
+                c.manifest.manifest_version >= 6 && !st.caught_up_on(k, c.manifest.opened_at)
             })
             .map(|(_, c)| c.manifest.clone())
             .collect()
@@ -1004,13 +1023,23 @@ impl FileStorage {
 
     /// One peer says that the round `claim` fenced its slot; nobody confirms it.
     pub fn doubt_slot(&self, claim: StoredRound) -> Result<()> {
-        let key = claim.key.outpoint.trim().to_lowercase();
+        let outpoint = claim.key.outpoint.clone();
+        self.doubt_slots(&outpoint, vec![claim])
+    }
+
+    /// `doubt_slot` for several slots of one coin, in one write. Does nothing for a signed coin:
+    /// its payout must stay available.
+    pub fn doubt_slots(&self, vtxo_outpoint: &str, claims: Vec<StoredRound>) -> Result<()> {
+        let key = vtxo_outpoint.trim().to_lowercase();
         let mut st = self.state.lock().unwrap();
+        if claims.is_empty() || st.dispute_locks.contains_key(&key) {
+            return Ok(());
+        }
         let before = CoinBefore::of(&st, &key);
         st.doubts
             .entry(key)
             .or_default()
-            .insert(claim.key.slot, claim);
+            .extend(claims.into_iter().map(|c| (c.key.slot, c)));
         self.persist_or_undo(&mut st, before)
     }
 

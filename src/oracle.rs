@@ -183,6 +183,11 @@ impl Service {
             peer_http.is_none() || cfg.peer_api.listen.is_some(),
             "peer_api.tor_socks needs peer_api.listen: the rounds need both"
         );
+        // without it, it cannot see that its peers no longer reach it
+        anyhow::ensure!(
+            peer_http.is_none() || cfg.peer_api.onion_address.is_some(),
+            "peer_api.tor_socks needs peer_api.onion_address"
+        );
         let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
         let peer_ctx = peer_http.map(|http| crate::intent::PeerCtx {
             http,
@@ -1252,8 +1257,21 @@ impl Service {
         if ctx.rounds.is_current(&ctx.me(), manifest, t) {
             return Ok(());
         }
-        // strangers cannot make it ask its peers about made-up coins
+        // Anyone can send an exit request. `PeerCalls::catch_up` looks an unknown coin up first.
         dispute::verify_manifest_signatures(manifest)?;
+        let outpoint = &manifest.vtxo_outpoint;
+        anyhow::ensure!(
+            crate::intent::known_manifest_hash(&self.oracle.storage, outpoint).is_none()
+                || crate::intent::knows_contract(&self.oracle.storage, manifest),
+            "another contract than the one this Nostracle knows for {outpoint}"
+        );
+        anyhow::ensure!(
+            manifest
+                .oracle_pubkeys_hex
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case(&ctx.own_hex)),
+            "this Nostracle is not in the coin's quorum"
+        );
         self.peer_calls.catch_up(ctx, manifest, t);
         Err(anyhow!(
             "this Nostracle was away and first reads what the others decided; retry in a few minutes"
@@ -1648,6 +1666,13 @@ impl Service {
                 self.chain.check_ark_expiry(&view).await
             } else {
                 self.chain.check_l1_coin_exists(&view).await.map(|()| None)
+            };
+            // again: an absence may have begun during the lookup
+            let coin_res = match (&self.peer_ctx, coin_res) {
+                (Some(ctx), Ok(exp)) if lock_wanted => {
+                    self.knows_the_rounds(ctx, &view).map(|()| exp)
+                }
+                (_, res) => res,
             };
             match coin_res {
                 Ok(ark_exp) => match blind::evaluate_and_lock_exit_request_with_peer_state(

@@ -29,7 +29,9 @@ pub const MAX_STARTED_PER_COIN: usize = 4;
 
 /// A shorter absence is part of Δ: the peers send their messages again until Δ passed, and this
 /// Nostracle goes on with its stored rounds and sends its own messages again.
-pub const MAX_AWAY_SECS: u64 = 40;
+/// What is left of Δ is for an attempt that just failed (`peer_api::ATTEMPT_SECS`), the pause
+/// after it, and the next one.
+pub const MAX_AWAY_SECS: u64 = 30;
 /// Every round that started before this Nostracle was back has ended this long after.
 pub const SETTLE_SECS: u64 = ROUND2_SECS + TICK_SECS + DELTA_SECS + 2 * CLOCK_SKEW_SECS;
 
@@ -60,6 +62,14 @@ pub struct Rounds {
     running: Arc<Mutex<BTreeMap<RoundKey, Running>>>,
     /// When this Nostracle was last up and reachable. `None`: not watched (`restore`).
     alive: Arc<Mutex<Option<u64>>>,
+    /// Messages that wait until the rounds they belong to are stored.
+    held: Arc<Mutex<Vec<Outgoing>>>,
+}
+
+/// Whether this Nostracle, last up at `last`, was away for too long at `now`. A clock that was
+/// set back says nothing about the time in between either.
+fn was_away(last: u64, now: u64) -> bool {
+    now > last.saturating_add(MAX_AWAY_SECS) || now.saturating_add(CLOCK_SKEW_SECS) < last
 }
 
 /// Who runs the rounds: this Nostracle's key and storage.
@@ -244,10 +254,12 @@ impl Rounds {
         }
         if let Some(r) = running.get_mut(&key) {
             ensure!(r.decided.is_none(), "the round is over");
+            let before = r.clone();
             let actions = r.round.receive(&me.secret, &me.own_hex, env, now)?;
             let out = outgoing(me, &r.round, actions);
             r.sent.extend(out.iter().cloned());
-            save(&running, me)?;
+            // the peer sends it again when it could not be stored
+            save_or_undo(&mut running, me, &key, before)?;
             return Ok(out);
         }
         ensure!(env.kind == KIND_STATE, "no such round runs here");
@@ -283,9 +295,11 @@ impl Rounds {
         enter(&mut running, me, round, actions)
     }
 
-    /// Move every round on. Call it at least every `round::TICK_SECS`.
+    /// Move every round on. Call it at least every `round::TICK_SECS`. It returns no message
+    /// before the rounds are stored; when that fails, the next call tries again.
     pub fn tick(&self, me: &Me, now: u64) -> Vec<Outgoing> {
-        let mut out = vec![];
+        let mut held = self.held.lock().unwrap();
+        let out = &mut *held;
         let mut running = self.running.lock().unwrap();
         let mut over = vec![];
         let mut changed = false;
@@ -338,21 +352,25 @@ impl Rounds {
                 }
             }
         }
-        changed |= !over.is_empty();
         for k in over {
             running.remove(&k);
         }
-        if changed {
+        if changed || !out.is_empty() {
             // a restart then repeats this tick
             if let Err(e) = save(&running, me) {
                 log::error!("store the running rounds: {e:#}");
+                return vec![];
             }
         }
-        out
+        std::mem::take(out)
     }
 
     /// At start, before anything is answered or signed: go on with the stored rounds, or drop
     /// them when this Nostracle was away for too long. Returns the messages to send again.
+    ///
+    /// Starting is not being back: only `alive` says that, once the peers can reach this
+    /// Nostracle. Until then the absence goes on, also over several restarts
+    /// (Antigravity's review of PR 46).
     pub fn restore(&self, me: &Me, now: u64) -> Result<Vec<Outgoing>> {
         let mut out = vec![];
         {
@@ -364,7 +382,8 @@ impl Rounds {
         }
         let last = me.storage.last_alive().unwrap_or(now);
         *self.alive.lock().unwrap() = Some(last);
-        if self.alive(me, now, now)? {
+        if was_away(last, now) {
+            self.away(me, last, now)?;
             out.clear();
         }
         Ok(out)
@@ -374,29 +393,29 @@ impl Rounds {
     /// before for too long: then its running rounds are dropped, as it may have missed messages.
     pub fn alive(&self, me: &Me, at: u64, now: u64) -> Result<bool> {
         let last = *self.alive.lock().unwrap();
-        // a clock that was set back says nothing about the time in between either
-        let away = last.is_some_and(|l| at > l.saturating_add(MAX_AWAY_SECS) || now < l);
-        if away {
-            let from = last.unwrap_or(0).min(now);
-            log::warn!("away from {from} to {now}: catching up on every coin first");
-            me.storage.note_outage(from, now)?;
-            let mut running = self.running.lock().unwrap();
-            running.retain(|_, r| r.decided.is_some());
-            save(&running, me)?;
+        // at `now`, not at `at`: the peers could not reach it while it was still trying
+        let away = last.filter(|l| was_away(*l, now));
+        if let Some(l) = away {
+            self.away(me, l, now)?;
         }
         me.storage.note_alive(at)?;
         *self.alive.lock().unwrap() = Some(at);
-        Ok(away)
+        Ok(away.is_some())
+    }
+
+    /// Note an absence since `last`, and drop the rounds that were not decided.
+    fn away(&self, me: &Me, last: u64, now: u64) -> Result<()> {
+        log::warn!("away from {last} to {now}: catching up on every coin first");
+        me.storage.note_outage(last.min(now), last.max(now), now)?;
+        let mut running = self.running.lock().unwrap();
+        running.retain(|_, r| r.decided.is_some());
+        save(&running, me)
     }
 
     /// Whether this Nostracle knows what its peers decided on the coin, so it may sign, promise,
     /// lock and decide. Not while it is away (unreachable), nor before it caught up.
     pub fn is_current(&self, me: &Me, manifest: &DisputeRequest, now: u64) -> bool {
-        let here = self
-            .alive
-            .lock()
-            .unwrap()
-            .is_none_or(|l| now <= l.saturating_add(MAX_AWAY_SECS));
+        let here = self.alive.lock().unwrap().is_none_or(|l| !was_away(l, now));
         here && me
             .storage
             .is_caught_up(&manifest.vtxo_outpoint, manifest.opened_at)
@@ -420,7 +439,8 @@ impl Rounds {
     /// - A fence that one peer claims alone: an honest one is telling the truth, a malicious one
     ///   may not. The slot is never signed or promised (`FileStorage::doubt_slot`), until a round
     ///   with the peers fences it here too. If that round keeps the slot, both claims cannot be
-    ///   told apart, and it stays so.
+    ///   told apart, and it stays so. It counts only for a round that can have started before
+    ///   this Nostracle was back, and not against a round it took part in itself.
     /// - A kept slot shows its `Cert_2`: that evidence counts for itself, as in a `sign-intent`.
     pub fn catch_up(
         &self,
@@ -431,18 +451,28 @@ impl Rounds {
     ) -> Result<Vec<Outgoing>> {
         ensure!(!views.is_empty(), "no peer answered");
         let outages = me.storage.outages();
-        // an honest Nostracle decided what this one missed in or right after an absence
-        let missed = |t: u64| {
+        let back = outages.last().map_or(0, |(_, to)| *to);
+        // It was decided after this Nostracle was last there, and can have started before it was
+        // back. The peer picks the time in its word, but not when a round may start.
+        let missed = |key: &RoundKey, word: &Envelope| {
+            let starts = earliest_start(manifest, key.slot, key.reason);
             outages.iter().any(|(from, to)| {
-                t.saturating_add(CLOCK_SKEW_SECS) >= *from
-                    && t <= to.saturating_add(2 * SETTLE_SECS)
+                word.served_at.saturating_add(CLOCK_SKEW_SECS) >= *from
+                    && starts <= to.saturating_add(CLOCK_SKEW_SECS)
             })
         };
         let peers = peers_of(manifest, &me.own_hex);
         let outpoint = manifest.vtxo_outpoint.trim().to_lowercase();
         let mut found: Vec<StoredRound> = vec![];
         for r in views.iter().flat_map(|(_, v)| &v.rounds) {
-            if r.key != key_of(manifest, r.key.slot, r.key.reason) {
+            let step = manifest.slot_interval_secs;
+            if r.key != key_of(manifest, r.key.slot, r.key.reason)
+                || step == 0
+                || !r.key.slot.is_multiple_of(step)
+                || r.key.slot < manifest.opened_at
+                // such a round never fences
+                || (r.key.reason == Reason::Requester && r.outcome == RoundOutcome::Fence)
+            {
                 continue;
             }
             let at = match found
@@ -483,6 +513,7 @@ impl Rounds {
             round::checked_evidence(manifest, slot, &all)
         };
         let mut out = vec![];
+        let mut doubts = vec![];
         let mut running = self.running.lock().unwrap();
         me.storage.keep_terms(&outpoint, manifest)?;
         // what is proven first, then fences, then the rest
@@ -524,7 +555,15 @@ impl Rounds {
             let Some(word) = f.proof.first() else {
                 continue;
             };
-            if !missed(word.served_at) {
+            // This Nostracle took part in it, or in a round that kept the slot with its prices,
+            // after which no round fences it.
+            let took_part = own.is_some()
+                || me.storage.kept_with_prices(&outpoint, slot)
+                || running.get(&f.key).is_some_and(|r| {
+                    let start = r.round.started().started_at;
+                    r.decided.is_some() && start > back.saturating_add(CLOCK_SKEW_SECS)
+                });
+            if f.proof.len() < 2 && (took_part || !missed(&f.key, word)) {
                 log::warn!(
                     "{} claims a round on slot {slot} of {outpoint} that this Nostracle did not miss",
                     word.signer
@@ -538,7 +577,7 @@ impl Rounds {
                             "{} alone says slot {slot} of {outpoint} is fenced",
                             word.signer
                         );
-                        me.storage.doubt_slot(f.clone())?;
+                        doubts.push(f.clone());
                     }
                 }
                 RoundOutcome::Keep { requester, priced } => {
@@ -547,12 +586,14 @@ impl Rounds {
                         continue; // an honest Nostracle shows why it kept the slot
                     }
                     me.storage.add_evidence(&outpoint, slot, &evidence)?;
-                    // decided here without that evidence: not carried out, the round can run again
-                    running.remove(&f.key);
-                    if *priced
-                        && me.storage.doubt_on(&outpoint, slot).is_none()
-                        && round::evidence_backs(manifest, slot, requester, &evidence)
-                    {
+                    let backed = round::evidence_backs(manifest, slot, requester, &evidence);
+                    if backed || f.key.reason != Reason::Unpriceable {
+                        // decided here without that evidence: not carried out, it can run again
+                        running.remove(&f.key);
+                    }
+                    let doubted = me.storage.doubt_on(&outpoint, slot).is_some()
+                        || doubts.iter().any(|d| d.key.slot == slot);
+                    if *priced && !doubted && backed {
                         if let Err(e) = me
                             .storage
                             .commit_slot_on(&outpoint, slot, requester, &evidence)
@@ -563,8 +604,9 @@ impl Rounds {
                 }
             }
         }
+        me.storage.doubt_slots(&outpoint, doubts)?;
         save(&running, me)?;
-        me.storage.note_caught_up(&outpoint, now)?;
+        me.storage.note_caught_up(&outpoint)?;
         Ok(out)
     }
 }
@@ -572,6 +614,29 @@ impl Rounds {
 fn save(running: &BTreeMap<RoundKey, Running>, me: &Me) -> Result<()> {
     me.storage
         .save_running_rounds(running.values().cloned().collect())
+        .context(NotStored)
+}
+
+/// The message was fine, but could not be stored: the peer has to send it again.
+#[derive(Debug)]
+pub struct NotStored;
+
+impl std::fmt::Display for NotStored {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the rounds could not be stored")
+    }
+}
+
+/// `save` after a change to the round `key`, which was `before`.
+fn save_or_undo(
+    running: &mut BTreeMap<RoundKey, Running>,
+    me: &Me,
+    key: &RoundKey,
+    before: Running,
+) -> Result<()> {
+    save(running, me).inspect_err(|_| {
+        running.insert(key.clone(), before);
+    })
 }
 
 fn enter(
@@ -673,10 +738,11 @@ fn take_word(
             peers_of(r.round.manifest(), &me.own_hex).contains(&signer),
             "not from the coin's quorum"
         );
+        let before = r.clone();
         // the last word of each peer
         r.words.retain(|w| !w.signer.eq_ignore_ascii_case(&signer));
         r.words.push(word.clone());
-        return save(running, me);
+        return save_or_undo(running, me, key, before);
     }
     let stored = me
         .storage
@@ -1535,7 +1601,7 @@ mod tests {
         late.lock(0x21, &req);
         late.me
             .storage
-            .note_outage(SLOT + 20_000, SLOT + 21_000)
+            .note_outage(SLOT + 20_000, SLOT + 21_000, SLOT + 21_000)
             .unwrap();
         let liar = Node::new(&dir.path().join("b"), 0x23);
         let first = begin(&liar, &req, Reason::SubQuorum, t);
@@ -1556,7 +1622,7 @@ mod tests {
         let n1 = Node::new(dir.path(), 0x21);
         n1.lock(0x21, &req);
         let t = SLOT + 700;
-        n1.me.storage.note_outage(t - 100, t - 1).unwrap();
+        n1.me.storage.note_outage(t - 100, t - 1, t - 1).unwrap();
         begin(&n1, &req, Reason::SubQuorum, t);
         for s in 0..300 {
             n1.rounds.tick(&n1.me, t + 2 * s);
@@ -1585,7 +1651,7 @@ mod tests {
         assert!(!n1
             .rounds
             .is_current(&n1.me, &terms, SLOT + MAX_AWAY_SECS + 1));
-        assert!(!n1.rounds.alive(&n1.me, SLOT + 40, SLOT + 40).unwrap());
+        assert!(!n1.rounds.alive(&n1.me, SLOT + 30, SLOT + 30).unwrap());
         assert!(n1.rounds.alive(&n1.me, SLOT + 90, SLOT + 91).unwrap());
         assert!(!n1.rounds.is_current(&n1.me, &terms, SLOT + 91));
         // a coin that opened later was not missed
@@ -1599,6 +1665,233 @@ mod tests {
         assert_eq!(n1.me.storage.last_alive(), Some(0));
         n1.rounds.restore(&n1.me, SLOT + 200).unwrap();
         assert!(!n1.rounds.is_current(&n1.me, &terms, SLOT + 200));
+    }
+
+    /// Starting again is not being back: the peers cannot reach it before Tor runs.
+    #[test]
+    fn a_restart_does_not_hide_an_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        let t = SLOT + 700;
+        n1.me.storage.note_alive(t).unwrap();
+        begin(&n1, &req, Reason::SubQuorum, t);
+        drop(n1);
+        // it keeps crashing, each time before Tor is up
+        for back in [10, 20, 28] {
+            let n1 = Node::new(dir.path(), 0x21);
+            let again = n1.rounds.restore(&n1.me, t + back).unwrap();
+            assert!(!again.is_empty());
+            assert_eq!(n1.me.storage.last_alive(), Some(t));
+        }
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.rounds.restore(&n1.me, t + 29).unwrap();
+        assert!(n1.rounds.is_current(&n1.me, &terms, t + 30));
+        assert!(!n1.rounds.is_current(&n1.me, &terms, t + 31));
+        // the try that reached it began in time and ended too late
+        assert!(n1.rounds.alive(&n1.me, t + 30, t + 38).unwrap());
+        assert!(n1.rounds.running(&req.vtxo_outpoint, SLOT).is_none());
+        assert!(!n1.rounds.is_current(&n1.me, &terms, t + 39));
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_counts_as_an_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let mut terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        let t = SLOT + 10_000;
+        *n1.rounds.alive.lock().unwrap() = Some(t);
+        // a small correction is none
+        assert!(n1.rounds.is_current(&n1.me, &terms, t - 5));
+        assert!(!n1.rounds.is_current(&n1.me, &terms, t - 6));
+        let now = t - 5_000;
+        assert!(n1.rounds.alive(&n1.me, now, now).unwrap());
+        assert!(!n1.rounds.is_current(&n1.me, &terms, now));
+        // nor is a contract safe that opened, by the old clock, before the jump
+        terms.opened_at = t - 100;
+        assert!(!n1.rounds.is_current(&n1.me, &terms, now));
+        terms.opened_at = OPENED;
+        // it catches up by the new clock, without waiting for the old one
+        assert_eq!(n1.me.storage.last_absence(), (1, now));
+        let n2 = Node::new(dir.path(), 0x22);
+        let views = [view(&n2, &req.vtxo_outpoint)];
+        n1.rounds.catch_up(&n1.me, &terms, &views, now).unwrap();
+        assert!(n1.rounds.is_current(&n1.me, &terms, now));
+        // the next absence needs it again
+        assert!(n1.rounds.alive(&n1.me, now + 60, now + 60).unwrap());
+        assert!(!n1.rounds.is_current(&n1.me, &terms, now + 60));
+    }
+
+    /// What N3 can claim alone after a real absence: only rounds that this Nostracle can have
+    /// missed, and never against one it took part in or a payout it signed.
+    #[test]
+    fn one_word_makes_only_a_missed_slot_doubtful() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let (out, terms) = (&req.vtxo_outpoint, manifest_view(&req));
+        let (from, to) = (SLOT + 1_000, SLOT + 10_000);
+        let claims = |slot: u64, reason: Reason| {
+            let key = key_of(&terms, slot, reason);
+            let word = round::sign_outcome(&sk(0x23), &key, &RoundOutcome::Fence, from).unwrap();
+            let n3 = Node::new(dir.path(), 0x23);
+            let (_, mut v) = view(&n3, out);
+            v.rounds = vec![StoredRound {
+                key,
+                outcome: RoundOutcome::Fence,
+                proof: vec![word],
+            }];
+            [(xhex(0x23), v)]
+        };
+        let doubted = |name: &str, slot: u64, reason: Reason, prepare: &dyn Fn(&Node)| {
+            let n1 = Node::new(&dir.path().join(name), 0x21);
+            n1.lock(0x21, &req);
+            prepare(&n1);
+            n1.me.storage.note_outage(from, to, to).unwrap();
+            n1.rounds
+                .catch_up(&n1.me, &terms, &claims(slot, reason), to + 400)
+                .unwrap();
+            n1.me.storage.doubt_on(out, slot).is_some()
+        };
+        let none = |_: &Node| ();
+        assert!(doubted("a", SLOT, Reason::SubQuorum, &none));
+        // its round could not start before this Nostracle was back
+        assert!(!doubted("b", SLOT + 9_600, Reason::SubQuorum, &none));
+        // no slot of the contract
+        assert!(!doubted("c", SLOT + 1, Reason::SubQuorum, &none));
+        assert!(!doubted("d", OPENED - 600, Reason::SubQuorum, &none));
+        // such a round never fences
+        assert!(!doubted("e", SLOT, Reason::Requester, &none));
+        let kept = |priced| {
+            move |n: &Node| {
+                let key = key_of(
+                    &manifest_view(&request(0x33, SLOT)),
+                    SLOT,
+                    Reason::SubQuorum,
+                );
+                let keep = RoundOutcome::Keep {
+                    requester: xhex(0x33),
+                    priced,
+                };
+                n.me.storage
+                    .apply_round(&key, &keep, &SlotEvidence::default())
+                    .unwrap();
+            }
+        };
+        // it took part in that round
+        assert!(!doubted("f", SLOT, Reason::SubQuorum, &kept(false)));
+        // kept without prices, another round may still have fenced it
+        assert!(doubted("g", SLOT, Reason::Unpriceable, &kept(false)));
+        assert!(!doubted("h", SLOT, Reason::Unpriceable, &kept(true)));
+    }
+
+    /// Nothing goes out before it is stored, and nothing is lost when that fails for a while.
+    #[test]
+    fn round_messages_wait_until_they_are_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let nodes = [Node::new(dir.path(), 0x21), Node::new(dir.path(), 0x22)];
+        let (n1, n2) = (&nodes[0], &nodes[1]);
+        n1.lock(0x21, &req);
+        n2.lock(0x22, &req);
+        let t = SLOT + 700;
+        let first = begin(n1, &req, Reason::SubQuorum, t);
+        let state2 = n2.rounds.receive(&n2.me, &first[0].env, t).unwrap();
+        let env = &state2[0].env;
+
+        // the temporary file cannot be created where a directory stands
+        let block = dir.path().join("33.json.tmp");
+        std::fs::create_dir(&block).unwrap();
+        let key = key_of(&manifest_view(&req), SLOT, Reason::SubQuorum);
+        let shown = || {
+            let running = n1.rounds.running.lock().unwrap();
+            serde_json::to_string(&running[&key]).unwrap()
+        };
+        let before = shown();
+        let e = n1.rounds.receive(&n1.me, env, t + 1).unwrap_err();
+        assert!(e.is::<NotStored>());
+        assert_eq!(shown(), before);
+        std::fs::remove_dir(&block).unwrap();
+        n1.rounds.receive(&n1.me, env, t + 2).unwrap();
+        assert_ne!(shown(), before);
+
+        std::fs::create_dir(&block).unwrap();
+        let round2 = t + round::ROUND1_SECS + 1;
+        assert!(n1.rounds.tick(&n1.me, round2).is_empty());
+        assert!(n1.rounds.tick(&n1.me, round2 + 2).is_empty());
+        std::fs::remove_dir(&block).unwrap();
+        let late = n1.rounds.tick(&n1.me, round2 + 4);
+        assert!(late.iter().any(|o| o.env.kind == KIND_FORWARD));
+        assert!(n1.rounds.tick(&n1.me, round2 + 6).is_empty());
+    }
+
+    /// Made-up coins are neither kept nor in the way of the real ones.
+    #[tokio::test(flavor = "current_thread")]
+    async fn made_up_coins_do_not_hold_up_catching_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::oracle::now();
+        let req = request(0x33, SLOT);
+        let terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        n1.me
+            .storage
+            .note_outage(0, now - 1_000, now - 1_000)
+            .unwrap();
+        // N2 and N3 answer; no chain server does
+        let http = reqwest::Client::new();
+        let mut urls = std::collections::HashMap::new();
+        for n in [0x22u8, 0x23] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            urls.insert(xhex(n), url);
+            let node = Node::new(dir.path(), n);
+            let state = crate::peer_api::ApiState::new(node.me.storage.clone(), sk(n));
+            tokio::spawn(
+                async move { axum::serve(listener, crate::peer_api::router(state)).await },
+            );
+        }
+        let ctx = crate::intent::PeerCtx {
+            http: http.clone(),
+            nostr: None,
+            secret: sk(0x21),
+            own_hex: xhex(0x21),
+            storage: n1.me.storage.clone(),
+            overrides: urls,
+            rounds: n1.rounds.clone(),
+            own_url: None,
+            chain: Arc::new(crate::chain::Chain::new(
+                http,
+                &["http://127.0.0.1:1".to_string()],
+                &[],
+            )),
+        };
+        let calls = crate::intent::PeerCalls::default();
+        let made_up = |i: usize| {
+            let mut m = terms.clone();
+            m.vtxo_outpoint = format!("{}:{i}", "ee".repeat(32));
+            m
+        };
+        for i in 0..100 {
+            calls.catch_up(&ctx, &made_up(i), now);
+        }
+        calls.catch_up(&ctx, &terms, now);
+        for _ in 0..100 {
+            if n1.me.storage.coins_behind().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(n1.me.storage.coins_behind().is_empty());
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        for i in 0..100 {
+            let out = made_up(i).vtxo_outpoint;
+            assert!(n1.me.storage.coin_records(&out).is_none());
+            assert!(!n1.me.storage.is_caught_up(&out, OPENED));
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1652,7 +1945,10 @@ mod tests {
             ctxs.push((node, ctx, calls));
         }
         let (n2, ctx2, calls2) = &ctxs[1];
-        n2.me.storage.note_outage(now - 5_000, now - 1_000).unwrap();
+        n2.me
+            .storage
+            .note_outage(now - 5_000, now - 1_000, now - 1_000)
+            .unwrap();
 
         // It does not answer N1's intent before it caught up, which the question itself starts.
         let mut ask = intent(&req, 0x21, &prices(slot).await);
