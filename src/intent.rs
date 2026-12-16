@@ -290,8 +290,11 @@ pub fn answer_intent(
         let own_record = storage.coin_record(&outpoint, &key);
         let earlier_slot = lock.target_slot_epoch < intent.slot
             && !storage.is_fenced(&outpoint, lock.target_slot_epoch);
+        // a promise already made for this very intent stands
+        let promised = storage.commitment(&outpoint) == Some((intent.slot, requester.clone()));
         let lower_on_slot = lock.target_slot_epoch == intent.slot
             && holder < requester
+            && !promised
             && own_record.as_ref().is_some_and(|own| {
                 let mut records = intent.manifest.lock_records.clone();
                 records.push(own.clone());
@@ -343,8 +346,12 @@ pub enum Outcome {
     /// Sign: no peer showed a reason not to.
     Sign,
     /// Do not sign: a peer holds an earlier slot (or a lower requester on this slot) that its
-    /// record backs.
-    Earlier { slot: u64, requester: String },
+    /// record backs. `records`: for a lower requester, the `Cert_2` of its lock.
+    Earlier {
+        slot: u64,
+        requester: String,
+        records: Vec<String>,
+    },
     /// Do not sign: the Nostracles fenced the slot, as two of them say.
     Fenced { round: Box<StoredRound> },
     /// Do not sign: a peer is committed to another slot or requester. A round settles it.
@@ -356,6 +363,10 @@ pub enum Outcome {
 /// The sender's side of B1: decide on the answers it got (`(peer, answer)`, already opened and
 /// bound to `intent`). `known_records` are lock records the sender knows besides the intent's
 /// own (for a lower requester on the same slot, which counts only with a full `Cert_2`).
+///
+/// What a round settled is no reason any more, or one malicious Nostracle could show it for ever
+/// (Antigravity's review of PR 45): a later slot once a round kept this one with its prices, and
+/// the other requester once a `requester` round picked this one.
 pub fn decide(
     intent: &SignIntent,
     answers: &[(String, IntentAnswer)],
@@ -371,6 +382,10 @@ pub fn decide(
             && slot >= req.opened_at
             && !storage.is_fenced(&outpoint, slot)
     };
+    let own = (intent.slot, intent.requester.trim().to_lowercase());
+    let kept = storage.kept_with_prices(&outpoint, own.0);
+    let picked = storage.picked_requester(&outpoint, own.0).as_ref() == Some(&own.1);
+    let settled = |slot: u64| (slot > own.0 && kept) || (slot == own.0 && picked);
     let mut earlier_lock = None;
     let mut conflict = None;
     for (peer, a) in answers {
@@ -390,9 +405,9 @@ pub fn decide(
                 }
             }
             IntentStatus::Conflict => {
-                let own = (intent.slot, intent.requester.trim().to_lowercase());
                 if let Some(c) = a.conflict.as_ref().filter(|c| {
                     possible(c.slot)
+                        && !settled(c.slot)
                         && (c.slot, c.requester.trim().to_lowercase()) != own
                         && crate::round::evidence_backs(req, c.slot, &c.requester, &c.evidence)
                 }) {
@@ -408,21 +423,21 @@ pub fn decide(
                 let Some((slot, holder)) = backed else {
                     continue;
                 };
-                if !possible(slot) {
+                if !possible(slot) || settled(slot) {
                     continue;
                 }
                 let earlier = slot < intent.slot;
-                let lower_on_slot =
-                    slot == intent.slot && holder < intent.requester.trim().to_lowercase() && {
-                        let mut records = a.lock_records.clone();
-                        records.extend(known_records.iter().cloned());
-                        records.extend(req.lock_records.iter().cloned());
-                        certified(req, slot, &holder, &records)
-                    };
+                let mut records = a.lock_records.clone();
+                records.extend(known_records.iter().cloned());
+                records.extend(req.lock_records.iter().cloned());
+                let lower_on_slot = slot == intent.slot
+                    && holder < own.1
+                    && certified(req, slot, &holder, &records);
                 if earlier || lower_on_slot {
                     earlier_lock = Some(Outcome::Earlier {
                         slot,
                         requester: holder,
+                        records: if earlier { vec![] } else { records },
                     });
                 }
             }
@@ -599,6 +614,16 @@ impl PeerCalls {
                 })
                 .await
                 .ok();
+                // A peer in a round shows its message, so this Nostracle joins too, without
+                // waiting for the other peer. A round that it can no longer join is none an
+                // honest Nostracle runs (`Round::join`), as long as this one was up when the round
+                // started. After a restart that no longer holds: C3c (catching up).
+                if let Some(env) = answer.as_ref().and_then(|a| a.round.as_ref()) {
+                    match ctx.rounds.receive(&ctx.me(), env, crate::oracle::now()) {
+                        Ok(out) => calls.send_rounds(&ctx, out),
+                        Err(e) => log::info!("round of a sign-intent answer: {e:#}"),
+                    }
+                }
                 (peer, answer)
             }
         });
@@ -607,15 +632,6 @@ impl PeerCalls {
             .into_iter()
             .filter_map(|(p, a)| a.filter(|a| a.answers(intent)).map(|a| (p, a)))
             .collect();
-        // A peer in a round shows its message, so this Nostracle joins too. A round that it can no
-        // longer join is none an honest Nostracle runs (`Round::join`), as long as this one was up
-        // when the round started. After a restart that no longer holds: C3c (catching up).
-        for env in answers.iter().filter_map(|(_, a)| a.round.as_ref()) {
-            match ctx.rounds.receive(&ctx.me(), env, crate::oracle::now()) {
-                Ok(out) => self.send_rounds(ctx, out),
-                Err(e) => log::info!("round of a sign-intent answer: {e:#}"),
-            }
-        }
         if ctx
             .rounds
             .running(&intent.manifest.vtxo_outpoint, intent.slot)
