@@ -117,6 +117,19 @@ struct State {
     /// malicious Nostracle showed its record to this one only.
     #[serde(default)]
     evidence: BTreeMap<String, BTreeMap<u64, SlotEvidence>>,
+    /// Part C, 3.6: the rounds that were running, to go on with after a short restart.
+    #[serde(default)]
+    running: Vec<crate::rounds::Running>,
+    /// Part C, 3.6: when this Nostracle was away for too long to have seen every round (from, to).
+    #[serde(default)]
+    outages: Vec<(u64, u64)>,
+    /// Per `vtxo_outpoint`, when it last caught up with its peers.
+    #[serde(default)]
+    caught_up: BTreeMap<String, u64>,
+    /// Per `vtxo_outpoint`, the slots that one peer alone says were fenced while this Nostracle
+    /// was away. It never signs or promises them.
+    #[serde(default)]
+    doubts: BTreeMap<String, BTreeMap<u64, StoredRound>>,
 }
 
 /// Lock records and attestations of one slot of a coin, as Nostr event JSON.
@@ -171,6 +184,7 @@ struct CoinBefore {
     requesters: Option<BTreeMap<u64, String>>,
     rounds: Option<Vec<StoredRound>>,
     evidence: Option<BTreeMap<u64, SlotEvidence>>,
+    doubts: Option<BTreeMap<u64, StoredRound>>,
 }
 
 impl CoinBefore {
@@ -185,6 +199,7 @@ impl CoinBefore {
             requesters: st.committed_requesters.get(key).cloned(),
             rounds: st.rounds.get(key).cloned(),
             evidence: st.evidence.get(key).cloned(),
+            doubts: st.doubts.get(key).cloned(),
         }
     }
 
@@ -203,6 +218,7 @@ impl CoinBefore {
         set(&mut st.committed_requesters, &self.key, self.requesters);
         set(&mut st.rounds, &self.key, self.rounds);
         set(&mut st.evidence, &self.key, self.evidence);
+        set(&mut st.doubts, &self.key, self.doubts);
     }
 }
 
@@ -589,6 +605,28 @@ impl FileStorage {
         outcome: &RoundOutcome,
         evidence: &SlotEvidence,
     ) -> Result<()> {
+        self.apply(round, outcome, evidence, false)
+    }
+
+    /// `apply_round` for an outcome that the words of two Nostracles prove and that was decided
+    /// while this one was away. At least one of them is honest, so it also ends a promise that
+    /// this Nostracle made and did not sign.
+    pub fn adopt_round(
+        &self,
+        round: &RoundKey,
+        outcome: &RoundOutcome,
+        evidence: &SlotEvidence,
+    ) -> Result<()> {
+        self.apply(round, outcome, evidence, true)
+    }
+
+    fn apply(
+        &self,
+        round: &RoundKey,
+        outcome: &RoundOutcome,
+        evidence: &SlotEvidence,
+        proven: bool,
+    ) -> Result<()> {
         let key = round.outpoint.trim().to_lowercase();
         let slot = round.slot;
         let mut st = self.state.lock().unwrap();
@@ -615,7 +653,7 @@ impl FileStorage {
             .map(|l| l.requester_pubkey_hex.trim().to_lowercase());
         match outcome {
             RoundOutcome::Fence => anyhow::ensure!(
-                !committed && signed_for.is_none(),
+                (!committed || proven) && signed_for.is_none(),
                 "a round fenced slot {slot} of {key}, which is committed here"
             ),
             RoundOutcome::Keep { requester, priced } => {
@@ -640,6 +678,16 @@ impl FileStorage {
         match outcome {
             RoundOutcome::Fence => {
                 st.fences.entry(key.clone()).or_default().insert(slot);
+                if let Some(all) = st.committed.get_mut(&key) {
+                    all.remove(&slot);
+                }
+                if let Some(all) = st.committed_requesters.get_mut(&key) {
+                    all.remove(&slot);
+                }
+                // fenced here too: nothing left to doubt
+                if let Some(all) = st.doubts.get_mut(&key) {
+                    all.remove(&slot);
+                }
             }
             RoundOutcome::Keep {
                 requester,
@@ -807,6 +855,140 @@ impl FileStorage {
             st.coins.remove(&key);
             anyhow::anyhow!("{e}")
         })
+    }
+
+    /// The rounds to go on with after a restart.
+    pub fn running_rounds(&self) -> Vec<crate::rounds::Running> {
+        self.state.lock().unwrap().running.clone()
+    }
+
+    pub fn save_running_rounds(&self, running: Vec<crate::rounds::Running>) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let before = std::mem::replace(&mut st.running, running);
+        self.persist(&st).map_err(|e| {
+            st.running = before;
+            anyhow::anyhow!("{e}")
+        })
+    }
+
+    fn alive_path(&self) -> PathBuf {
+        self.path.with_extension("alive")
+    }
+
+    /// Note that this Nostracle was up, and its peers could reach it, at `t`. A small file of its
+    /// own, as it is written every few seconds. Lost or old only means catching up once more.
+    pub fn note_alive(&self, t: u64) -> Result<()> {
+        std::fs::write(self.alive_path(), t.to_string())?;
+        Ok(())
+    }
+
+    /// When it was last noted. `None` for a database without any coin: there is nothing to miss.
+    pub fn last_alive(&self) -> Option<u64> {
+        let noted = std::fs::read_to_string(self.alive_path())
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let st = self.state.lock().unwrap();
+        let any = !st.coins.is_empty() || !st.exit_locks.is_empty() || !st.running.is_empty();
+        noted.or(any.then_some(0))
+    }
+
+    /// Note that this Nostracle may have missed what its peers decided from `from` to `to`.
+    pub fn note_outage(&self, from: u64, to: u64) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let before = st.outages.clone();
+        match st.outages.last_mut() {
+            Some((_, end)) if from <= *end => *end = to.max(*end),
+            _ => st.outages.push((from, to)),
+        }
+        // longer ago than any contract runs
+        st.outages
+            .retain(|(_, end)| end.saturating_add(400 * 86_400) >= to);
+        self.persist(&st).map_err(|e| {
+            st.outages = before;
+            anyhow::anyhow!("{e}")
+        })
+    }
+
+    pub fn outages(&self) -> Vec<(u64, u64)> {
+        self.state.lock().unwrap().outages.clone()
+    }
+
+    /// Whether this Nostracle knows what its peers decided on the coin: it was never away since
+    /// the contract opened, or it caught up afterwards.
+    pub fn is_caught_up(&self, vtxo_outpoint: &str, opened_at: u64) -> bool {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let st = self.state.lock().unwrap();
+        st.outages.last().is_none_or(|(_, end)| {
+            opened_at > *end || st.caught_up.get(&key).is_some_and(|t| t > end)
+        })
+    }
+
+    pub fn note_caught_up(&self, vtxo_outpoint: &str, t: u64) -> Result<()> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        let before = st.caught_up.insert(key.clone(), t);
+        self.persist(&st).map_err(|e| {
+            match before {
+                Some(b) => st.caught_up.insert(key, b),
+                None => st.caught_up.remove(&key),
+            };
+            anyhow::anyhow!("{e}")
+        })
+    }
+
+    /// The terms of the coins this Nostracle has not signed and still has to catch up on.
+    pub fn coins_behind(&self) -> Vec<DisputeRequest> {
+        let st = self.state.lock().unwrap();
+        let Some((_, end)) = st.outages.last() else {
+            return vec![];
+        };
+        st.coins
+            .iter()
+            .filter(|(k, c)| {
+                c.manifest.manifest_version >= 6
+                    && !st.dispute_locks.contains_key(*k)
+                    && c.manifest.opened_at <= *end
+                    && st.caught_up.get(*k).is_none_or(|t| t <= end)
+            })
+            .map(|(_, c)| c.manifest.clone())
+            .collect()
+    }
+
+    /// One peer says that the round `claim` fenced its slot; nobody confirms it.
+    pub fn doubt_slot(&self, claim: StoredRound) -> Result<()> {
+        let key = claim.key.outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        let before = CoinBefore::of(&st, &key);
+        st.doubts
+            .entry(key)
+            .or_default()
+            .insert(claim.key.slot, claim);
+        self.persist_or_undo(&mut st, before)
+    }
+
+    pub fn doubt_on(&self, vtxo_outpoint: &str, slot: u64) -> Option<StoredRound> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let st = self.state.lock().unwrap();
+        st.doubts.get(&key)?.get(&slot).cloned()
+    }
+
+    /// Keep what a peer showed about `slot`. The caller checked it.
+    pub fn add_evidence(
+        &self,
+        vtxo_outpoint: &str,
+        slot: u64,
+        evidence: &SlotEvidence,
+    ) -> Result<()> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let mut st = self.state.lock().unwrap();
+        let before = CoinBefore::of(&st, &key);
+        st.evidence
+            .entry(key)
+            .or_default()
+            .entry(slot)
+            .or_default()
+            .add(evidence);
+        self.persist_or_undo(&mut st, before)
     }
 
     /// Whether a round fenced `slot` of `vtxo_outpoint` (part C).

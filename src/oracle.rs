@@ -197,6 +197,7 @@ impl Service {
                 .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
                 .collect(),
             rounds: Default::default(),
+            own_url: cfg.peer_api.onion_address.clone(),
             chain: chain.clone(),
         });
         Ok(Self {
@@ -220,21 +221,27 @@ impl Service {
 
     /// Part C: serve the peer API and run the rounds in tasks of their own, if `peer_api.listen`
     /// is set. They share the storage and never touch the main loop.
-    pub fn spawn_peer_api(&self) {
+    pub fn spawn_peer_api(&self) -> Result<()> {
         let Some(listen) = self.cfg.peer_api.listen.clone() else {
-            return;
+            return Ok(());
         };
         let mut state = crate::peer_api::ApiState::new(self.oracle.storage.clone(), self.oracle_sk);
         if let Some(ctx) = &self.peer_ctx {
             state = state.with_peers(ctx.clone(), self.peer_calls.clone());
             let (ctx, calls) = (ctx.clone(), self.peer_calls.clone());
-            tokio::spawn(async move { calls.run_rounds(&ctx).await });
+            // before anything is answered or signed
+            let again = ctx.rounds.restore(&ctx.me(), now())?;
+            calls.send_rounds(&ctx, again);
+            tokio::spawn(async move {
+                tokio::join!(calls.run_rounds(&ctx), calls.watch_reach(&ctx));
+            });
         }
         tokio::spawn(async move {
             if let Err(e) = crate::peer_api::serve(&listen, state).await {
                 log::error!("{e:#}");
             }
         });
+        Ok(())
     }
 
     /// Part C: publish this Nostracle's onion address (`kind: 30078`), if one is configured.
@@ -1231,7 +1238,26 @@ impl Service {
             "the Nostracles are deciding on slot {}; retry in a few minutes",
             lock.target_slot_epoch
         );
-        Ok(())
+        self.knows_the_rounds(ctx, req)
+    }
+
+    /// Part C, 3.6: refuse, and start catching up, when this Nostracle was away and may not know
+    /// what its peers decided on the coin.
+    fn knows_the_rounds(
+        &self,
+        ctx: &crate::intent::PeerCtx,
+        manifest: &dispute::DisputeRequest,
+    ) -> Result<()> {
+        let t = now();
+        if ctx.rounds.is_current(&ctx.me(), manifest, t) {
+            return Ok(());
+        }
+        // strangers cannot make it ask its peers about made-up coins
+        dispute::verify_manifest_signatures(manifest)?;
+        self.peer_calls.catch_up(ctx, manifest, t);
+        Err(anyhow!(
+            "this Nostracle was away and first reads what the others decided; retry in a few minutes"
+        ))
     }
 
     /// Start a round on `slot` (`reason`: `None` for the one whose time has come) and say what the
@@ -1245,6 +1271,9 @@ impl Service {
         extra: &crate::storage::SlotEvidence,
     ) -> anyhow::Error {
         let (storage, t) = (&self.oracle.storage, now());
+        if let Err(e) = self.knows_the_rounds(ctx, manifest) {
+            return e;
+        }
         if ctx.rounds.running(&manifest.vtxo_outpoint, slot).is_none() {
             let Some(reason) =
                 reason.or_else(|| crate::rounds::reason_for(storage, manifest, slot, t))
@@ -1321,6 +1350,15 @@ impl Service {
         use crate::intent::Outcome;
         use crate::storage::SlotEvidence;
         let own_evidence = SlotEvidence::of(&intent.manifest);
+        // A peer alone says the slot was fenced while this Nostracle was away. A round with the
+        // peers fences it here too, or leaves it unsigned for good.
+        if let Some(claim) = storage.doubt_on(&req.vtxo_outpoint, lock.target_slot_epoch) {
+            let slot = claim.key.slot;
+            let err = self.settle_by_round(ctx, req, slot, None, &own_evidence);
+            return Err(err.context(format!(
+                "a peer says slot {slot} was fenced while this Nostracle was away"
+            )));
+        }
         // Committed for the other requester by a peer's intent: signing would refuse it, so do not
         // ask the peers. Two intents that crossed leave both Nostracles here; a round then picks
         // one requester. After it, this lock can only join that requester's `Cert_2`.
@@ -1566,7 +1604,13 @@ impl Service {
                 .0;
             // A Nostracle that was down when the slot was announced still joins it with a
             // `Cert_2`: it prices the slot from its peers' attestations after the grace.
-            let coin_res = if new_slot && !announced && !cert_join {
+            let known = match &self.peer_ctx {
+                Some(ctx) if lock_wanted => self.knows_the_rounds(ctx, &view),
+                _ => Ok(()),
+            };
+            let coin_res = if let Err(e) = known {
+                Err(e)
+            } else if new_slot && !announced && !cert_join {
                 Err(anyhow!(
                     "this Nostracle publishes no price for slot {}",
                     rpc.params.target_slot_epoch

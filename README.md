@@ -222,6 +222,9 @@ Deployment files: [`Dockerfile`](Dockerfile) (with a `status` healthcheck),
 >   schedule: ~1 000 per day; `--by 100000` is plenty and harmless). Events announced
 >   after the backup are re-announced with new nonces; contracts built on the lost
 >   announcements will refund.
+> - **with the peer API on, also delete `events.alive` before starting on a restored
+>   backup.** It says when this Nostracle was last up. Without it, the Nostracle first
+>   reads what its peers decided on every contract, before it signs anything.
 
 ### Building on Windows ARM64
 

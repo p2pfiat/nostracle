@@ -1644,6 +1644,15 @@ pub fn evaluate_and_sign_dispute_locked(
             lock.target_slot_epoch,
             req.vtxo_outpoint
         );
+        // Part C, 3.6: a peer says the others fenced it while this Nostracle was away.
+        ensure!(
+            storage
+                .doubt_on(&req.vtxo_outpoint, lock.target_slot_epoch)
+                .is_none(),
+            "a peer says slot {} of {} was fenced while this Nostracle was away; not signing it",
+            lock.target_slot_epoch,
+            req.vtxo_outpoint
+        );
         // Part C, B1: a slot committed for one requester is never signed for the other. The
         // requester sets who pays the fees, so that would be a second payout.
         if let Some(r) = storage.committed_requester(&req.vtxo_outpoint, lock.target_slot_epoch) {
