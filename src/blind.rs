@@ -593,12 +593,20 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             now,
         ) || (joining
             && !signed
-            && !existing_slot.committed
-            && !storage.is_committed(&req.vtxo_outpoint, existing.target_slot_epoch)
-            && (existing.target_slot_epoch > req.target_slot_epoch
+            && ((!existing_slot.committed
+                && !storage.is_committed(&req.vtxo_outpoint, existing.target_slot_epoch)
+                && (existing.target_slot_epoch > req.target_slot_epoch
+                    || (existing.target_slot_epoch == req.target_slot_epoch
+                        && (!existing.certified
+                            || requester
+                                < existing.requester_pubkey_hex.trim().to_lowercase()))))
+                // Part C: a committed slot is never left, but its lock joins the requester it
+                // was committed for, so this Nostracle can co-sign that `Cert_2` (P4;
+                // Antigravity's re-review of PR 43).
                 || (existing.target_slot_epoch == req.target_slot_epoch
-                    && (!existing.certified
-                        || requester < existing.requester_pubkey_hex.trim().to_lowercase()))));
+                    && storage
+                        .committed_requester(&req.vtxo_outpoint, req.target_slot_epoch)
+                        .is_some_and(|r| r == requester))));
         ensure!(
             can_replace,
             "vtxo_outpoint {} already locked to exit slot {} (requested {})",
@@ -1285,11 +1293,9 @@ mod tests {
         slot_epoch: u64,
         price: i64,
     ) -> SlotAttestationProof {
-        let dir = std::env::temp_dir().join(format!(
-            "nostracle-blind-proof-{oracle_sk_byte}-{slot_epoch}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        // a directory of its own: tests running side by side may make the same proof
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let storage = FileStorage::open(dir.join("events.json")).unwrap();
         let oracle = Oracle::from_signing_key(storage, sk(oracle_sk_byte)).unwrap();
         let ev_id = format!("{}-{slot_epoch}", fiat.pair());
@@ -1309,7 +1315,6 @@ mod tests {
         let ann_ev =
             announcement_event(&keys, &ann, &["wss://relay.example".into()], None).unwrap();
         let att_ev = attestation_event(&keys, &att, fiat.code(), ann_ev.id).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         SlotAttestationProof {
             announcement_event_json: ann_ev.as_json(),
             attestation_event_json: att_ev.as_json(),
@@ -1559,6 +1564,24 @@ mod tests {
             "not json".into(),
         ];
         cert_err(&bad_cert);
+        // Part C: the slot committed for the other requester (another payout: it sets who pays the
+        // fees) is never signed for this one; committed for this one, it is.
+        let other = FileStorage::open(dir.join("other_requester.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &other).unwrap();
+        other
+            .commit_slot(&exit_req.vtxo_outpoint, slot, &xhex(0x44))
+            .unwrap();
+        let err =
+            evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &other)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("committed for requester"),
+            "{err:#}"
+        );
+        assert!(other.get_dispute_lock(&exit_req.vtxo_outpoint).is_none());
+        storage
+            .commit_slot(&exit_req.vtxo_outpoint, slot, &xhex(0x33))
+            .unwrap();
         let res =
             evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &storage)
                 .unwrap();
@@ -2752,7 +2775,8 @@ mod tests {
         // lock, for an earlier slot or for a lower requester on the same slot.
         let n2e = FileStorage::open(dir.join("n2e.json")).unwrap();
         evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2e).unwrap();
-        n2e.commit_slot(&lp_req.vtxo_outpoint, slot_s2).unwrap();
+        n2e.commit_slot(&lp_req.vtxo_outpoint, slot_s2, &xhex(0x44))
+            .unwrap();
         assert!(evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2e).is_err());
         assert!(
             evaluate_and_lock_exit_request(&sk(0x22), &user_s2_join, now_lp, None, &n2e).is_err()
@@ -2761,6 +2785,35 @@ mod tests {
         assert_eq!(kept.target_slot_epoch, slot_s2);
         assert_eq!(kept.requester_pubkey_hex, xhex(0x44));
         assert!(!n2e.is_fenced(&lp_req.vtxo_outpoint, slot_s2));
+
+        // But a slot committed for the user's payout (a peer's `sign-intent`) lets the LP's
+        // lock on it join the user's `Cert_2`, so N2 can co-sign it (P4; the re-review of
+        // PR 43). The slot stays, and the lock never moves to another requester again.
+        let n2f = FileStorage::open(dir.join("n2f.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2f).unwrap();
+        n2f.commit_slot(&lp_req.vtxo_outpoint, slot_s2, &xhex(0x33))
+            .unwrap();
+        assert!(n2f
+            .commit_slot(&lp_req.vtxo_outpoint, slot_s2, &xhex(0x44))
+            .is_err());
+        assert!(evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2f).is_err());
+        let joined =
+            evaluate_and_lock_exit_request(&sk(0x22), &user_s2_join, now_lp, None, &n2f).unwrap();
+        assert_eq!(joined.target_slot_epoch, slot_s2);
+        assert_eq!(joined.requester_pubkey_hex, xhex(0x33));
+        assert!(!n2f.is_fenced(&lp_req.vtxo_outpoint, slot_s2));
+        let mut lp_back = lp_req.clone();
+        lp_back.lock_records = vec![
+            test_lock_record(&lp_req, 0x21),
+            test_lock_record(&lp_req, 0x23),
+        ];
+        assert!(evaluate_and_lock_exit_request(&sk(0x22), &lp_back, now_lp, None, &n2f).is_err());
+        assert_eq!(
+            n2f.get_exit_lock(&lp_req.vtxo_outpoint)
+                .unwrap()
+                .requester_pubkey_hex,
+            xhex(0x33)
+        );
 
         // No flip-flop (Antigravity's re-review of PR 39): a malicious N3 that locked S2 for both
         // parties gives each a `Cert_2` with an honest peer. However the two are sent, in any
@@ -2915,10 +2968,10 @@ mod tests {
         let out = req.vtxo_outpoint.clone();
         {
             let st = FileStorage::open(&path).unwrap();
-            st.commit_slot(&out, slot).unwrap();
+            st.commit_slot(&out, slot, "").unwrap();
             assert!(st.fence_slot(&out, slot).is_err());
             st.fence_slot(&out, slot + 600).unwrap();
-            assert!(st.commit_slot(&out, slot + 600).is_err());
+            assert!(st.commit_slot(&out, slot + 600, "").is_err());
             let mut view = manifest_view(&req);
             view.lock_records = vec![test_lock_record(&req, 0x21)];
             st.keep_coin_record(&out, &view, "8882|1", "{\"kind\":8882}")
@@ -2942,7 +2995,7 @@ mod tests {
             };
             let held = FileStorage::open(dir.join("held.json")).unwrap();
             held.fence_and_lock(&out, lock_on(slot), true, &[]).unwrap();
-            held.commit_slot(&out, slot).unwrap();
+            held.commit_slot(&out, slot, "").unwrap();
             assert!(held
                 .fence_and_lock(&out, lock_on(slot + 600), true, &[])
                 .is_err());
@@ -2980,5 +3033,387 @@ mod tests {
         assert!(coin.manifest.lock_records.is_empty());
         assert_eq!(coin.manifest.vtxo_outpoint, req.vtxo_outpoint);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sign_intent_answers_and_the_senders_decision() {
+        use crate::intent::{
+            answer_intent, check_intent, decide, IntentAnswer, IntentStatus, Outcome, SignIntent,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let opened = 1_795_000_200u64;
+        let ends_at = opened + 86_400;
+        let slot = opened + 43_200;
+        let (exit_req, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let p1 = make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await;
+        let p2 = make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await;
+        let p3 = make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await;
+        let mut manifest = manifest_view(&exit_req);
+        manifest.lock_records = vec![
+            test_lock_record(&exit_req, 0x21),
+            test_lock_record(&exit_req, 0x23),
+        ];
+        manifest.slot_attestations = vec![p1.clone(), p2, p3];
+        let intent = SignIntent {
+            manifest: manifest.clone(),
+            slot,
+            requester: xhex(0x33),
+            created_at: slot + 120,
+        };
+        let (n1, n2) = (xhex(0x21), xhex(0x22));
+
+        // The sender's own record, a `Cert_2` and priced attestations.
+        check_intent(&intent, &n1, &n2).unwrap();
+        assert!(check_intent(&intent, &n2, &n2).is_err()); // from itself
+        assert!(check_intent(&intent, &xhex(0x24), &n2).is_err()); // not in the quorum
+        let mut no_own = intent.clone();
+        no_own.manifest.lock_records = vec![test_lock_record(&exit_req, 0x23)];
+        assert!(check_intent(&no_own, &n1, &n2).is_err());
+        let mut no_cert = intent.clone();
+        no_cert.manifest.lock_records = vec![test_lock_record(&exit_req, 0x21)];
+        assert!(check_intent(&no_cert, &n1, &n2).is_err());
+        let mut one_price = intent.clone();
+        one_price.manifest.slot_attestations = vec![p1];
+        assert!(check_intent(&one_price, &n1, &n2).is_err());
+        let mut stranger = intent.clone();
+        stranger.requester = xhex(0x55);
+        assert!(check_intent(&stranger, &n1, &n2).is_err());
+
+        // A coin the receiver never locked: `invalid`, and nothing is written. So a caller with
+        // keys of its own cannot make up a quorum (the review of PR 43).
+        let unknown = FileStorage::open(dir.path().join("unknown.json")).unwrap();
+        let u = answer_intent(&unknown, &intent, &n1, &n2);
+        assert_eq!(u.status, IntentStatus::Invalid, "{}", u.reason);
+        assert!(!unknown.is_committed(&exit_req.vtxo_outpoint, slot));
+        assert!(unknown.coin_records(&exit_req.vtxo_outpoint).is_none());
+
+        // `ok`: the receiver, which locked the slot too, commits it and never fences it.
+        let fresh = FileStorage::open(dir.path().join("fresh.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &exit_req, slot - 60, None, &fresh).unwrap();
+        // the same coin under other terms (another quorum) is refused
+        let (other_terms, _) =
+            make_v6_exit_request("short", "EUR", 0x33, opened, ends_at + 600, slot);
+        let mut forged = intent.clone();
+        forged.manifest = manifest_view(&other_terms);
+        forged.manifest.lock_records = manifest.lock_records.clone();
+        forged.manifest.slot_attestations = manifest.slot_attestations.clone();
+        assert_eq!(
+            answer_intent(&fresh, &forged, &n1, &n2).reason,
+            "another contract than the one locked here"
+        );
+        assert!(!fresh.is_committed(&exit_req.vtxo_outpoint, slot));
+        let ok = answer_intent(&fresh, &intent, &n1, &n2);
+        assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
+        assert!(ok.answers(&intent));
+        assert!(fresh.is_committed(&exit_req.vtxo_outpoint, slot));
+        assert!(fresh.fence_slot(&exit_req.vtxo_outpoint, slot).is_err());
+        let mut later = intent.clone();
+        later.created_at += 1;
+        assert!(!ok.answers(&later));
+        assert_eq!(
+            answer_intent(&fresh, &no_cert, &n1, &n2).status,
+            IntentStatus::Invalid
+        );
+
+        // `fenced`
+        let fenced = FileStorage::open(dir.path().join("fenced.json")).unwrap();
+        fenced
+            .keep_coin_record(
+                &exit_req.vtxo_outpoint,
+                &manifest_view(&exit_req),
+                &format!("8882|{}|{}", slot - 600, xhex(0x33)),
+                &test_lock_record(&exit_req, 0x22),
+            )
+            .unwrap();
+        fenced.fence_slot(&exit_req.vtxo_outpoint, slot).unwrap();
+        let f = answer_intent(&fenced, &intent, &n1, &n2);
+        assert_eq!(f.status, IntentStatus::Fenced);
+        assert!(!fenced.is_committed(&exit_req.vtxo_outpoint, slot));
+
+        // `earlier`: the receiver holds slot - 600, with its record
+        let earlier_slot = slot - 600;
+        let (earlier_req, _) =
+            make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, earlier_slot);
+        let holder = FileStorage::open(dir.path().join("holder.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &earlier_req, earlier_slot - 60, None, &holder)
+            .unwrap();
+        let record = test_lock_record(&earlier_req, 0x22);
+        holder
+            .keep_coin_record(
+                &earlier_req.vtxo_outpoint,
+                &manifest_view(&earlier_req),
+                &format!("8882|{earlier_slot}|{}", xhex(0x33)),
+                &record,
+            )
+            .unwrap();
+        let e = answer_intent(&holder, &intent, &n1, &n2);
+        assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
+        assert_eq!(e.lock_records, vec![record.clone()]);
+        assert!(!holder.is_committed(&exit_req.vtxo_outpoint, slot));
+
+        // The sender's decision.
+        let sender = FileStorage::open(dir.path().join("sender.json")).unwrap();
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), ok.clone())], &[], &sender),
+            Outcome::Sign
+        );
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), e.clone())], &[], &sender),
+            Outcome::Earlier {
+                slot: earlier_slot,
+                requester: xhex(0x33)
+            }
+        );
+        // an `earlier` that its own record does not back is ignored
+        let mut unbacked = e.clone();
+        unbacked.lock_records = vec![test_lock_record(&earlier_req, 0x23)];
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), unbacked)], &[], &sender),
+            Outcome::Sign
+        );
+        // nor one for a slot the sender fenced
+        let sender_fenced = FileStorage::open(dir.path().join("sender-fenced.json")).unwrap();
+        sender_fenced
+            .fence_slot(&exit_req.vtxo_outpoint, earlier_slot)
+            .unwrap();
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), e)], &[], &sender_fenced),
+            Outcome::Sign
+        );
+        // nor one for a slot before the contract opened
+        let (before_req, _) =
+            make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, opened - 600);
+        let mut before = IntentAnswer::to_test(&intent, IntentStatus::Earlier);
+        before.lock_records = vec![test_lock_record(&before_req, 0x22)];
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), before)], &[], &sender),
+            Outcome::Sign
+        );
+        // until C3, any fence stops the signature
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), ok), (xhex(0x23), f)], &[], &sender),
+            Outcome::Fenced { peer: xhex(0x23) }
+        );
+
+        // Over HTTP: a signed `sign-intent` gets a signed answer bound to it.
+        let served = FileStorage::open(dir.path().join("served.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &exit_req, slot - 60, None, &served).unwrap();
+        let state = crate::peer_api::ApiState::new(served.clone(), sk(0x22));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, crate::peer_api::router(state)).await });
+        let http = reqwest::Client::new();
+        let now = crate::oracle::now();
+        let mut live = intent.clone();
+        live.created_at = now;
+        let env = crate::peer_api::Envelope::sign(
+            &sk(0x21),
+            "sign-intent",
+            crate::intent::SIGN_INTENT_PATH,
+            &live,
+            now,
+        )
+        .unwrap();
+        let answer = crate::intent::post_intent(&http, &url, &env, &n2)
+            .await
+            .unwrap();
+        assert_eq!(answer.status, IntentStatus::Ok, "{}", answer.reason);
+        assert!(answer.answers(&live));
+        assert!(served.is_committed(&exit_req.vtxo_outpoint, slot));
+        // an answer is only taken from the peer it was asked of
+        assert!(crate::intent::post_intent(&http, &url, &env, &xhex(0x23))
+            .await
+            .is_err());
+        // the intent's time must be the envelope's
+        let mut skewed = live.clone();
+        skewed.created_at -= 1;
+        let bad = crate::peer_api::Envelope::sign(
+            &sk(0x21),
+            "sign-intent",
+            crate::intent::SIGN_INTENT_PATH,
+            &skewed,
+            now,
+        )
+        .unwrap();
+        assert!(crate::intent::post_intent(&http, &url, &bad, &n2)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lower_requester_on_the_same_slot_counts_with_a_cert2_only() {
+        use crate::intent::{answer_intent, decide, IntentStatus, Outcome, SignIntent};
+        let dir = tempfile::tempdir().unwrap();
+        let opened = 1_795_000_200u64;
+        // after the term both parties may ask for the exit
+        let ends_at = opened + 42_600;
+        let slot = opened + 43_200;
+        let (a, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let (b, _) = make_v6_exit_request("short", "EUR", 0x44, opened, ends_at, slot);
+        let (lo, hi) = if xhex(0x33) < xhex(0x44) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let lo_key = lo.requester_pubkey_hex.trim().to_lowercase();
+        let hi_key = hi.requester_pubkey_hex.trim().to_lowercase();
+        let mut manifest = manifest_view(&hi);
+        manifest.lock_records = vec![test_lock_record(&hi, 0x21), test_lock_record(&hi, 0x23)];
+        manifest.slot_attestations = vec![
+            make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await,
+            make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await,
+            make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await,
+        ];
+        let intent = SignIntent {
+            manifest,
+            slot,
+            requester: hi_key.clone(),
+            created_at: slot + 120,
+        };
+        let (n1, n2) = (xhex(0x21), xhex(0x22));
+
+        // N2 holds (slot, lo), with its own record.
+        let holder = || {
+            let path = dir.path().join(format!("{}.json", rand_name()));
+            let st = FileStorage::open(path).unwrap();
+            evaluate_and_lock_exit_request(&sk(0x22), &lo, slot - 60, None, &st).unwrap();
+            st.keep_coin_record(
+                &lo.vtxo_outpoint,
+                &manifest_view(&lo),
+                &format!("8882|{slot}|{lo_key}"),
+                &test_lock_record(&lo, 0x22),
+            )
+            .unwrap();
+            st
+        };
+
+        // Alone, its lock gives way: it commits the slot for the higher requester's payout.
+        let alone = holder();
+        let ok = answer_intent(&alone, &intent, &n1, &n2);
+        assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
+        // committed for the higher requester: N2 may join that lock, never another
+        assert_eq!(
+            alone.committed_requester(&lo.vtxo_outpoint, slot),
+            Some(hi_key.clone())
+        );
+        let mut for_lo = intent.clone();
+        for_lo.requester = lo_key.clone();
+        for_lo.manifest.lock_records =
+            vec![test_lock_record(&lo, 0x21), test_lock_record(&lo, 0x23)];
+        // a later intent for the other requester on that slot is stopped
+        assert_eq!(
+            answer_intent(&alone, &for_lo, &n1, &n2).status,
+            IntentStatus::Fenced
+        );
+
+        // With N3's record for (slot, lo) as well, it has a `Cert_2`: `earlier`, and the sender
+        // reaches the same verdict from the answer and the records it knows.
+        let mut with_n3 = intent.clone();
+        with_n3
+            .manifest
+            .lock_records
+            .push(test_lock_record(&lo, 0x23));
+        let st = holder();
+        let e = answer_intent(&st, &with_n3, &n1, &n2);
+        assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
+        assert!(!st.is_committed(&lo.vtxo_outpoint, slot));
+        let sender = FileStorage::open(dir.path().join("sender.json")).unwrap();
+        let lower = Outcome::Earlier {
+            slot,
+            requester: lo_key.clone(),
+        };
+        assert_eq!(
+            decide(&with_n3, &[(n2.clone(), e.clone())], &[], &sender),
+            lower
+        );
+        // the record may also come from a peer's coin view (B0) rather than the intent
+        assert_eq!(
+            decide(
+                &intent,
+                &[(n2.clone(), e.clone())],
+                &[test_lock_record(&lo, 0x23)],
+                &sender
+            ),
+            lower
+        );
+        // without N3's record, the answerer's alone is no `Cert_2`
+        assert_eq!(decide(&intent, &[(n2, e)], &[], &sender), Outcome::Sign);
+    }
+
+    /// Two `sign-intent`s that cross: N1 holds (slot, lo) and N2 (slot, hi), both with N3's
+    /// record. Each commits the slot for the other's requester and answers `ok`, so both senders
+    /// decide to sign. Neither may: that would be two payouts.
+    #[tokio::test]
+    async fn crossed_sign_intents_never_sign_two_requesters() {
+        use crate::intent::{
+            answer_intent, decide, settle_outcome, IntentStatus, Outcome, SignIntent,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let opened = 1_795_000_200u64;
+        let ends_at = opened + 42_600;
+        let slot = opened + 43_200;
+        let (a, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let (b, _) = make_v6_exit_request("short", "EUR", 0x44, opened, ends_at, slot);
+        let (lo, hi) = if xhex(0x33) < xhex(0x44) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let proofs = vec![
+            make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await,
+            make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await,
+            make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await,
+        ];
+        let side = |req: &ExitRequest, own: u8| {
+            let st = FileStorage::open(dir.path().join(format!("{}.json", rand_name()))).unwrap();
+            evaluate_and_lock_exit_request(&sk(own), req, slot - 60, None, &st).unwrap();
+            let requester = req.requester_pubkey_hex.trim().to_lowercase();
+            st.keep_coin_record(
+                &req.vtxo_outpoint,
+                &manifest_view(req),
+                &format!("8882|{slot}|{requester}"),
+                &test_lock_record(req, own),
+            )
+            .unwrap();
+            let mut manifest = manifest_view(req);
+            manifest.lock_records = vec![test_lock_record(req, own), test_lock_record(req, 0x23)];
+            manifest.slot_attestations = proofs.clone();
+            let intent = SignIntent {
+                manifest,
+                slot,
+                requester,
+                created_at: slot + 120,
+            };
+            (st, intent)
+        };
+        let (st1, i1) = side(&lo, 0x21);
+        let (st2, i2) = side(&hi, 0x22);
+        let (n1, n2) = (xhex(0x21), xhex(0x22));
+        let from_n2 = answer_intent(&st2, &i1, &n1, &n2);
+        let from_n1 = answer_intent(&st1, &i2, &n2, &n1);
+        assert_eq!(from_n2.status, IntentStatus::Ok, "{}", from_n2.reason);
+        assert_eq!(from_n1.status, IntentStatus::Ok, "{}", from_n1.reason);
+        let d1 = decide(&i1, &[(n2, from_n2)], &[], &st1);
+        let d2 = decide(&i2, &[(n1, from_n1)], &[], &st2);
+        assert_eq!((&d1, &d2), (&Outcome::Sign, &Outcome::Sign));
+        assert_eq!(settle_outcome(&st1, &i1, d1), None);
+        assert_eq!(settle_outcome(&st2, &i2, d2), None);
+
+        // Not crossed: N1 committed its own slot first, and N2's intent is then stopped.
+        let (st1, i1) = side(&lo, 0x21);
+        assert_eq!(
+            settle_outcome(&st1, &i1, Outcome::Sign),
+            Some(Outcome::Sign)
+        );
+        assert_eq!(
+            answer_intent(&st1, &i2, &xhex(0x22), &xhex(0x21)).status,
+            IntentStatus::Fenced
+        );
+    }
+
+    fn rand_name() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        format!("s{}", N.fetch_add(1, Ordering::Relaxed))
     }
 }

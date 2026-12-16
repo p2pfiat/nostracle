@@ -11,9 +11,11 @@ use crate::dispute::DisputeRequest;
 use crate::price::Fiat;
 use crate::storage::FileStorage;
 use anyhow::{anyhow, ensure, Context, Result};
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use kormir::bitcoin::hashes::{sha256, Hash, HashEngine};
 use kormir::bitcoin::secp256k1::schnorr::Signature;
@@ -250,13 +252,60 @@ fn fiat_of(code: &str) -> Option<Fiat> {
     }
 }
 
-/// The routes. Only `GET` in C1; C2 and C3 add the peer `POST` calls.
+/// Largest request body: a `sign-intent` carries a manifest, a `Cert_2` and attestations.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// Time a request gets, body included, against slow senders.
+pub const REQUEST_SECS: u64 = 20;
+
+/// The routes: the `GET` views (C1) and `POST /v1/sign-intent` (C2). C3 adds the rounds.
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/coins/{outpoint}", get(coin))
         .route("/v1/slots/{currency}/{slot}", get(slot))
+        .route(crate::intent::SIGN_INTENT_PATH, post(sign_intent))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), limit))
         .with_state(state)
+}
+
+/// Before any body is read: at most `MAX_CONCURRENT` requests at once (more get `503`), and
+/// `REQUEST_SECS` for each, body included, against slow senders.
+async fn limit(
+    State(st): State<ApiState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Ok(_permit) = st.busy.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    tokio::time::timeout(Duration::from_secs(REQUEST_SECS), next.run(req))
+        .await
+        .unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+}
+
+/// `POST /v1/sign-intent` (B1): a peer tells this Nostracle that it is about to sign a slot.
+async fn sign_intent(State(st): State<ApiState>, Json(env): Json<Envelope>) -> ApiResult {
+    let now = crate::oracle::now();
+    let v = open(
+        &env,
+        "sign-intent",
+        crate::intent::SIGN_INTENT_PATH,
+        None,
+        now,
+    )
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let intent: crate::intent::SignIntent =
+        serde_json::from_value(v).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if intent.created_at != env.served_at {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let answer = crate::intent::answer_intent(&st.storage, &intent, &env.signer, &st.pubkey_hex);
+    st.signed(
+        "sign-intent-answer",
+        crate::intent::SIGN_INTENT_PATH,
+        &answer,
+    )
 }
 
 /// Serve the API on `listen` until the process ends.
@@ -270,10 +319,6 @@ pub async fn serve(listen: &str, state: ApiState) -> Result<()> {
 }
 
 async fn info(State(st): State<ApiState>) -> ApiResult {
-    let _permit = st
-        .busy
-        .try_acquire()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let view = InfoView {
         pubkey: st.pubkey_hex.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -283,10 +328,6 @@ async fn info(State(st): State<ApiState>) -> ApiResult {
 }
 
 async fn coin(State(st): State<ApiState>, Path(outpoint): Path<String>) -> ApiResult {
-    let _permit = st
-        .busy
-        .try_acquire()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let outpoint = outpoint.trim().to_lowercase();
     if !valid_outpoint(&outpoint) {
         return Err(StatusCode::BAD_REQUEST);
@@ -318,10 +359,6 @@ async fn slot(
     State(st): State<ApiState>,
     Path((currency, slot)): Path<(String, u64)>,
 ) -> ApiResult {
-    let _permit = st
-        .busy
-        .try_acquire()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let fiat = fiat_of(&currency).ok_or(StatusCode::NOT_FOUND)?;
     let event_id = format!("{}-{slot}", fiat.pair());
     let rec = st.storage.nostr_record(&event_id);
@@ -540,6 +577,52 @@ mod tests {
         assert!(tor_client("http://tor:9050").is_err());
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_full_server_sheds_load_before_reading_a_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ApiState::new(
+            FileStorage::open(dir.path().join("db.json")).unwrap(),
+            sk(0x21),
+        );
+        let held = state
+            .busy
+            .clone()
+            .try_acquire_many_owned(MAX_CONCURRENT as u32)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let http = reqwest::Client::new();
+        let status = |res: reqwest::Response| res.status();
+        let info = http
+            .get(format!("http://{addr}/v1/info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(info), StatusCode::SERVICE_UNAVAILABLE);
+        // A body is refused unread: the server answers, or closes the connection while the
+        // client still sends.
+        let refused = |res: reqwest::Result<reqwest::Response>, code: StatusCode| match res {
+            Ok(r) => assert_eq!(r.status(), code),
+            Err(e) => assert!(e.is_request(), "{e}"),
+        };
+        let post = || {
+            http.post(format!("http://{addr}{}", crate::intent::SIGN_INTENT_PATH))
+                .header("content-type", "application/json")
+                .body(vec![b' '; MAX_BODY_BYTES + 1])
+                .send()
+        };
+        refused(post().await, StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
+        refused(post().await, StatusCode::PAYLOAD_TOO_LARGE);
+        let info = http
+            .get(format!("http://{addr}/v1/info"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status(info), StatusCode::OK);
+    }
+
     const TXID: &str = "abababababababababababababababababababababababababababababababab";
 
     #[tokio::test(flavor = "current_thread")]
@@ -549,7 +632,7 @@ mod tests {
         storage
             .fence_slot(&format!("{}:0", TXID.to_uppercase()), 1_200)
             .unwrap();
-        storage.commit_slot(&format!("{TXID}:0"), 600).unwrap();
+        storage.commit_slot(&format!("{TXID}:0"), 600, "").unwrap();
         let state = ApiState::new(storage, sk(0x21));
         let me = state.pubkey_hex.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,0 +1,705 @@
+//! Build step 3, part C2 (`drafts/part-c-design.md`, 3.2 and 3.3): a Nostracle tells its peers
+//! before it signs a slot (`sign-intent`, B1), and reads their coin views before it locks (B0).
+//!
+//! Peer calls never run in the main loop. The first request to sign a slot starts the
+//! `sign-intent` in its own task and is refused with "retry"; a retry once the peers answered
+//! (or Δ passed) is signed or refused on their answers. The views for B0 are fetched the same
+//! way and used once they arrive; B1 catches what B0 misses.
+
+use crate::blind;
+use crate::dispute::DisputeRequest;
+use crate::peer_api::{self, CoinView, Envelope};
+use crate::storage::FileStorage;
+use anyhow::{ensure, Context, Result};
+use kormir::bitcoin::secp256k1::SecretKey;
+use nostr_sdk::{Alphabet, Client, Event, Filter, JsonUtil, Kind, PublicKey, SingleLetterTag};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The path of the `sign-intent` call.
+pub const SIGN_INTENT_PATH: &str = "/v1/sign-intent";
+/// How long a finished `sign-intent` outcome is reused before the peers are asked again.
+pub const OUTCOME_TTL_SECS: u64 = 600;
+/// How long a peer's coin view counts for B0.
+pub const VIEW_TTL_SECS: u64 = 600;
+/// How long a peer's address is reused before it is looked up again.
+pub const ADDRESS_TTL_SECS: u64 = 3_600;
+
+/// B1: what a Nostracle tells its peers before it signs `slot` of a coin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignIntent {
+    /// The contract terms both parties signed, with the `Cert_2` (`lock_records`, the sender's
+    /// own record among them) and the slot's attestations (`slot_attestations`).
+    pub manifest: DisputeRequest,
+    pub slot: u64,
+    /// The party whose request the slot was locked for.
+    pub requester: String,
+    pub created_at: u64,
+}
+
+/// A peer's answer to a `sign-intent` (design 3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentStatus {
+    /// It marked the slot committed: it never fences it.
+    Ok,
+    /// It holds an earlier slot that is not fenced, or a certified lock on the slot for a lower
+    /// requester pubkey; `lock_records` carries its record of that lock.
+    Earlier,
+    /// It fenced the slot.
+    Fenced,
+    /// A round for the slot is in its round 2 (C3).
+    InRound,
+    /// The intent did not check out.
+    Invalid,
+}
+
+/// The answer, bound to the intent it answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntentAnswer {
+    pub outpoint: String,
+    pub manifest_hash_hex: String,
+    pub slot: u64,
+    pub requester: String,
+    pub created_at: u64,
+    pub status: IntentStatus,
+    #[serde(default)]
+    pub reason: String,
+    /// For `earlier`: the answerer's signed `kind: 8882` record of the earlier lock.
+    #[serde(default)]
+    pub lock_records: Vec<String>,
+}
+
+fn manifest_hash(req: &DisputeRequest) -> String {
+    hex::encode(crate::dispute::compute_manifest_hash_v6_fields(req))
+}
+
+impl IntentAnswer {
+    fn to(intent: &SignIntent, status: IntentStatus, reason: impl Into<String>) -> Self {
+        Self {
+            outpoint: intent.manifest.vtxo_outpoint.trim().to_lowercase(),
+            manifest_hash_hex: manifest_hash(&intent.manifest),
+            slot: intent.slot,
+            requester: intent.requester.trim().to_lowercase(),
+            created_at: intent.created_at,
+            status,
+            reason: reason.into(),
+            lock_records: vec![],
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_test(intent: &SignIntent, status: IntentStatus) -> Self {
+        Self::to(intent, status, "")
+    }
+
+    /// Whether this answers `intent`.
+    pub fn answers(&self, intent: &SignIntent) -> bool {
+        self.outpoint == intent.manifest.vtxo_outpoint.trim().to_lowercase()
+            && self.manifest_hash_hex == manifest_hash(&intent.manifest)
+            && self.slot == intent.slot
+            && self.requester == intent.requester.trim().to_lowercase()
+            && self.created_at == intent.created_at
+    }
+}
+
+/// `json` as `peer`'s own signed `kind: 8882` record of a lock on `req`'s coin: its (slot,
+/// requester), or `None`.
+pub fn peer_lock_record(req: &DisputeRequest, peer: &str, json: &str) -> Option<(u64, String)> {
+    let ev = Event::from_json(json).ok()?;
+    if ev.kind != Kind::Custom(blind::KIND_EXIT_REQUEST)
+        || ev.pubkey.to_hex() != peer.trim().to_lowercase()
+        || ev.verify().is_err()
+    {
+        return None;
+    }
+    blind::lock_record_of(req, peer, &ev.content)
+}
+
+/// Whether `intent` from `sender_hex` is backed: valid terms, a quorum sender other than
+/// `own_hex`, the sender's own lock record and a `Cert_2` for (slot, requester), and
+/// attestations that price the slot. The same test as for a peer's signature
+/// (`blind::peer_signed_slot`), on the records it carries only (design 3.5).
+pub fn check_intent(intent: &SignIntent, sender_hex: &str, own_hex: &str) -> Result<()> {
+    let req = &intent.manifest;
+    ensure!(req.manifest_version >= 6, "not a blind-oracle contract");
+    crate::dispute::verify_manifest_signatures(req)?;
+    let quorum: Vec<String> = req
+        .oracle_pubkeys_hex
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .collect();
+    let sender = sender_hex.trim().to_lowercase();
+    let own = own_hex.trim().to_lowercase();
+    ensure!(sender != own, "an intent from this Nostracle itself");
+    ensure!(
+        quorum.contains(&sender) && quorum.contains(&own),
+        "sender or receiver is not in the coin's quorum"
+    );
+    check_evidence(intent, &sender)
+}
+
+/// The part of `check_intent` about the slot: `sender_hex`'s own lock record and a `Cert_2` for
+/// (slot, requester), and attestations that price the slot. The sender runs it on its own intent
+/// first, so it never asks its peers about a slot it could not sign.
+pub fn check_evidence(intent: &SignIntent, sender_hex: &str) -> Result<()> {
+    let req = &intent.manifest;
+    let sender = sender_hex.trim().to_lowercase();
+    let requester = intent.requester.trim().to_lowercase();
+    ensure!(
+        [&req.user_pubkey_hex, &req.lp_pubkey_hex]
+            .iter()
+            .any(|p| p.trim().eq_ignore_ascii_case(&requester)),
+        "the requester is not a party of the contract"
+    );
+    let lock = (intent.slot, requester);
+    let holders = blind::lock_holders(req, "", &req.lock_records);
+    ensure!(
+        holders.get(&sender).is_some_and(|l| l.contains(&lock)),
+        "the sender's own lock record for the slot is missing"
+    );
+    let need = blind::cert_size(req.oracle_quorum_threshold);
+    ensure!(
+        holders.values().filter(|l| l.contains(&lock)).count() >= need,
+        "no Cert_2 for the slot"
+    );
+    blind::verify_slot_median_price(
+        &req.currency,
+        intent.slot,
+        &req.oracle_pubkeys_hex,
+        req.oracle_quorum_threshold,
+        &req.slot_attestations,
+        "",
+        None,
+        intent.slot.saturating_add(blind::SLOT_GRACE_SECS),
+    )
+    .context("the attestations do not price the slot")?;
+    Ok(())
+}
+
+/// The manifest hash of the contract this Nostracle locked `outpoint` for, if it knows the coin.
+fn known_manifest_hash(storage: &FileStorage, outpoint: &str) -> Option<String> {
+    if let Some(lock) = storage.get_exit_lock(outpoint) {
+        return Some(lock.manifest_hash_hex.trim().to_lowercase());
+    }
+    storage
+        .coin_records(outpoint)
+        .map(|c| manifest_hash(&c.manifest))
+}
+
+/// The receiver's side of B1.
+///
+/// It answers only for a coin it locked itself, and only for the contract it locked it for:
+/// the terms, and with them the quorum, are then the ones it checked when it locked, not ones a
+/// caller made up with keys of its own (Antigravity's review of PR 43). An unknown coin gets
+/// `invalid` and nothing is written.
+///
+/// An `earlier` answer carries this Nostracle's stored record of that lock
+/// (`FileStorage::coin_record` under `8882|slot|requester`). For a lower requester on the same
+/// slot it answers `earlier` only when that lock has a `Cert_2` in the intent's records with its
+/// own, the same test the sender makes in `decide`; otherwise it commits the slot.
+pub fn answer_intent(
+    storage: &FileStorage,
+    intent: &SignIntent,
+    sender_hex: &str,
+    own_hex: &str,
+) -> IntentAnswer {
+    let outpoint = intent.manifest.vtxo_outpoint.trim().to_lowercase();
+    match known_manifest_hash(storage, &outpoint) {
+        None => {
+            return IntentAnswer::to(intent, IntentStatus::Invalid, "an unknown coin here");
+        }
+        Some(h) if h != manifest_hash(&intent.manifest) => {
+            return IntentAnswer::to(
+                intent,
+                IntentStatus::Invalid,
+                "another contract than the one locked here",
+            );
+        }
+        Some(_) => {}
+    }
+    if let Err(e) = check_intent(intent, sender_hex, own_hex) {
+        return IntentAnswer::to(intent, IntentStatus::Invalid, format!("{e:#}"));
+    }
+    if storage.is_fenced(&outpoint, intent.slot) {
+        return IntentAnswer::to(intent, IntentStatus::Fenced, "the slot is fenced here");
+    }
+    if let Some(lock) = storage.get_exit_lock(&outpoint) {
+        let requester = intent.requester.trim().to_lowercase();
+        let holder = lock.requester_pubkey_hex.trim().to_lowercase();
+        // the key `Service::publish_exit_request` keeps its own record under
+        let key = format!(
+            "8882|{}|{}",
+            lock.target_slot_epoch, lock.requester_pubkey_hex
+        );
+        let own_record = storage.coin_record(&outpoint, &key);
+        let earlier_slot = lock.target_slot_epoch < intent.slot
+            && !storage.is_fenced(&outpoint, lock.target_slot_epoch);
+        let lower_on_slot = lock.target_slot_epoch == intent.slot
+            && holder < requester
+            && own_record.as_ref().is_some_and(|own| {
+                let mut records = intent.manifest.lock_records.clone();
+                records.push(own.clone());
+                certified(&intent.manifest, intent.slot, &holder, &records)
+            });
+        if earlier_slot || lower_on_slot {
+            let mut answer = IntentAnswer::to(
+                intent,
+                IntentStatus::Earlier,
+                format!("holds slot {} for {holder}", lock.target_slot_epoch),
+            );
+            answer.lock_records = own_record.into_iter().collect();
+            return answer;
+        }
+    }
+    // Committed for the intent's requester: this Nostracle may still join that lock (P4), and
+    // never moves to another. A slot fenced, or committed for the other requester, meanwhile is
+    // answered `fenced`: the sender must not sign it.
+    match storage.commit_slot(&outpoint, intent.slot, &intent.requester) {
+        Ok(()) => IntentAnswer::to(intent, IntentStatus::Ok, ""),
+        Err(e) => IntentAnswer::to(intent, IntentStatus::Fenced, format!("{e:#}")),
+    }
+}
+
+/// Whether `records` hold a `Cert_2` for (slot, requester) of `req`'s coin.
+fn certified(req: &DisputeRequest, slot: u64, requester: &str, records: &[String]) -> bool {
+    blind::cert_peers(req, slot, requester, "", records).len()
+        >= blind::cert_size(req.oracle_quorum_threshold)
+}
+
+/// What the sender makes of its peers' answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Sign: no peer showed a reason not to.
+    Sign,
+    /// Do not sign: a peer holds an earlier slot (or a lower requester on this slot) that its
+    /// record backs.
+    Earlier { slot: u64, requester: String },
+    /// Do not sign: a peer fenced the slot. Until C3's rounds, any fence counts: fences are still
+    /// set by one Nostracle alone (P5), so ignoring one could hand out the slot it gave up.
+    Fenced { peer: String },
+    /// Not yet: a round for the slot is running (C3).
+    Wait,
+}
+
+/// The sender's side of B1: decide on the answers it got (`(peer, answer)`, already opened and
+/// bound to `intent`). `known_records` are lock records the sender knows besides the intent's
+/// own (for a lower requester on the same slot, which counts only with a full `Cert_2`).
+pub fn decide(
+    intent: &SignIntent,
+    answers: &[(String, IntentAnswer)],
+    known_records: &[String],
+    storage: &FileStorage,
+) -> Outcome {
+    let req = &intent.manifest;
+    let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+    let mut outcome = Outcome::Sign;
+    for (peer, a) in answers {
+        match a.status {
+            IntentStatus::Ok | IntentStatus::Invalid => {}
+            IntentStatus::Fenced => return Outcome::Fenced { peer: peer.clone() },
+            IntentStatus::InRound => outcome = Outcome::Wait,
+            IntentStatus::Earlier => {
+                // the answerer's own record must back the lock it names
+                let backed = a
+                    .lock_records
+                    .iter()
+                    .find_map(|json| peer_lock_record(req, peer, json));
+                let Some((slot, holder)) = backed else {
+                    continue;
+                };
+                // on the grid, within the contract, and not fenced here (design 3.3)
+                let aligned = req.slot_interval_secs > 0 && slot % req.slot_interval_secs == 0;
+                if !aligned || slot < req.opened_at || storage.is_fenced(&outpoint, slot) {
+                    continue;
+                }
+                let earlier = slot < intent.slot;
+                let lower_on_slot =
+                    slot == intent.slot && holder < intent.requester.trim().to_lowercase() && {
+                        let mut records = a.lock_records.clone();
+                        records.extend(known_records.iter().cloned());
+                        records.extend(req.lock_records.iter().cloned());
+                        certified(req, slot, &holder, &records)
+                    };
+                if earlier || lower_on_slot {
+                    return Outcome::Earlier {
+                        slot,
+                        requester: holder,
+                    };
+                }
+            }
+        }
+    }
+    outcome
+}
+
+/// Commit the slot before an `Outcome::Sign` is used. `None`: the commit failed, so there is no
+/// outcome and nothing may be signed. The slot may meanwhile have been fenced, or committed for
+/// the other requester by a peer's intent that crossed this one.
+pub fn settle_outcome(
+    storage: &FileStorage,
+    intent: &SignIntent,
+    outcome: Outcome,
+) -> Option<Outcome> {
+    if outcome == Outcome::Sign {
+        if let Err(e) = storage.commit_slot(
+            &intent.manifest.vtxo_outpoint,
+            intent.slot,
+            &intent.requester,
+        ) {
+            log::warn!("sign-intent: not signing: {e:#}");
+            return None;
+        }
+    }
+    Some(outcome)
+}
+
+/// The state the peer calls share between the main loop and their tasks.
+#[derive(Clone, Default)]
+pub struct PeerCalls {
+    inner: Arc<Mutex<PeerCallsInner>>,
+}
+
+#[derive(Default)]
+struct PeerCallsInner {
+    /// B1 per `outpoint|slot|requester`: `None` while the peers are asked.
+    intents: HashMap<String, (u64, Option<Outcome>)>,
+    /// B0 per (outpoint, peer): its coin view and when it was fetched.
+    views: HashMap<(String, String), (u64, CoinView)>,
+    /// Peer addresses and when they were found.
+    addresses: HashMap<String, (u64, String)>,
+    /// B0 fetches running, per outpoint.
+    fetching: HashMap<String, u64>,
+}
+
+fn intent_key(outpoint: &str, slot: u64, requester: &str) -> String {
+    format!(
+        "{}|{slot}|{}",
+        outpoint.trim().to_lowercase(),
+        requester.trim().to_lowercase()
+    )
+}
+
+/// What the main loop needs to start a peer call in its own task.
+#[derive(Clone)]
+pub struct PeerCtx {
+    pub http: reqwest::Client,
+    pub nostr: Option<Client>,
+    pub secret: SecretKey,
+    pub own_hex: String,
+    pub storage: FileStorage,
+    /// `peer_api.peers`: addresses from the config, which win over the address events.
+    pub overrides: HashMap<String, String>,
+}
+
+impl PeerCalls {
+    /// B1 for the main loop: `Some(outcome)` once the peers answered (or Δ passed); `None` while
+    /// they are asked. The first call starts the task.
+    pub fn intent_outcome(&self, ctx: &PeerCtx, intent: SignIntent, now: u64) -> Option<Outcome> {
+        let key = intent_key(
+            &intent.manifest.vtxo_outpoint,
+            intent.slot,
+            &intent.requester,
+        );
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .intents
+                .retain(|_, (at, _)| now <= at.saturating_add(OUTCOME_TTL_SECS));
+            if let Some((_, outcome)) = inner.intents.get(&key) {
+                return outcome.clone();
+            }
+            inner.intents.insert(key.clone(), (now, None));
+        }
+        let calls = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let outcome = calls.run_intent(&ctx, &intent).await;
+            log::info!("sign-intent {key}: {outcome:?}");
+            let outcome = settle_outcome(&ctx.storage, &intent, outcome);
+            let intents = &mut calls.inner.lock().unwrap().intents;
+            match outcome {
+                Some(o) => intents.insert(key, (crate::oracle::now(), Some(o))),
+                // not committed: a retry asks again
+                None => intents.remove(&key),
+            };
+        });
+        None
+    }
+
+    async fn run_intent(&self, ctx: &PeerCtx, intent: &SignIntent) -> Outcome {
+        let peers = peers_of(&intent.manifest, &ctx.own_hex);
+        let env = match Envelope::sign(
+            &ctx.secret,
+            "sign-intent",
+            SIGN_INTENT_PATH,
+            intent,
+            intent.created_at,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                log::warn!("sign-intent: {e:#}");
+                return Outcome::Wait;
+            }
+        };
+        let deadline = Duration::from_secs(peer_api::DELTA_SECS);
+        let calls = peers.into_iter().map(|peer| {
+            let env = env.clone();
+            let calls = self.clone();
+            let ctx = ctx.clone();
+            async move {
+                let answer = tokio::time::timeout(deadline, async {
+                    loop {
+                        if let Some(url) = calls.address_of(&ctx, &peer).await {
+                            match post_intent(&ctx.http, &url, &env, &peer).await {
+                                Ok(a) => return a,
+                                Err(e) => log::info!("sign-intent to {peer}: {e:#}"),
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                })
+                .await
+                .ok();
+                (peer, answer)
+            }
+        });
+        let answers: Vec<(String, IntentAnswer)> = join_spawned(calls)
+            .await
+            .into_iter()
+            .filter_map(|(p, a)| a.filter(|a| a.answers(intent)).map(|a| (p, a)))
+            .collect();
+        let known: Vec<String> = self
+            .cached_view_records(&intent.manifest, &ctx.own_hex, crate::oracle::now())
+            .into_iter()
+            .map(|(_, json)| json)
+            .collect();
+        decide(intent, &answers, &known, &ctx.storage)
+    }
+
+    /// The lock records of the peers' fresh coin views for `req`'s coin (without fenced slots),
+    /// and the peers that have no fresh view.
+    fn view_records(
+        &self,
+        req: &DisputeRequest,
+        own_hex: &str,
+        now: u64,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+        let mut out = vec![];
+        let mut missing = vec![];
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .views
+            .retain(|_, (at, _)| now <= at.saturating_add(VIEW_TTL_SECS));
+        for peer in peers_of(req, own_hex) {
+            match inner.views.get(&(outpoint.clone(), peer.clone())) {
+                Some((_, view)) => {
+                    for (key, json) in &view.records {
+                        let fenced = key
+                            .split('|')
+                            .nth(1)
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .is_some_and(|s| view.fences.contains(&s));
+                        if key.starts_with("8882|") && !fenced {
+                            out.push((peer.clone(), json.clone()));
+                        }
+                    }
+                }
+                None => missing.push(peer),
+            }
+        }
+        (out, missing)
+    }
+
+    fn cached_view_records(
+        &self,
+        req: &DisputeRequest,
+        own_hex: &str,
+        now: u64,
+    ) -> Vec<(String, String)> {
+        self.view_records(req, own_hex, now).0
+    }
+
+    /// B0 for the main loop: the lock records of the peers' fresh coin views for `outpoint`
+    /// (without fenced slots). Starts a refresh in its own task when they are missing or old.
+    pub fn peer_view_records(
+        &self,
+        ctx: &PeerCtx,
+        req: &DisputeRequest,
+        now: u64,
+    ) -> Vec<(String, String)> {
+        let outpoint = req.vtxo_outpoint.trim().to_lowercase();
+        let (out, missing) = self.view_records(req, &ctx.own_hex, now);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let running = inner
+                .fetching
+                .get(&outpoint)
+                .is_some_and(|at| now <= at.saturating_add(peer_api::DELTA_SECS));
+            if missing.is_empty() || running {
+                return out;
+            }
+            inner.fetching.insert(outpoint.clone(), now);
+        }
+        let calls = self.clone();
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            // side by side: a dead peer does not hold up the other
+            let fetches = missing.into_iter().map(|peer| {
+                let calls = calls.clone();
+                let ctx = ctx.clone();
+                let outpoint = outpoint.clone();
+                async move {
+                    let Some(url) = calls.address_of(&ctx, &peer).await else {
+                        return;
+                    };
+                    match get_coin(&ctx.http, &url, &peer, &outpoint).await {
+                        Ok(view) => {
+                            calls
+                                .inner
+                                .lock()
+                                .unwrap()
+                                .views
+                                .insert((outpoint, peer), (crate::oracle::now(), view));
+                        }
+                        Err(e) => log::info!("coin view of {peer}: {e:#}"),
+                    }
+                }
+            });
+            join_spawned(fetches).await;
+            calls.inner.lock().unwrap().fetching.remove(&outpoint);
+        });
+        out
+    }
+
+    /// A peer's address: the config first, then its latest `kind: 30078` event.
+    async fn address_of(&self, ctx: &PeerCtx, peer: &str) -> Option<String> {
+        if let Some(url) = ctx.overrides.get(peer) {
+            return Some(url.clone());
+        }
+        let now = crate::oracle::now();
+        if let Some((at, url)) = self.inner.lock().unwrap().addresses.get(peer) {
+            if now <= at.saturating_add(ADDRESS_TTL_SECS) {
+                return Some(url.clone());
+            }
+        }
+        let client = ctx.nostr.as_ref()?;
+        let author = PublicKey::from_hex(peer).ok()?;
+        let filter = Filter::new()
+            .kind(Kind::Custom(peer_api::KIND_PEER_ADDRESS))
+            .author(author)
+            .custom_tag(
+                SingleLetterTag::lowercase(Alphabet::D),
+                peer_api::PEER_ADDRESS_D,
+            )
+            .limit(10);
+        let events: Vec<Event> = client
+            .fetch_events(filter, Duration::from_secs(10))
+            .await
+            .ok()?
+            .into_iter()
+            .collect();
+        let url = peer_api::peer_address(&events, peer)?;
+        self.inner
+            .lock()
+            .unwrap()
+            .addresses
+            .insert(peer.to_string(), (now, url.clone()));
+        Some(url)
+    }
+}
+
+/// The quorum Nostracles of `req` other than `own_hex`.
+pub fn peers_of(req: &DisputeRequest, own_hex: &str) -> Vec<String> {
+    let own = own_hex.trim().to_lowercase();
+    let mut peers: Vec<String> = req
+        .oracle_pubkeys_hex
+        .iter()
+        .map(|p| p.trim().to_lowercase())
+        .filter(|p| *p != own)
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
+/// Run `futs` side by side, each in its own task, and collect what they return.
+async fn join_spawned<F>(futs: impl IntoIterator<Item = F>) -> Vec<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let mut out = vec![];
+    for h in futs.into_iter().map(tokio::spawn).collect::<Vec<_>>() {
+        if let Ok(v) = h.await {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// The most a peer's answer may hold: a malicious peer must not fill this Nostracle's memory.
+pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
+
+/// `res`'s body as an envelope, read up to `MAX_RESPONSE_BYTES` only.
+async fn read_envelope(res: reqwest::Response) -> Result<Envelope> {
+    let mut res = res.error_for_status()?;
+    ensure!(
+        res.content_length().unwrap_or(0) <= MAX_RESPONSE_BYTES as u64,
+        "the answer is too large"
+    );
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        ensure!(
+            body.len() + chunk.len() <= MAX_RESPONSE_BYTES,
+            "the answer is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// `POST /v1/sign-intent` to `peer` at `url`; its answer, opened and signed by `peer`.
+pub async fn post_intent(
+    http: &reqwest::Client,
+    url: &str,
+    env: &Envelope,
+    peer: &str,
+) -> Result<IntentAnswer> {
+    let res = read_envelope(
+        http.post(format!("{}{SIGN_INTENT_PATH}", url.trim_end_matches('/')))
+            .json(env)
+            .send()
+            .await?,
+    )
+    .await?;
+    let v = peer_api::open(
+        &res,
+        "sign-intent-answer",
+        SIGN_INTENT_PATH,
+        Some(peer),
+        crate::oracle::now(),
+    )?;
+    Ok(serde_json::from_value(v)?)
+}
+
+/// `GET /v1/coins/{outpoint}` from `peer` at `url`, opened and signed by `peer`.
+pub async fn get_coin(
+    http: &reqwest::Client,
+    url: &str,
+    peer: &str,
+    outpoint: &str,
+) -> Result<CoinView> {
+    let path = peer_api::coin_path(outpoint);
+    let res = read_envelope(
+        http.get(format!("{}{path}", url.trim_end_matches('/')))
+            .send()
+            .await?,
+    )
+    .await?;
+    let v = peer_api::open(&res, "coin", &path, Some(peer), crate::oracle::now())?;
+    Ok(serde_json::from_value(v)?)
+}

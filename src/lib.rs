@@ -4,6 +4,7 @@ pub mod chain;
 pub mod config;
 pub mod dispute;
 pub mod feeds;
+pub mod intent;
 pub mod nip88;
 pub mod offchain;
 pub mod oracle;
