@@ -1655,6 +1655,15 @@ pub fn evaluate_and_sign_dispute_locked(
                 lock.requester_pubkey_hex
             );
         }
+        // Part C: promised to another slot since this lock, by a peer's intent or a round.
+        if let Some((c, _)) = storage.commitment(&req.vtxo_outpoint) {
+            ensure!(
+                c == lock.target_slot_epoch,
+                "slot {c} of {} is committed; not signing slot {}",
+                req.vtxo_outpoint,
+                lock.target_slot_epoch
+            );
+        }
         // Draft 5, P3: a payout for a slot needs the locks of enough Nostracles on it (`Cert_2`):
         // this one's plus its peers' signed `kind: 8882` records, for the same requester.
         let need = crate::blind::cert_size(req.oracle_quorum_threshold);

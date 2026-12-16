@@ -5,11 +5,14 @@
 //! `sign-intent` in its own task and is refused with "retry"; a retry once the peers answered
 //! (or Δ passed) is signed or refused on their answers. The views for B0 are fetched the same
 //! way and used once they arrive; B1 catches what B0 misses.
+//!
+//! Part C3b: while a round runs on a slot (`crate::rounds`), nothing is promised or signed for it.
 
 use crate::blind;
 use crate::dispute::DisputeRequest;
 use crate::peer_api::{self, CoinView, Envelope};
-use crate::storage::FileStorage;
+use crate::rounds::{self, Me, Outgoing, Rounds};
+use crate::storage::{FileStorage, SlotEvidence, StoredRound};
 use anyhow::{ensure, Context, Result};
 use kormir::bitcoin::secp256k1::SecretKey;
 use nostr_sdk::{Alphabet, Client, Event, Filter, JsonUtil, Kind, PublicKey, SingleLetterTag};
@@ -20,8 +23,10 @@ use std::time::Duration;
 
 /// The path of the `sign-intent` call.
 pub const SIGN_INTENT_PATH: &str = "/v1/sign-intent";
-/// How long a finished `sign-intent` outcome is reused before the peers are asked again.
+/// How long `Outcome::Sign` is reused before the peers are asked again.
 pub const OUTCOME_TTL_SECS: u64 = 600;
+/// The same for a reason not to sign: a round may take it away.
+pub const REFUSAL_TTL_SECS: u64 = 60;
 /// How long a peer's coin view counts for B0.
 pub const VIEW_TTL_SECS: u64 = 600;
 /// How long a peer's address is reused before it is looked up again.
@@ -48,10 +53,13 @@ pub enum IntentStatus {
     /// It holds an earlier slot that is not fenced, or a certified lock on the slot for a lower
     /// requester pubkey; `lock_records` carries its record of that lock.
     Earlier,
-    /// It fenced the slot.
+    /// It fenced the slot. Counts only when `rounds` proves it with the words of two Nostracles.
     Fenced,
-    /// A round for the slot is in its round 2 (C3).
+    /// A round runs on the slot; `round` carries its message in it.
     InRound,
+    /// It is committed to another slot of the coin, or to the other requester on this one;
+    /// `conflict` says to what, with the evidence.
+    Conflict,
     /// The intent did not check out.
     Invalid,
 }
@@ -70,6 +78,20 @@ pub struct IntentAnswer {
     /// For `earlier`: the answerer's signed `kind: 8882` record of the earlier lock.
     #[serde(default)]
     pub lock_records: Vec<String>,
+    #[serde(default)]
+    pub rounds: Vec<StoredRound>,
+    #[serde(default)]
+    pub round: Option<Envelope>,
+    #[serde(default)]
+    pub conflict: Option<Commitment>,
+}
+
+/// What a Nostracle is committed to, with the `Cert_2` and prices that allowed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commitment {
+    pub slot: u64,
+    pub requester: String,
+    pub evidence: SlotEvidence,
 }
 
 fn manifest_hash(req: &DisputeRequest) -> String {
@@ -87,6 +109,9 @@ impl IntentAnswer {
             status,
             reason: reason.into(),
             lock_records: vec![],
+            rounds: vec![],
+            round: None,
+            conflict: None,
         }
     }
 
@@ -180,7 +205,7 @@ pub fn check_evidence(intent: &SignIntent, sender_hex: &str) -> Result<()> {
 }
 
 /// The manifest hash of the contract this Nostracle locked `outpoint` for, if it knows the coin.
-fn known_manifest_hash(storage: &FileStorage, outpoint: &str) -> Option<String> {
+pub(crate) fn known_manifest_hash(storage: &FileStorage, outpoint: &str) -> Option<String> {
     if let Some(lock) = storage.get_exit_lock(outpoint) {
         return Some(lock.manifest_hash_hex.trim().to_lowercase());
     }
@@ -200,8 +225,11 @@ fn known_manifest_hash(storage: &FileStorage, outpoint: &str) -> Option<String> 
 /// (`FileStorage::coin_record` under `8882|slot|requester`). For a lower requester on the same
 /// slot it answers `earlier` only when that lock has a `Cert_2` in the intent's records with its
 /// own, the same test the sender makes in `decide`; otherwise it commits the slot.
+///
+/// `rounds`: the rounds running here. Nothing is promised for a slot while one runs on it.
 pub fn answer_intent(
     storage: &FileStorage,
+    rounds: &Rounds,
     intent: &SignIntent,
     sender_hex: &str,
     own_hex: &str,
@@ -223,8 +251,16 @@ pub fn answer_intent(
     if let Err(e) = check_intent(intent, sender_hex, own_hex) {
         return IntentAnswer::to(intent, IntentStatus::Invalid, format!("{e:#}"));
     }
-    if storage.is_fenced(&outpoint, intent.slot) {
-        return IntentAnswer::to(intent, IntentStatus::Fenced, "the slot is fenced here");
+    if let Some(env) = rounds.running(&outpoint, intent.slot) {
+        let mut answer = IntentAnswer::to(intent, IntentStatus::InRound, "a round runs on it");
+        answer.round = Some(env);
+        return answer;
+    }
+    let proven = rounds::proven_fences(storage, &intent.manifest, intent.slot);
+    if !proven.is_empty() {
+        let mut answer = IntentAnswer::to(intent, IntentStatus::Fenced, "a round fenced the slot");
+        answer.rounds = proven;
+        return answer;
     }
     if let Some(lock) = storage.get_exit_lock(&outpoint) {
         let requester = intent.requester.trim().to_lowercase();
@@ -237,8 +273,11 @@ pub fn answer_intent(
         let own_record = storage.coin_record(&outpoint, &key);
         let earlier_slot = lock.target_slot_epoch < intent.slot
             && !storage.is_fenced(&outpoint, lock.target_slot_epoch);
+        // a promise already made for this very intent stands
+        let promised = storage.commitment(&outpoint) == Some((intent.slot, requester.clone()));
         let lower_on_slot = lock.target_slot_epoch == intent.slot
             && holder < requester
+            && !promised
             && own_record.as_ref().is_some_and(|own| {
                 let mut records = intent.manifest.lock_records.clone();
                 records.push(own.clone());
@@ -255,11 +294,26 @@ pub fn answer_intent(
         }
     }
     // Committed for the intent's requester: this Nostracle may still join that lock (P4), and
-    // never moves to another. A slot fenced, or committed for the other requester, meanwhile is
-    // answered `fenced`: the sender must not sign it.
-    match storage.commit_slot(&outpoint, intent.slot, &intent.requester) {
+    // moves to another only by a round.
+    let evidence = SlotEvidence::of(&intent.manifest);
+    match storage.commit_slot_on(&outpoint, intent.slot, &intent.requester, &evidence) {
         Ok(()) => IntentAnswer::to(intent, IntentStatus::Ok, ""),
-        Err(e) => IntentAnswer::to(intent, IntentStatus::Fenced, format!("{e:#}")),
+        Err(e) => {
+            let other = storage
+                .commitment(&outpoint)
+                .filter(|c| *c != (intent.slot, intent.requester.trim().to_lowercase()));
+            let Some((slot, requester)) = other else {
+                // fenced here alone (it joined an earlier slot), or the write failed
+                return IntentAnswer::to(intent, IntentStatus::Fenced, format!("{e:#}"));
+            };
+            let mut answer = IntentAnswer::to(intent, IntentStatus::Conflict, format!("{e:#}"));
+            answer.conflict = Some(Commitment {
+                evidence: storage.evidence_for(&outpoint, slot),
+                slot,
+                requester,
+            });
+            answer
+        }
     }
 }
 
@@ -275,18 +329,27 @@ pub enum Outcome {
     /// Sign: no peer showed a reason not to.
     Sign,
     /// Do not sign: a peer holds an earlier slot (or a lower requester on this slot) that its
-    /// record backs.
-    Earlier { slot: u64, requester: String },
-    /// Do not sign: a peer fenced the slot. Until C3's rounds, any fence counts: fences are still
-    /// set by one Nostracle alone (P5), so ignoring one could hand out the slot it gave up.
-    Fenced { peer: String },
-    /// Not yet: a round for the slot is running (C3).
+    /// record backs. `records`: for a lower requester, the `Cert_2` of its lock.
+    Earlier {
+        slot: u64,
+        requester: String,
+        records: Vec<String>,
+    },
+    /// Do not sign: the Nostracles fenced the slot, as two of them say.
+    Fenced { round: Box<StoredRound> },
+    /// Do not sign: a peer is committed to another slot or requester. A round settles it.
+    Conflict(Box<Commitment>),
+    /// Not yet: a round runs on the slot.
     Wait,
 }
 
 /// The sender's side of B1: decide on the answers it got (`(peer, answer)`, already opened and
 /// bound to `intent`). `known_records` are lock records the sender knows besides the intent's
 /// own (for a lower requester on the same slot, which counts only with a full `Cert_2`).
+///
+/// What a round settled is no reason any more, or one malicious Nostracle could show it for ever
+/// (Antigravity's review of PR 45): a later slot once a round kept this one with its prices, and
+/// the other requester once a `requester` round picked this one.
 pub fn decide(
     intent: &SignIntent,
     answers: &[(String, IntentAnswer)],
@@ -295,12 +358,45 @@ pub fn decide(
 ) -> Outcome {
     let req = &intent.manifest;
     let outpoint = req.vtxo_outpoint.trim().to_lowercase();
-    let mut outcome = Outcome::Sign;
+    // on the grid, within the contract, and not fenced here (design 3.3)
+    let possible = |slot: u64| {
+        req.slot_interval_secs > 0
+            && slot.is_multiple_of(req.slot_interval_secs)
+            && slot >= req.opened_at
+            && !storage.is_fenced(&outpoint, slot)
+    };
+    let own = (intent.slot, intent.requester.trim().to_lowercase());
+    let kept = storage.kept_with_prices(&outpoint, own.0);
+    let picked = storage.picked_requester(&outpoint, own.0).as_ref() == Some(&own.1);
+    let settled = |slot: u64| (slot > own.0 && kept) || (slot == own.0 && picked);
+    let mut earlier_lock = None;
+    let mut conflict = None;
     for (peer, a) in answers {
         match a.status {
-            IntentStatus::Ok | IntentStatus::Invalid => {}
-            IntentStatus::Fenced => return Outcome::Fenced { peer: peer.clone() },
-            IntentStatus::InRound => outcome = Outcome::Wait,
+            // `in_round`: the caller joined the round if it is real (`PeerCalls::run_intent`)
+            IntentStatus::Ok | IntentStatus::Invalid | IntentStatus::InRound => {}
+            // without a proof, one malicious Nostracle could stop every signature
+            IntentStatus::Fenced => {
+                let proof = a
+                    .rounds
+                    .iter()
+                    .find(|r| rounds::shows_fence(req, intent.slot, r));
+                if let Some(r) = proof {
+                    return Outcome::Fenced {
+                        round: Box::new(r.clone()),
+                    };
+                }
+            }
+            IntentStatus::Conflict => {
+                if let Some(c) = a.conflict.as_ref().filter(|c| {
+                    possible(c.slot)
+                        && !settled(c.slot)
+                        && (c.slot, c.requester.trim().to_lowercase()) != own
+                        && crate::round::evidence_backs(req, c.slot, &c.requester, &c.evidence)
+                }) {
+                    conflict = Some(Outcome::Conflict(Box::new(c.clone())));
+                }
+            }
             IntentStatus::Earlier => {
                 // the answerer's own record must back the lock it names
                 let backed = a
@@ -310,29 +406,27 @@ pub fn decide(
                 let Some((slot, holder)) = backed else {
                     continue;
                 };
-                // on the grid, within the contract, and not fenced here (design 3.3)
-                let aligned = req.slot_interval_secs > 0 && slot % req.slot_interval_secs == 0;
-                if !aligned || slot < req.opened_at || storage.is_fenced(&outpoint, slot) {
+                if !possible(slot) || settled(slot) {
                     continue;
                 }
                 let earlier = slot < intent.slot;
-                let lower_on_slot =
-                    slot == intent.slot && holder < intent.requester.trim().to_lowercase() && {
-                        let mut records = a.lock_records.clone();
-                        records.extend(known_records.iter().cloned());
-                        records.extend(req.lock_records.iter().cloned());
-                        certified(req, slot, &holder, &records)
-                    };
+                let mut records = a.lock_records.clone();
+                records.extend(known_records.iter().cloned());
+                records.extend(req.lock_records.iter().cloned());
+                let lower_on_slot = slot == intent.slot
+                    && holder < own.1
+                    && certified(req, slot, &holder, &records);
                 if earlier || lower_on_slot {
-                    return Outcome::Earlier {
+                    earlier_lock = Some(Outcome::Earlier {
                         slot,
                         requester: holder,
-                    };
+                        records: if earlier { vec![] } else { records },
+                    });
                 }
             }
         }
     }
-    outcome
+    earlier_lock.or(conflict).unwrap_or(Outcome::Sign)
 }
 
 /// Commit the slot before an `Outcome::Sign` is used. `None`: the commit failed, so there is no
@@ -344,10 +438,11 @@ pub fn settle_outcome(
     outcome: Outcome,
 ) -> Option<Outcome> {
     if outcome == Outcome::Sign {
-        if let Err(e) = storage.commit_slot(
+        if let Err(e) = storage.commit_slot_on(
             &intent.manifest.vtxo_outpoint,
             intent.slot,
             &intent.requester,
+            &SlotEvidence::of(&intent.manifest),
         ) {
             log::warn!("sign-intent: not signing: {e:#}");
             return None;
@@ -392,6 +487,19 @@ pub struct PeerCtx {
     pub storage: FileStorage,
     /// `peer_api.peers`: addresses from the config, which win over the address events.
     pub overrides: HashMap<String, String>,
+    pub rounds: Rounds,
+    /// To check a coin that a peer's round names and this Nostracle does not know.
+    pub chain: Arc<crate::chain::Chain>,
+}
+
+impl PeerCtx {
+    pub fn me(&self) -> Me {
+        Me {
+            secret: self.secret,
+            own_hex: self.own_hex.clone(),
+            storage: self.storage.clone(),
+        }
+    }
 }
 
 impl PeerCalls {
@@ -405,9 +513,13 @@ impl PeerCalls {
         );
         {
             let mut inner = self.inner.lock().unwrap();
-            inner
-                .intents
-                .retain(|_, (at, _)| now <= at.saturating_add(OUTCOME_TTL_SECS));
+            inner.intents.retain(|_, (at, o)| {
+                let ttl = match o {
+                    None | Some(Outcome::Sign) => OUTCOME_TTL_SECS,
+                    Some(_) => REFUSAL_TTL_SECS,
+                };
+                now <= at.saturating_add(ttl)
+            });
             if let Some((_, outcome)) = inner.intents.get(&key) {
                 return outcome.clone();
             }
@@ -418,11 +530,21 @@ impl PeerCalls {
         tokio::spawn(async move {
             let outcome = calls.run_intent(&ctx, &intent).await;
             log::info!("sign-intent {key}: {outcome:?}");
-            let outcome = settle_outcome(&ctx.storage, &intent, outcome);
+            // A round that started meanwhile counts on this Nostracle not having promised the
+            // slot: no outcome, whatever the peers said. No `await` between here and the commit.
+            let in_round = ctx
+                .rounds
+                .running(&intent.manifest.vtxo_outpoint, intent.slot)
+                .is_some();
+            let outcome = match outcome {
+                Outcome::Wait => None,
+                _ if in_round => None,
+                o => settle_outcome(&ctx.storage, &intent, o),
+            };
             let intents = &mut calls.inner.lock().unwrap().intents;
             match outcome {
                 Some(o) => intents.insert(key, (crate::oracle::now(), Some(o))),
-                // not committed: a retry asks again
+                // not committed, or in a round: a retry asks again
                 None => intents.remove(&key),
             };
         });
@@ -463,6 +585,16 @@ impl PeerCalls {
                 })
                 .await
                 .ok();
+                // A peer in a round shows its message, so this Nostracle joins too, without
+                // waiting for the other peer. A round that it can no longer join is none an
+                // honest Nostracle runs (`Round::join`), as long as this one was up when the round
+                // started. After a restart that no longer holds: C3c (catching up).
+                if let Some(env) = answer.as_ref().and_then(|a| a.round.as_ref()) {
+                    match ctx.rounds.receive(&ctx.me(), env, crate::oracle::now()) {
+                        Ok(out) => calls.send_rounds(&ctx, out),
+                        Err(e) => log::info!("round of a sign-intent answer: {e:#}"),
+                    }
+                }
                 (peer, answer)
             }
         });
@@ -471,12 +603,62 @@ impl PeerCalls {
             .into_iter()
             .filter_map(|(p, a)| a.filter(|a| a.answers(intent)).map(|a| (p, a)))
             .collect();
+        if ctx
+            .rounds
+            .running(&intent.manifest.vtxo_outpoint, intent.slot)
+            .is_some()
+        {
+            return Outcome::Wait;
+        }
         let known: Vec<String> = self
             .cached_view_records(&intent.manifest, &ctx.own_hex, crate::oracle::now())
             .into_iter()
             .map(|(_, json)| json)
             .collect();
-        decide(intent, &answers, &known, &ctx.storage)
+        let outcome = decide(intent, &answers, &known, &ctx.storage);
+        if let Outcome::Fenced { round } = &outcome {
+            if let Err(e) = rounds::adopt_fence(&ctx.me(), &intent.manifest, round) {
+                log::warn!("take over the fence of slot {}: {e:#}", intent.slot);
+            }
+        }
+        outcome
+    }
+
+    /// Send round messages to their peers, each in a task of its own, again until Δ passed.
+    pub fn send_rounds(&self, ctx: &PeerCtx, out: Vec<Outgoing>) {
+        for o in out {
+            for peer in o.peers {
+                let (calls, ctx, env) = (self.clone(), ctx.clone(), o.env.clone());
+                tokio::spawn(async move {
+                    let delta = Duration::from_secs(peer_api::DELTA_SECS);
+                    let sent = tokio::time::timeout(delta, async {
+                        loop {
+                            if let Some(url) = calls.address_of(&ctx, &peer).await {
+                                match post_round(&ctx.http, &url, &env).await {
+                                    Ok(()) => return,
+                                    Err(e) => log::info!("{} to {peer}: {e:#}", env.kind),
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                    });
+                    if sent.await.is_err() {
+                        log::warn!("{} did not reach {peer} in time", env.kind);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Move the rounds on, until the process ends.
+    pub async fn run_rounds(&self, ctx: &PeerCtx) {
+        let mut timer = tokio::time::interval(Duration::from_secs(crate::round::TICK_SECS / 2));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            timer.tick().await;
+            let out = ctx.rounds.tick(&ctx.me(), crate::oracle::now());
+            self.send_rounds(ctx, out);
+        }
     }
 
     /// The lock records of the peers' fresh coin views for `req`'s coin (without fenced slots),
@@ -505,6 +687,18 @@ impl PeerCalls {
                             .is_some_and(|s| view.fences.contains(&s));
                         if key.starts_with("8882|") && !fenced {
                             out.push((peer.clone(), json.clone()));
+                        }
+                    }
+                    // a `Cert_2` it keeps may hold a record that its author shows nobody else
+                    for (_, e) in view
+                        .evidence
+                        .iter()
+                        .filter(|(s, _)| !view.fences.contains(s))
+                    {
+                        for json in &e.lock_records {
+                            if let Ok(ev) = Event::from_json(json) {
+                                out.push((ev.pubkey.to_hex(), json.clone()));
+                            }
                         }
                     }
                 }
@@ -684,6 +878,23 @@ pub async fn post_intent(
         crate::oracle::now(),
     )?;
     Ok(serde_json::from_value(v)?)
+}
+
+/// `POST /v1/round` to the peer at `url`. `Ok` once it has the message, also when it has no use
+/// for it: sending it again would not change that.
+pub async fn post_round(http: &reqwest::Client, url: &str, env: &Envelope) -> Result<()> {
+    let path = crate::round::ROUND_PATH;
+    let res = http
+        .post(format!("{}{path}", url.trim_end_matches('/')))
+        .json(env)
+        .send()
+        .await?;
+    if res.status() == reqwest::StatusCode::BAD_REQUEST {
+        log::info!("{}: refused", env.kind);
+        return Ok(());
+    }
+    res.error_for_status()?;
+    Ok(())
 }
 
 /// `GET /v1/coins/{outpoint}` from `peer` at `url`, opened and signed by `peer`.

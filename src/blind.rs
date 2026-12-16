@@ -332,6 +332,9 @@ pub struct SlotState {
     /// The slot is committed (part C: a peer's `sign-intent`, or a round that decided to keep
     /// it): it never gives way either.
     pub committed: bool,
+    /// Part C: the slot gives way only through a round; whether one fenced it. `None`: part C is
+    /// off, and this Nostracle judges `prices` and `locks` itself.
+    pub by_round: Option<bool>,
 }
 
 impl SlotState {
@@ -388,6 +391,13 @@ pub fn may_move_slot(
     signed: bool,
     now: u64,
 ) -> bool {
+    if let Some(fenced) = slot_state.by_round {
+        // the Nostracles decided it together; a single peer's later word changes nothing
+        let same = requester.trim().eq_ignore_ascii_case(holder.trim());
+        return fenced
+            && !signed
+            && (!same || now >= slot.saturating_add(REQUESTER_REPLACE_AFTER_SECS));
+    }
     if signed || slot_state.signed || slot_state.committed || slot_interval_secs == 0 {
         return false;
     }
@@ -615,7 +625,8 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             req.target_slot_epoch
         );
         replacing_abandoned = true;
-        if existing.target_slot_epoch != req.target_slot_epoch {
+        // part C: only a round fences
+        if existing.target_slot_epoch != req.target_slot_epoch && existing_slot.by_round.is_none() {
             fence.push(existing.target_slot_epoch);
         }
     }
@@ -680,6 +691,7 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     fence.extend(
         peer_slots
             .iter()
+            .filter(|p| p.state.by_round.is_none())
             .map(|p| p.slot)
             .filter(|s| *s < req.target_slot_epoch),
     );
@@ -1768,18 +1780,21 @@ pub(crate) mod tests {
             locks: Some(1),
             signed: false,
             committed: false,
+            by_round: None,
         };
         let full_quorum = SlotState {
             prices: Some(2),
             locks: Some(2),
             signed: false,
             committed: false,
+            by_round: None,
         };
         let unknown = SlotState {
             prices: Some(2),
             locks: None,
             signed: false,
             committed: false,
+            by_round: None,
         };
         assert!(relock_state(0x44, fence + 9_000, &storage6, full_quorum).is_err());
         assert!(relock_state(0x44, fence + 9_000, &storage6, unknown).is_err());
@@ -1807,6 +1822,7 @@ pub(crate) mod tests {
             locks: Some(1),
             signed: false,
             committed: false,
+            by_round: None,
         };
         assert!(relock_state(
             0x33,
@@ -2321,6 +2337,7 @@ pub(crate) mod tests {
                         locks,
                         signed: false,
                         committed: false,
+                        by_round: None,
                     },
                 }],
             )
@@ -2904,6 +2921,7 @@ pub(crate) mod tests {
             locks: Some(1),
             signed: false,
             committed: false,
+            by_round: None,
         };
         let moved = evaluate_and_lock_exit_request_with_peer_state(
             &sk(0x21),
@@ -3100,7 +3118,7 @@ pub(crate) mod tests {
         // A coin the receiver never locked: `invalid`, and nothing is written. So a caller with
         // keys of its own cannot make up a quorum (the review of PR 43).
         let unknown = FileStorage::open(dir.path().join("unknown.json")).unwrap();
-        let u = answer_intent(&unknown, &intent, &n1, &n2);
+        let u = answer_intent(&unknown, &Default::default(), &intent, &n1, &n2);
         assert_eq!(u.status, IntentStatus::Invalid, "{}", u.reason);
         assert!(!unknown.is_committed(&exit_req.vtxo_outpoint, slot));
         assert!(unknown.coin_records(&exit_req.vtxo_outpoint).is_none());
@@ -3116,11 +3134,11 @@ pub(crate) mod tests {
         forged.manifest.lock_records = manifest.lock_records.clone();
         forged.manifest.slot_attestations = manifest.slot_attestations.clone();
         assert_eq!(
-            answer_intent(&fresh, &forged, &n1, &n2).reason,
+            answer_intent(&fresh, &Default::default(), &forged, &n1, &n2).reason,
             "another contract than the one locked here"
         );
         assert!(!fresh.is_committed(&exit_req.vtxo_outpoint, slot));
-        let ok = answer_intent(&fresh, &intent, &n1, &n2);
+        let ok = answer_intent(&fresh, &Default::default(), &intent, &n1, &n2);
         assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
         assert!(ok.answers(&intent));
         assert!(fresh.is_committed(&exit_req.vtxo_outpoint, slot));
@@ -3129,7 +3147,7 @@ pub(crate) mod tests {
         later.created_at += 1;
         assert!(!ok.answers(&later));
         assert_eq!(
-            answer_intent(&fresh, &no_cert, &n1, &n2).status,
+            answer_intent(&fresh, &Default::default(), &no_cert, &n1, &n2).status,
             IntentStatus::Invalid
         );
 
@@ -3144,7 +3162,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         fenced.fence_slot(&exit_req.vtxo_outpoint, slot).unwrap();
-        let f = answer_intent(&fenced, &intent, &n1, &n2);
+        let f = answer_intent(&fenced, &Default::default(), &intent, &n1, &n2);
         assert_eq!(f.status, IntentStatus::Fenced);
         assert!(!fenced.is_committed(&exit_req.vtxo_outpoint, slot));
 
@@ -3164,7 +3182,7 @@ pub(crate) mod tests {
                 &record,
             )
             .unwrap();
-        let e = answer_intent(&holder, &intent, &n1, &n2);
+        let e = answer_intent(&holder, &Default::default(), &intent, &n1, &n2);
         assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
         assert_eq!(e.lock_records, vec![record.clone()]);
         assert!(!holder.is_committed(&exit_req.vtxo_outpoint, slot));
@@ -3179,7 +3197,8 @@ pub(crate) mod tests {
             decide(&intent, &[(n2.clone(), e.clone())], &[], &sender),
             Outcome::Earlier {
                 slot: earlier_slot,
-                requester: xhex(0x33)
+                requester: xhex(0x33),
+                records: vec![]
             }
         );
         // an `earlier` that its own record does not back is ignored
@@ -3207,11 +3226,35 @@ pub(crate) mod tests {
             decide(&intent, &[(n2.clone(), before)], &[], &sender),
             Outcome::Sign
         );
-        // until C3, any fence stops the signature
+        // a fence without the words of two Nostracles does not stop the signature
+        let other = xhex(0x23);
         assert_eq!(
-            decide(&intent, &[(n2.clone(), ok), (xhex(0x23), f)], &[], &sender),
-            Outcome::Fenced { peer: xhex(0x23) }
+            decide(
+                &intent,
+                &[(n2.clone(), ok.clone()), (other.clone(), f.clone())],
+                &[],
+                &sender
+            ),
+            Outcome::Sign
         );
+        // one that a round decided, with both words, does
+        let key = crate::rounds::key_of(&intent.manifest, slot, crate::round::Reason::SubQuorum);
+        let fence = crate::round::RoundOutcome::Fence;
+        let word = |n: u8| crate::round::sign_outcome(&sk(n), &key, &fence, slot + 1_000).unwrap();
+        let mut proven = f;
+        for (words, stops) in [
+            (vec![word(0x23)], false),
+            (vec![word(0x23), word(0x22)], true),
+        ] {
+            proven.rounds = vec![crate::storage::StoredRound {
+                key: key.clone(),
+                outcome: fence.clone(),
+                proof: words,
+            }];
+            let answers = [(n2.clone(), ok.clone()), (other.clone(), proven.clone())];
+            let o = decide(&intent, &answers, &[], &sender);
+            assert_eq!(matches!(o, Outcome::Fenced { .. }), stops, "{o:?}");
+        }
 
         // Over HTTP: a signed `sign-intent` gets a signed answer bound to it.
         let served = FileStorage::open(dir.path().join("served.json")).unwrap();
@@ -3307,7 +3350,7 @@ pub(crate) mod tests {
 
         // Alone, its lock gives way: it commits the slot for the higher requester's payout.
         let alone = holder();
-        let ok = answer_intent(&alone, &intent, &n1, &n2);
+        let ok = answer_intent(&alone, &Default::default(), &intent, &n1, &n2);
         assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
         // committed for the higher requester: N2 may join that lock, never another
         assert_eq!(
@@ -3318,11 +3361,25 @@ pub(crate) mod tests {
         for_lo.requester = lo_key.clone();
         for_lo.manifest.lock_records =
             vec![test_lock_record(&lo, 0x21), test_lock_record(&lo, 0x23)];
-        // a later intent for the other requester on that slot is stopped
-        assert_eq!(
-            answer_intent(&alone, &for_lo, &n1, &n2).status,
-            IntentStatus::Fenced
+        // a later intent for the other requester on that slot is stopped, with the evidence
+        let c = answer_intent(&alone, &Default::default(), &for_lo, &n1, &n2);
+        assert_eq!(c.status, IntentStatus::Conflict);
+        let sender = FileStorage::open(dir.path().join("asks-lo.json")).unwrap();
+        let o = decide(&for_lo, &[(n2.clone(), c.clone())], &[], &sender);
+        assert!(
+            matches!(&o, Outcome::Conflict(k) if k.slot == slot && k.requester == hi_key),
+            "{o:?}"
         );
+        // a claimed commitment without its `Cert_2` is ignored
+        let mut bare = c;
+        bare.conflict
+            .as_mut()
+            .unwrap()
+            .evidence
+            .lock_records
+            .clear();
+        let o = decide(&for_lo, &[(n2.clone(), bare)], &[], &sender);
+        assert_eq!(o, Outcome::Sign);
 
         // With N3's record for (slot, lo) as well, it has a `Cert_2`: `earlier`, and the sender
         // reaches the same verdict from the answer and the records it knows.
@@ -3332,28 +3389,31 @@ pub(crate) mod tests {
             .lock_records
             .push(test_lock_record(&lo, 0x23));
         let st = holder();
-        let e = answer_intent(&st, &with_n3, &n1, &n2);
+        let e = answer_intent(&st, &Default::default(), &with_n3, &n1, &n2);
         assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
         assert!(!st.is_committed(&lo.vtxo_outpoint, slot));
         let sender = FileStorage::open(dir.path().join("sender.json")).unwrap();
-        let lower = Outcome::Earlier {
-            slot,
-            requester: lo_key.clone(),
+        // and it carries the `Cert_2`, to start a round with
+        let lower = |o: Outcome| match o {
+            Outcome::Earlier {
+                slot: s,
+                requester,
+                records,
+            } => {
+                assert_eq!((s, &requester), (slot, &lo_key));
+                let n = cert_peers(&with_n3.manifest, slot, &lo_key, "", &records).len();
+                assert_eq!(n, 2);
+            }
+            o => panic!("{o:?}"),
         };
-        assert_eq!(
-            decide(&with_n3, &[(n2.clone(), e.clone())], &[], &sender),
-            lower
-        );
+        lower(decide(&with_n3, &[(n2.clone(), e.clone())], &[], &sender));
         // the record may also come from a peer's coin view (B0) rather than the intent
-        assert_eq!(
-            decide(
-                &intent,
-                &[(n2.clone(), e.clone())],
-                &[test_lock_record(&lo, 0x23)],
-                &sender
-            ),
-            lower
-        );
+        lower(decide(
+            &intent,
+            &[(n2.clone(), e.clone())],
+            &[test_lock_record(&lo, 0x23)],
+            &sender,
+        ));
         // without N3's record, the answerer's alone is no `Cert_2`
         assert_eq!(decide(&intent, &[(n2, e)], &[], &sender), Outcome::Sign);
     }
@@ -3407,8 +3467,8 @@ pub(crate) mod tests {
         let (st1, i1) = side(&lo, 0x21);
         let (st2, i2) = side(&hi, 0x22);
         let (n1, n2) = (xhex(0x21), xhex(0x22));
-        let from_n2 = answer_intent(&st2, &i1, &n1, &n2);
-        let from_n1 = answer_intent(&st1, &i2, &n2, &n1);
+        let from_n2 = answer_intent(&st2, &Default::default(), &i1, &n1, &n2);
+        let from_n1 = answer_intent(&st1, &Default::default(), &i2, &n2, &n1);
         assert_eq!(from_n2.status, IntentStatus::Ok, "{}", from_n2.reason);
         assert_eq!(from_n1.status, IntentStatus::Ok, "{}", from_n1.reason);
         let d1 = decide(&i1, &[(n2, from_n2)], &[], &st1);
@@ -3424,8 +3484,8 @@ pub(crate) mod tests {
             Some(Outcome::Sign)
         );
         assert_eq!(
-            answer_intent(&st1, &i2, &xhex(0x22), &xhex(0x21)).status,
-            IntentStatus::Fenced
+            answer_intent(&st1, &Default::default(), &i2, &xhex(0x22), &xhex(0x21)).status,
+            IntentStatus::Conflict
         );
     }
 

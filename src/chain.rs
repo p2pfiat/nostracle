@@ -554,6 +554,14 @@ impl Chain {
         bail!("cannot check the coin onchain: {last}")
     }
 
+    /// Whether the coin of these terms exists, on Arkade or onchain, unspent and as they say.
+    pub async fn check_coin(&self, req: &DisputeRequest) -> Result<()> {
+        match self.check_ark_expiry(req).await {
+            Ok(_) if !self.ark_urls.is_empty() => Ok(()),
+            _ => self.check_l1_coin_exists(req).await,
+        }
+    }
+
     async fn get(&self, url: String) -> Result<reqwest::Response> {
         let mut attempt = 0;
         loop {
