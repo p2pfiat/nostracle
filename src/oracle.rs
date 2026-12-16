@@ -1215,7 +1215,21 @@ impl Service {
         let Some(lock) = storage.get_exit_lock(&req.vtxo_outpoint) else {
             return Ok(()); // refused later: no Phase-1 lock
         };
+        if lock.manifest_hash_hex != hex::encode(dispute::compute_manifest_hash_v6_fields(req)) {
+            return Ok(()); // refused later: another contract than the lock's
+        }
         let mut manifest = req.clone();
+        // The price signing would use: a frozen set wins over the request's attestations
+        // (`blind::slot_price`), so the peers are shown that one.
+        let frozen_key = blind::frozen_slot_key(
+            &req.currency,
+            lock.target_slot_epoch,
+            &req.oracle_pubkeys_hex,
+            req.oracle_quorum_threshold,
+        );
+        if let Some(frozen) = storage.get_frozen_slot(&frozen_key) {
+            manifest.slot_attestations = frozen;
+        }
         if let Some(own) = self.own_lock_record(&req.vtxo_outpoint) {
             if !manifest.lock_records.contains(&own) {
                 manifest.lock_records.push(own);
@@ -1227,9 +1241,14 @@ impl Service {
             requester: lock.requester_pubkey_hex.trim().to_lowercase(),
             created_at: now(),
         };
-        if crate::intent::check_evidence(&intent, &ctx.own_hex).is_err() {
-            return Ok(()); // not signable yet: signing refuses it with its own reason
-        }
+        // Fail closed: what this Nostracle cannot show its peers, it does not sign
+        // (Antigravity's review of PR 43).
+        crate::intent::check_evidence(&intent, &ctx.own_hex).map_err(|e| {
+            anyhow!(
+                "cannot show the other Nostracles the evidence for slot {}: {e:#}; retry later",
+                lock.target_slot_epoch
+            )
+        })?;
         use crate::intent::Outcome;
         match self.peer_calls.intent_outcome(ctx, intent, now()) {
             Some(Outcome::Sign) => Ok(()),
@@ -1321,20 +1340,17 @@ impl Service {
                     if locks.iter().any(|p| p.record_json == json) {
                         continue;
                     }
-                    let Ok(ev) = Event::from_json(&json) else {
-                        continue;
-                    };
-                    if ev.pubkey.to_hex() != peer || ev.verify().is_err() {
-                        continue;
-                    }
                     if let Some((slot, requester)) =
-                        blind::lock_record_of(&view, &peer, &ev.content)
+                        crate::intent::peer_lock_record(&view, &peer, &json)
                     {
+                        let locked_at = Event::from_json(&json)
+                            .map(|ev| blind::record_locked_at(&ev.content))
+                            .unwrap_or(0);
                         locks.push(PeerLock {
                             oracle: peer,
                             slot,
                             requester,
-                            locked_at: blind::record_locked_at(&ev.content),
+                            locked_at,
                             record_json: json,
                         });
                     }

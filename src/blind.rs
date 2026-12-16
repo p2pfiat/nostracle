@@ -2982,7 +2982,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sign_intent_answers_and_the_senders_decision() {
         use crate::intent::{
-            answer_intent, check_intent, decide, IntentStatus, Outcome, SignIntent,
+            answer_intent, check_intent, decide, IntentAnswer, IntentStatus, Outcome, SignIntent,
         };
         let dir = tempfile::tempdir().unwrap();
         let opened = 1_795_000_200u64;
@@ -3023,8 +3023,29 @@ mod tests {
         stranger.requester = xhex(0x55);
         assert!(check_intent(&stranger, &n1, &n2).is_err());
 
-        // `ok`: the receiver commits the slot and never fences it.
+        // A coin the receiver never locked: `invalid`, and nothing is written. So a caller with
+        // keys of its own cannot make up a quorum (the review of PR 43).
+        let unknown = FileStorage::open(dir.path().join("unknown.json")).unwrap();
+        let u = answer_intent(&unknown, &intent, &n1, &n2);
+        assert_eq!(u.status, IntentStatus::Invalid, "{}", u.reason);
+        assert!(!unknown.is_committed(&exit_req.vtxo_outpoint, slot));
+        assert!(unknown.coin_records(&exit_req.vtxo_outpoint).is_none());
+
+        // `ok`: the receiver, which locked the slot too, commits it and never fences it.
         let fresh = FileStorage::open(dir.path().join("fresh.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &exit_req, slot - 60, None, &fresh).unwrap();
+        // the same coin under other terms (another quorum) is refused
+        let (other_terms, _) =
+            make_v6_exit_request("short", "EUR", 0x33, opened, ends_at + 600, slot);
+        let mut forged = intent.clone();
+        forged.manifest = manifest_view(&other_terms);
+        forged.manifest.lock_records = manifest.lock_records.clone();
+        forged.manifest.slot_attestations = manifest.slot_attestations.clone();
+        assert_eq!(
+            answer_intent(&fresh, &forged, &n1, &n2).reason,
+            "another contract than the one locked here"
+        );
+        assert!(!fresh.is_committed(&exit_req.vtxo_outpoint, slot));
         let ok = answer_intent(&fresh, &intent, &n1, &n2);
         assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
         assert!(ok.answers(&intent));
@@ -3040,6 +3061,14 @@ mod tests {
 
         // `fenced`
         let fenced = FileStorage::open(dir.path().join("fenced.json")).unwrap();
+        fenced
+            .keep_coin_record(
+                &exit_req.vtxo_outpoint,
+                &manifest_view(&exit_req),
+                &format!("8882|{}|{}", slot - 600, xhex(0x33)),
+                &test_lock_record(&exit_req, 0x22),
+            )
+            .unwrap();
         fenced.fence_slot(&exit_req.vtxo_outpoint, slot).unwrap();
         let f = answer_intent(&fenced, &intent, &n1, &n2);
         assert_eq!(f.status, IntentStatus::Fenced);
@@ -3095,6 +3124,15 @@ mod tests {
             decide(&intent, &[(n2.clone(), e)], &[], &sender_fenced),
             Outcome::Sign
         );
+        // nor one for a slot before the contract opened
+        let (before_req, _) =
+            make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, opened - 600);
+        let mut before = IntentAnswer::to_test(&intent, IntentStatus::Earlier);
+        before.lock_records = vec![test_lock_record(&before_req, 0x22)];
+        assert_eq!(
+            decide(&intent, &[(n2.clone(), before)], &[], &sender),
+            Outcome::Sign
+        );
         // until C3, any fence stops the signature
         assert_eq!(
             decide(&intent, &[(n2.clone(), ok), (xhex(0x23), f)], &[], &sender),
@@ -3103,6 +3141,7 @@ mod tests {
 
         // Over HTTP: a signed `sign-intent` gets a signed answer bound to it.
         let served = FileStorage::open(dir.path().join("served.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &exit_req, slot - 60, None, &served).unwrap();
         let state = crate::peer_api::ApiState::new(served.clone(), sk(0x22));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -3143,5 +3182,97 @@ mod tests {
         assert!(crate::intent::post_intent(&http, &url, &bad, &n2)
             .await
             .is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lower_requester_on_the_same_slot_counts_with_a_cert2_only() {
+        use crate::intent::{answer_intent, decide, IntentStatus, Outcome, SignIntent};
+        let dir = tempfile::tempdir().unwrap();
+        let opened = 1_795_000_200u64;
+        // after the term both parties may ask for the exit
+        let ends_at = opened + 42_600;
+        let slot = opened + 43_200;
+        let (a, _) = make_v6_exit_request("short", "EUR", 0x33, opened, ends_at, slot);
+        let (b, _) = make_v6_exit_request("short", "EUR", 0x44, opened, ends_at, slot);
+        let (lo, hi) = if xhex(0x33) < xhex(0x44) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let lo_key = lo.requester_pubkey_hex.trim().to_lowercase();
+        let hi_key = hi.requester_pubkey_hex.trim().to_lowercase();
+        let mut manifest = manifest_view(&hi);
+        manifest.lock_records = vec![test_lock_record(&hi, 0x21), test_lock_record(&hi, 0x23)];
+        manifest.slot_attestations = vec![
+            make_slot_proof(0x21, Fiat::Eur, slot, 60_000).await,
+            make_slot_proof(0x22, Fiat::Eur, slot, 60_100).await,
+            make_slot_proof(0x23, Fiat::Eur, slot, 59_900).await,
+        ];
+        let intent = SignIntent {
+            manifest,
+            slot,
+            requester: hi_key.clone(),
+            created_at: slot + 120,
+        };
+        let (n1, n2) = (xhex(0x21), xhex(0x22));
+
+        // N2 holds (slot, lo), with its own record.
+        let holder = || {
+            let path = dir.path().join(format!("{}.json", rand_name()));
+            let st = FileStorage::open(path).unwrap();
+            evaluate_and_lock_exit_request(&sk(0x22), &lo, slot - 60, None, &st).unwrap();
+            st.keep_coin_record(
+                &lo.vtxo_outpoint,
+                &manifest_view(&lo),
+                &format!("8882|{slot}|{lo_key}"),
+                &test_lock_record(&lo, 0x22),
+            )
+            .unwrap();
+            st
+        };
+
+        // Alone, its lock gives way: it commits the slot for the higher requester's payout.
+        let alone = holder();
+        let ok = answer_intent(&alone, &intent, &n1, &n2);
+        assert_eq!(ok.status, IntentStatus::Ok, "{}", ok.reason);
+
+        // With N3's record for (slot, lo) as well, it has a `Cert_2`: `earlier`, and the sender
+        // reaches the same verdict from the answer and the records it knows.
+        let mut with_n3 = intent.clone();
+        with_n3
+            .manifest
+            .lock_records
+            .push(test_lock_record(&lo, 0x23));
+        let st = holder();
+        let e = answer_intent(&st, &with_n3, &n1, &n2);
+        assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
+        assert!(!st.is_committed(&lo.vtxo_outpoint, slot));
+        let sender = FileStorage::open(dir.path().join("sender.json")).unwrap();
+        let lower = Outcome::Earlier {
+            slot,
+            requester: lo_key.clone(),
+        };
+        assert_eq!(
+            decide(&with_n3, &[(n2.clone(), e.clone())], &[], &sender),
+            lower
+        );
+        // the record may also come from a peer's coin view (B0) rather than the intent
+        assert_eq!(
+            decide(
+                &intent,
+                &[(n2.clone(), e.clone())],
+                &[test_lock_record(&lo, 0x23)],
+                &sender
+            ),
+            lower
+        );
+        // without N3's record, the answerer's alone is no `Cert_2`
+        assert_eq!(decide(&intent, &[(n2, e)], &[], &sender), Outcome::Sign);
+    }
+
+    fn rand_name() -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static N: AtomicU64 = AtomicU64::new(0);
+        format!("s{}", N.fetch_add(1, Ordering::Relaxed))
     }
 }
