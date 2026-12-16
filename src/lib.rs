@@ -12,6 +12,7 @@ pub mod peer_api;
 pub mod price;
 pub mod relays;
 pub mod round;
+pub mod rounds;
 pub mod social;
 pub mod storage;
 pub mod zaps;

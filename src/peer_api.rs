@@ -8,8 +8,9 @@
 
 use crate::blind::ExitRequestLock;
 use crate::dispute::DisputeRequest;
+use crate::intent::{PeerCalls, PeerCtx};
 use crate::price::Fiat;
-use crate::storage::FileStorage;
+use crate::storage::{FileStorage, SlotEvidence, StoredRound};
 use anyhow::{anyhow, ensure, Context, Result};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, State};
@@ -216,6 +217,12 @@ pub struct CoinView {
     pub records: BTreeMap<String, String>,
     /// The price sets it froze for the slot of its exit lock (P1).
     pub frozen: BTreeMap<String, Vec<crate::blind::SlotAttestationProof>>,
+    /// The rounds it decided, with their proof.
+    #[serde(default)]
+    pub rounds: Vec<StoredRound>,
+    /// Per slot, the `Cert_2` and prices behind a commitment, so anyone can finish the slot (P4).
+    #[serde(default)]
+    pub evidence: BTreeMap<u64, SlotEvidence>,
 }
 
 /// `GET /v1/slots/:currency/:slot`: its own announcement and attestation for the slot, and the
@@ -237,6 +244,8 @@ pub struct ApiState {
     secret: SecretKey,
     pubkey_hex: String,
     busy: Arc<Semaphore>,
+    /// The rounds, and what it takes to answer in them. `None` without `peer_api.tor_socks`.
+    peers: Option<(PeerCtx, PeerCalls)>,
 }
 
 impl ApiState {
@@ -252,7 +261,13 @@ impl ApiState {
             secret,
             pubkey_hex,
             busy: Arc::new(Semaphore::new(MAX_CONCURRENT)),
+            peers: None,
         }
+    }
+
+    pub fn with_peers(mut self, ctx: PeerCtx, calls: PeerCalls) -> Self {
+        self.peers = Some((ctx, calls));
+        self
     }
 
     fn signed(&self, kind: &str, path: &str, payload: &impl Serialize) -> ApiResult {
@@ -277,16 +292,23 @@ fn fiat_of(code: &str) -> Option<Fiat> {
 
 /// Largest request body: a `sign-intent` carries a manifest, a `Cert_2` and attestations.
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
+/// The same for a round message: a forward wraps a state message (`round::MAX_STATE_BYTES`), and
+/// JSON inside JSON grows.
+pub const MAX_ROUND_BODY_BYTES: usize = 1 << 20;
 /// Time a request gets, body included, against slow senders.
 pub const REQUEST_SECS: u64 = 20;
 
-/// The routes: the `GET` views (C1) and `POST /v1/sign-intent` (C2). C3 adds the rounds.
+/// The routes: the `GET` views (C1) and `POST /v1/sign-intent` (C2) and `/v1/round` (C3).
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/info", get(info))
         .route("/v1/coins/{outpoint}", get(coin))
         .route("/v1/slots/{currency}/{slot}", get(slot))
         .route(crate::intent::SIGN_INTENT_PATH, post(sign_intent))
+        .route(
+            crate::round::ROUND_PATH,
+            post(round).layer(DefaultBodyLimit::max(MAX_ROUND_BODY_BYTES)),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(state.clone(), limit))
         .with_state(state)
@@ -323,12 +345,44 @@ async fn sign_intent(State(st): State<ApiState>, Json(env): Json<Envelope>) -> A
     if intent.created_at != env.served_at {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let answer = crate::intent::answer_intent(&st.storage, &intent, &env.signer, &st.pubkey_hex);
+    let rounds = st
+        .peers
+        .as_ref()
+        .map(|(ctx, _)| ctx.rounds.clone())
+        .unwrap_or_default();
+    let answer =
+        crate::intent::answer_intent(&st.storage, &rounds, &intent, &env.signer, &st.pubkey_hex);
     st.signed(
         "sign-intent-answer",
         crate::intent::SIGN_INTENT_PATH,
         &answer,
     )
+}
+
+/// `POST /v1/round` (B2): a peer's message in a round. `204`: taken; `400`: of no use here.
+async fn round(
+    State(st): State<ApiState>,
+    Json(env): Json<Envelope>,
+) -> std::result::Result<StatusCode, StatusCode> {
+    let (ctx, calls) = st.peers.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let no_use = |e: anyhow::Error| {
+        log::info!("{} from {}: {e:#}", env.kind, env.signer);
+        StatusCode::BAD_REQUEST
+    };
+    let me = ctx.me();
+    if let Some(terms) = ctx.rounds.unknown_coin(&me, &env).map_err(no_use)? {
+        // not the coin of these terms, or no server answered: the peer sends it again
+        ctx.chain.check_coin(&terms).await.map_err(|e| {
+            log::info!("round on an unknown coin: {e:#}");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
+    }
+    let out = ctx
+        .rounds
+        .receive(&me, &env, crate::oracle::now())
+        .map_err(no_use)?;
+    calls.send_rounds(ctx, out);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Serve the API on `listen` until the process ends.
@@ -374,6 +428,8 @@ async fn coin(State(st): State<ApiState>, Path(outpoint): Path<String>) -> ApiRe
         manifest: kept.as_ref().map(|k| k.manifest.clone()),
         records: kept.map(|k| k.records).unwrap_or_default(),
         frozen,
+        rounds: s.rounds_for(&outpoint),
+        evidence: s.all_evidence(&outpoint),
     };
     st.signed("coin", &coin_path(&outpoint), &view)
 }

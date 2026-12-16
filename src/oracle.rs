@@ -94,7 +94,7 @@ pub struct Service {
     pub oracle: Oracle<FileStorage>,
     oracle_sk: kormir::bitcoin::secp256k1::SecretKey,
     http: reqwest::Client,
-    chain: Chain,
+    chain: std::sync::Arc<Chain>,
     nostr: Option<Client>,
     /// Key of our Lightning address provider, which signs zap receipts.
     zapper: Option<PublicKey>,
@@ -170,7 +170,7 @@ impl Service {
             }),
             _ => None,
         };
-        let chain = Chain::new(http.clone(), &cfg.chain_urls, &cfg.ark_urls);
+        let chain = std::sync::Arc::new(Chain::new(http.clone(), &cfg.chain_urls, &cfg.ark_urls));
         let peer_http = cfg
             .peer_api
             .tor_socks
@@ -178,6 +178,11 @@ impl Service {
             .map(crate::peer_api::tor_client)
             .transpose()
             .context("peer_api.tor_socks")?;
+        // a round that peers cannot reach would be decided by this Nostracle alone
+        anyhow::ensure!(
+            peer_http.is_none() || cfg.peer_api.listen.is_some(),
+            "peer_api.tor_socks needs peer_api.listen: the rounds need both"
+        );
         let topup = TopUp::new(&cfg.relays, &cfg.backup_relays, cfg.min_working_relays);
         let peer_ctx = peer_http.map(|http| crate::intent::PeerCtx {
             http,
@@ -191,6 +196,8 @@ impl Service {
                 .iter()
                 .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
                 .collect(),
+            rounds: Default::default(),
+            chain: chain.clone(),
         });
         Ok(Self {
             topup: RefCell::new(topup),
@@ -211,13 +218,18 @@ impl Service {
         })
     }
 
-    /// Part C: serve the peer API in its own task, if `peer_api.listen` is set. The task shares
-    /// the storage and never touches the main loop.
+    /// Part C: serve the peer API and run the rounds in tasks of their own, if `peer_api.listen`
+    /// is set. They share the storage and never touch the main loop.
     pub fn spawn_peer_api(&self) {
         let Some(listen) = self.cfg.peer_api.listen.clone() else {
             return;
         };
-        let state = crate::peer_api::ApiState::new(self.oracle.storage.clone(), self.oracle_sk);
+        let mut state = crate::peer_api::ApiState::new(self.oracle.storage.clone(), self.oracle_sk);
+        if let Some(ctx) = &self.peer_ctx {
+            state = state.with_peers(ctx.clone(), self.peer_calls.clone());
+            let (ctx, calls) = (ctx.clone(), self.peer_calls.clone());
+            tokio::spawn(async move { calls.run_rounds(&ctx).await });
+        }
         tokio::spawn(async move {
             if let Err(e) = crate::peer_api::serve(&listen, state).await {
                 log::error!("{e:#}");
@@ -1053,6 +1065,8 @@ impl Service {
                         Ok(()) => self.check_onchain(&rpc.params).await,
                         Err(e) => Err(e),
                     };
+                    // a round may have started during the lookup; no `await` from here to signing
+                    let checked = checked.and_then(|()| self.no_round_runs(&rpc.params));
                     match checked {
                         Ok(()) => {
                             log::info!(
@@ -1199,8 +1213,55 @@ impl Service {
         Ok(())
     }
 
-    /// Before the first signature for a coin: it must be onchain, see `chain`. Later requests are
-    /// for the same transaction and only complete it.
+    /// Part C: nothing is signed for the first time while a round runs on the locked slot: what
+    /// this Nostracle said in it would no longer be true.
+    fn no_round_runs(&self, req: &dispute::DisputeRequest) -> Result<()> {
+        let storage = &self.oracle.storage;
+        let (Some(ctx), None, Some(lock)) = (
+            &self.peer_ctx,
+            storage.get_dispute_lock(&req.vtxo_outpoint),
+            storage.get_exit_lock(&req.vtxo_outpoint),
+        ) else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            ctx.rounds
+                .running(&req.vtxo_outpoint, lock.target_slot_epoch)
+                .is_none(),
+            "the Nostracles are deciding on slot {}; retry in a few minutes",
+            lock.target_slot_epoch
+        );
+        Ok(())
+    }
+
+    /// Start a round on `slot` (`reason`: `None` for the one whose time has come) and say what the
+    /// requester should do.
+    fn settle_by_round(
+        &self,
+        ctx: &crate::intent::PeerCtx,
+        manifest: &dispute::DisputeRequest,
+        slot: u64,
+        reason: Option<crate::round::Reason>,
+        extra: &crate::storage::SlotEvidence,
+    ) -> anyhow::Error {
+        let (storage, t) = (&self.oracle.storage, now());
+        if ctx.rounds.running(&manifest.vtxo_outpoint, slot).is_none() {
+            let Some(reason) =
+                reason.or_else(|| crate::rounds::reason_for(storage, manifest, slot, t))
+            else {
+                return anyhow!("the Nostracles cannot decide on slot {slot} yet; retry later");
+            };
+            match ctx
+                .rounds
+                .begin(&ctx.me(), manifest, slot, reason, extra, t)
+            {
+                Ok(out) => self.peer_calls.send_rounds(ctx, out),
+                Err(e) => return anyhow!("no round on slot {slot}: {e:#}"),
+            }
+        }
+        anyhow!("the Nostracles are deciding on slot {slot}; retry in a few minutes")
+    }
+
     /// Part C, B1: before the first signature for a coin, tell the peers (`sign-intent`) and sign
     /// only on their answers. The peers are asked in a task of its own; until they answered (or
     /// Δ passed) the request is refused with "retry". Off without `peer_api.tor_socks`.
@@ -1218,14 +1279,12 @@ impl Service {
         if lock.manifest_hash_hex != hex::encode(dispute::compute_manifest_hash_v6_fields(req)) {
             return Ok(()); // refused later: another contract than the lock's
         }
-        // Committed for the other requester by a peer's intent: signing would refuse it, so do not
-        // ask the peers. This Nostracle can still join that requester's `Cert_2`.
-        if let Some(r) = storage.committed_requester(&req.vtxo_outpoint, lock.target_slot_epoch) {
+        self.no_round_runs(req)?;
+        if let Some((c, r)) = storage.commitment(&req.vtxo_outpoint) {
             anyhow::ensure!(
-                r.eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()),
-                "slot {} is committed for requester {r}; not signing it for {}",
-                lock.target_slot_epoch,
-                lock.requester_pubkey_hex
+                c == lock.target_slot_epoch,
+                "slot {c} of this coin is committed for {r}; not signing slot {}",
+                lock.target_slot_epoch
             );
         }
         let mut manifest = req.clone();
@@ -1260,22 +1319,65 @@ impl Service {
             )
         })?;
         use crate::intent::Outcome;
+        use crate::storage::SlotEvidence;
+        let own_evidence = SlotEvidence::of(&intent.manifest);
+        // Committed for the other requester by a peer's intent: signing would refuse it, so do not
+        // ask the peers. Two intents that crossed leave both Nostracles here; a round then picks
+        // one requester. After it, this lock can only join that requester's `Cert_2`.
+        if let Some(r) = storage.committed_requester(&req.vtxo_outpoint, lock.target_slot_epoch) {
+            if !r.eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()) {
+                let slot = lock.target_slot_epoch;
+                let reason = Some(crate::round::Reason::Requester);
+                let err = self.settle_by_round(ctx, req, slot, reason, &own_evidence);
+                return Err(err.context(format!(
+                    "slot {slot} is committed for requester {r}; not signing it for {}",
+                    lock.requester_pubkey_hex
+                )));
+            }
+        }
         match self.peer_calls.intent_outcome(ctx, intent, now()) {
             Some(Outcome::Sign) => Ok(()),
             None | Some(Outcome::Wait) => Err(anyhow!(
                 "asking the other Nostracles first (sign-intent); retry in a minute"
             )),
-            Some(Outcome::Earlier { slot, requester }) => Err(anyhow!(
-                "a peer holds the earlier slot {slot} of this coin for {requester}; not signing slot {}",
-                lock.target_slot_epoch
-            )),
-            Some(Outcome::Fenced { peer }) => Err(anyhow!(
-                "Nostracle {peer} fenced slot {}; not signing it",
+            // a round clears the earlier slot, or keeps it: then this Nostracle joins it
+            Some(Outcome::Earlier { slot, requester }) => {
+                // the other requester's `Cert_2` on this very slot: this lock has to join it
+                anyhow::ensure!(
+                    slot < lock.target_slot_epoch,
+                    "a peer holds slot {slot} for {requester}; not signing it for {}",
+                    lock.requester_pubkey_hex
+                );
+                Err(self
+                    .settle_by_round(ctx, req, slot, None, &SlotEvidence::default())
+                    .context(format!(
+                        "a peer holds the earlier slot {slot} of this coin for {requester}"
+                    )))
+            }
+            // the earliest slot wins, so the round is on that one
+            Some(Outcome::Conflict(c)) => {
+                let err = if c.slot == lock.target_slot_epoch {
+                    let reason = Some(crate::round::Reason::Requester);
+                    self.settle_by_round(ctx, req, c.slot, reason, &c.evidence)
+                } else if c.slot < lock.target_slot_epoch {
+                    self.settle_by_round(ctx, req, c.slot, None, &c.evidence)
+                } else {
+                    self.settle_by_round(ctx, req, lock.target_slot_epoch, None, &own_evidence)
+                };
+                Err(err.context(format!(
+                    "a peer is committed to slot {} for {}",
+                    c.slot, c.requester
+                )))
+            }
+            Some(Outcome::Fenced { .. }) => Err(anyhow!(
+                "the Nostracles fenced slot {}; not signing it",
                 lock.target_slot_epoch
             )),
         }
     }
 
+    /// Before the first signature for a coin: it must be onchain, see `chain`. Later requests are
+    /// for the same transaction and only complete it.
     async fn check_onchain(&self, req: &dispute::DisputeRequest) -> Result<()> {
         if dispute::is_first_signature(&self.oracle_sk, req, now(), &self.oracle.storage)? {
             let locked = self
@@ -1336,6 +1438,8 @@ impl Service {
                         .eq_ignore_ascii_case(rpc.params.requester_pubkey_hex.trim())
             });
             let lock_wanted = new_slot && rpc.params.slot_interval_secs > 0 && unsigned;
+            // part C: slots that stand in the way until a round fences them
+            let mut unsettled: Vec<u64> = vec![];
             // The peers' locks on this coin (draft 5, P2 and P5); read only for a new or moved
             // lock. `None`: unknown.
             let mut peer_locks = if lock_wanted {
@@ -1397,6 +1501,11 @@ impl Service {
                         t,
                     )
                     .await;
+                if existing_slot.by_round == Some(false)
+                    && ex.target_slot_epoch < rpc.params.target_slot_epoch
+                {
+                    unsettled.push(ex.target_slot_epoch);
+                }
             }
             // A peer's lock on an earlier slot counts as this Nostracle's own.
             let mut peer_slots: Vec<blind::PeerSlot> = vec![];
@@ -1429,6 +1538,9 @@ impl Service {
                         t,
                     )
                     .await;
+                if state.by_round == Some(false) {
+                    unsettled.push(*slot);
+                }
                 peer_slots.push(blind::PeerSlot {
                     slot: *slot,
                     requester: holder.clone(),
@@ -1484,7 +1596,15 @@ impl Service {
                         result: Some(lock),
                         error: None,
                     },
-                    Err(e) => refuse(format!("{e:#}")),
+                    Err(e) => {
+                        let waits = self
+                            .settle_for_exit(client, &view, &unsettled, peer_locks.as_deref())
+                            .await;
+                        refuse(match waits {
+                            Some(w) => format!("{e:#}; {w:#}"),
+                            None => format!("{e:#}"),
+                        })
+                    }
                 },
                 Err(e) => refuse(format!("{e:#}")),
             }
@@ -1497,6 +1617,56 @@ impl Service {
             self.publish_exit_request(client, &rpc.params, lock).await;
         }
         Ok(())
+    }
+
+    /// Part C: start the rounds that decide whether the coin may leave `slots`. `None` when part C
+    /// is off, or no slot stands in the way. The caller looked the coin up, or holds it locked.
+    async fn settle_for_exit(
+        &self,
+        client: &Client,
+        view: &dispute::DisputeRequest,
+        slots: &[u64],
+        peer_locks: Option<&[PeerLock]>,
+    ) -> Option<anyhow::Error> {
+        let ctx = self.peer_ctx.as_ref()?;
+        // only the terms this Nostracle locked, or terms that both parties signed
+        let known = crate::intent::known_manifest_hash(&self.oracle.storage, &view.vtxo_outpoint);
+        let hash = hex::encode(dispute::compute_manifest_hash_v6_fields(view));
+        if known.is_some_and(|h| h != hash) || dispute::verify_manifest_signatures(view).is_err() {
+            return None;
+        }
+        let mut last = None;
+        // a few at a time: the peers take no more from one Nostracle
+        for slot in slots
+            .iter()
+            .copied()
+            .take(crate::rounds::MAX_STARTED_PER_COIN)
+        {
+            if self.oracle.storage.is_committed(&view.vtxo_outpoint, slot) {
+                continue; // it stays: either party finishes it at its price (P4)
+            }
+            if ctx.rounds.running(&view.vtxo_outpoint, slot).is_some() {
+                last = Some(anyhow!(
+                    "the Nostracles are deciding on slot {slot}; retry in a few minutes"
+                ));
+                continue; // no relay reads for it again
+            }
+            // the prices on the relays, so a slot that a quorum priced is kept
+            let mut at_slot = view.clone();
+            at_slot.target_slot_epoch = slot;
+            at_slot.slot_attestations.clear();
+            let extra = crate::storage::SlotEvidence {
+                lock_records: peer_locks
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p.slot == slot)
+                    .map(|p| p.record_json.clone())
+                    .collect(),
+                slot_attestations: self.supplement_slot_attestations(client, &at_slot).await,
+            };
+            last = Some(self.settle_by_round(ctx, view, slot, None, &extra));
+        }
+        last
     }
 
     /// Whether this Nostracle announced a price event for `slot` (so it will attest it at the
@@ -1595,6 +1765,11 @@ impl Service {
             committed: self.oracle.storage.is_committed(&req.vtxo_outpoint, slot),
             ..blind::SlotState::default()
         };
+        if self.peer_ctx.is_some() {
+            let fenced = self.oracle.storage.is_fenced(&req.vtxo_outpoint, slot);
+            state.by_round = Some(fenced);
+            return state;
+        }
         let attest_closed = t
             >= slot
                 .saturating_add(self.cfg.max_attest_delay_secs)

@@ -18,6 +18,7 @@
 use crate::blind::{self, SlotAttestationProof, TWO_ORACLE_MAX_SPREAD};
 use crate::dispute::{self, DisputeRequest};
 use crate::peer_api::{Envelope, CLOCK_SKEW_SECS, DELTA_SECS};
+use crate::storage::SlotEvidence;
 use anyhow::{ensure, Result};
 use kormir::bitcoin::secp256k1::SecretKey;
 use serde::{Deserialize, Serialize};
@@ -311,7 +312,7 @@ fn quorum(manifest: &DisputeRequest) -> BTreeSet<String> {
 
 /// `env` as a state message: signed, for a contract both parties signed, by a Nostracle of its
 /// quorum, not too large, and about the contract it names. No clock in here.
-fn open_state(env: &Envelope) -> Result<(String, StateMsg)> {
+pub(crate) fn open_state(env: &Envelope) -> Result<(String, StateMsg)> {
     ensure!(
         env.payload_json.len() <= MAX_STATE_BYTES,
         "the state message is too large"
@@ -388,6 +389,10 @@ pub struct Round {
     /// `sign-intent` for the slot.
     statement: Statement,
     facts: Facts,
+    /// The records and proofs behind `facts`.
+    evidence: SlotEvidence,
+    /// This Nostracle's own state message: a peer that has not joined yet can join with it.
+    own_env: Envelope,
     /// Peers' round-1 messages that taught this Nostracle something, to pass on in round 2.
     learned: Vec<Envelope>,
     forwarded: bool,
@@ -514,12 +519,18 @@ impl Round {
         open_state(&env)?;
         let mut facts = Facts::default();
         facts.add(&msg.manifest, msg.key.slot, own, &msg.statement);
+        let evidence = SlotEvidence {
+            lock_records: msg.statement.lock_records.clone(),
+            slot_attestations: msg.statement.slot_attestations.clone(),
+        };
         let round = Self {
             key: msg.key,
             start: msg.start,
             manifest: msg.manifest,
             statement: msg.statement,
             facts,
+            evidence,
+            own_env: env.clone(),
             learned: vec![],
             forwarded: false,
             decided: false,
@@ -528,12 +539,40 @@ impl Round {
     }
 
     fn learn(&mut self, env: &Envelope, signer: &str, statement: &Statement) {
-        if self
-            .facts
-            .add(&self.manifest, self.key.slot, signer, statement)
-        {
+        if self.take(signer, statement) {
             self.learned.push(env.clone());
         }
+    }
+
+    /// Add what `statement` shows to the facts and the evidence; whether anything was new.
+    fn take(&mut self, signer: &str, statement: &Statement) -> bool {
+        let (m, slot) = (&self.manifest, self.key.slot);
+        let mut new = false;
+        for r in &statement.lock_records {
+            if self.facts.add_record(m, slot, r) {
+                self.evidence.lock_records.push(r.clone());
+                new = true;
+            }
+        }
+        for p in &statement.slot_attestations {
+            if self.facts.add_proof(m, slot, p) {
+                self.evidence.slot_attestations.push(p.clone());
+                new = true;
+            }
+        }
+        let commitment = Statement {
+            committed_for: statement.committed_for.clone(),
+            ..Statement::default()
+        };
+        new | self.facts.add(m, slot, signer, &commitment)
+    }
+
+    pub fn evidence(&self) -> &SlotEvidence {
+        &self.evidence
+    }
+
+    pub fn own_message(&self) -> &Envelope {
+        &self.own_env
     }
 
     pub fn key(&self) -> &RoundKey {
@@ -582,8 +621,7 @@ impl Round {
             );
             // Nothing to pass on: whoever forwarded it sent it to every honest Nostracle, or is
             // malicious and then needed an honest signer, who did.
-            self.facts
-                .add(&self.manifest, self.key.slot, &signer, &msg.statement);
+            self.take(&signer, &msg.statement);
             return Ok(vec![]);
         }
         let (signer, msg) = open_state(env)?;
@@ -652,6 +690,24 @@ pub fn sign_outcome(
         outcome: outcome.clone(),
     };
     Envelope::sign(secret, KIND_OUTCOME, ROUND_PATH, &msg, now)
+}
+
+/// Whether the slot of `evidence` has a `Cert_2` for `requester` and its prices.
+pub fn evidence_backs(
+    manifest: &DisputeRequest,
+    slot: u64,
+    requester: &str,
+    evidence: &SlotEvidence,
+) -> bool {
+    let mut facts = Facts::default();
+    let statement = Statement {
+        lock_records: evidence.lock_records.clone(),
+        slot_attestations: evidence.slot_attestations.clone(),
+        committed_for: None,
+    };
+    facts.add(manifest, slot, "", &statement);
+    let requester = requester.trim().to_lowercase();
+    facts.certified(manifest).contains(&requester) && facts.priced(manifest)
 }
 
 /// Whether `proof` shows that `outcome` was decided for `key`: the words of two Nostracles of the
@@ -1332,22 +1388,32 @@ mod tests {
         };
 
         // kept without prices: not committed, so an `unpriceable` round can still fence it
-        st.apply_round(&key, &keep(&coin.lo, false)).unwrap();
+        st.apply_round(&key, &keep(&coin.lo, false), &SlotEvidence::default())
+            .unwrap();
         assert!(!st.is_committed(&out, SLOT));
-        assert!(st.apply_round(&key, &RoundOutcome::Fence).is_err());
+        assert!(st
+            .apply_round(&key, &RoundOutcome::Fence, &SlotEvidence::default())
+            .is_err());
         assert!(!st.is_fenced(&out, SLOT));
         let gone = coin.key(Reason::Unpriceable);
-        st.apply_round(&gone, &RoundOutcome::Fence).unwrap();
+        st.apply_round(&gone, &RoundOutcome::Fence, &SlotEvidence::default())
+            .unwrap();
         assert!(st.is_fenced(&out, SLOT));
         assert!(st.commit_slot(&out, SLOT, &coin.lo).is_err());
 
         // a `requester` round moves a commitment that nobody signed
         let st2 = FileStorage::open(dir.path().join("db2.json")).unwrap();
         st2.commit_slot(&out, SLOT, &coin.hi).unwrap();
-        st2.apply_round(&coin.key(Reason::Requester), &keep(&coin.lo, true))
-            .unwrap();
+        st2.apply_round(
+            &coin.key(Reason::Requester),
+            &keep(&coin.lo, true),
+            &SlotEvidence::default(),
+        )
+        .unwrap();
         assert_eq!(st2.committed_requester(&out, SLOT), Some(coin.lo.clone()));
-        assert!(st2.apply_round(&key, &RoundOutcome::Fence).is_err());
+        assert!(st2
+            .apply_round(&key, &RoundOutcome::Fence, &SlotEvidence::default())
+            .is_err());
 
         // signed: neither fenced nor turned to the other requester
         let st3 = FileStorage::open(dir.path().join("db3.json")).unwrap();
@@ -1366,10 +1432,15 @@ mod tests {
         });
         st3.record_dispute_lock(&out, serde_json::from_value(signed).unwrap())
             .unwrap();
-        assert!(st3.apply_round(&gone, &RoundOutcome::Fence).is_err());
-        assert!(st3.apply_round(&key, &keep(&coin.lo, true)).is_err());
+        assert!(st3
+            .apply_round(&gone, &RoundOutcome::Fence, &SlotEvidence::default())
+            .is_err());
+        assert!(st3
+            .apply_round(&key, &keep(&coin.lo, true), &SlotEvidence::default())
+            .is_err());
         assert!(st3.rounds_for(&out).is_empty());
-        st3.apply_round(&key, &keep(&coin.hi, true)).unwrap();
+        st3.apply_round(&key, &keep(&coin.hi, true), &SlotEvidence::default())
+            .unwrap();
 
         // one word is no proof, two of one Nostracle neither, an outsider's does not count
         let fence = RoundOutcome::Fence;
@@ -1413,7 +1484,11 @@ mod tests {
         assert!(st.fence_slot(&out, SLOT).is_err());
         assert!(!st.is_fenced(&out, SLOT));
         assert!(st
-            .apply_round(&coin.key(Reason::SubQuorum), &RoundOutcome::Fence)
+            .apply_round(
+                &coin.key(Reason::SubQuorum),
+                &RoundOutcome::Fence,
+                &SlotEvidence::default()
+            )
             .is_err());
         assert!(st.rounds_for(&out).is_empty());
         std::fs::remove_dir(&block).unwrap();
