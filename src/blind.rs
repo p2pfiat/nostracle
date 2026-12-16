@@ -2949,6 +2949,12 @@ mod tests {
             assert!(held
                 .fence_and_lock(&out, lock_on(slot), true, &[slot])
                 .is_err());
+            // nor a switch to another requester on the committed slot
+            let other = ExitRequestLock {
+                requester_pubkey_hex: xhex(0x44),
+                ..lock_on(slot)
+            };
+            assert!(held.fence_and_lock(&out, other, true, &[]).is_err());
             held.fence_slot(&out, slot + 1_200).unwrap();
             assert!(held
                 .fence_and_lock(&out, lock_on(slot + 1_200), false, &[])

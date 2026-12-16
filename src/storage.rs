@@ -331,11 +331,19 @@ impl FileStorage {
             "slot {} of {key} is fenced",
             lock.target_slot_epoch
         );
+        // a move to another slot, or to another requester on the same slot
         let moved_off = st
             .exit_locks
             .get(&key)
-            .map(|e| e.target_slot_epoch)
-            .filter(|s| replace && *s != lock.target_slot_epoch);
+            .filter(|e| {
+                replace
+                    && (e.target_slot_epoch != lock.target_slot_epoch
+                        || !e
+                            .requester_pubkey_hex
+                            .trim()
+                            .eq_ignore_ascii_case(lock.requester_pubkey_hex.trim()))
+            })
+            .map(|e| e.target_slot_epoch);
         if let Some(c) = committed {
             let hit = fence.iter().chain(moved_off.iter()).find(|s| c.contains(s));
             anyhow::ensure!(hit.is_none(), "slot {} of {key} is committed", hit.unwrap());
