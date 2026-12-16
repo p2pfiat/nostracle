@@ -623,6 +623,12 @@ mod tests {
             // both words: anyone can check the fence
             assert_eq!(proven_fences(st, &view, SLOT).len(), 1);
             assert_eq!(reason_for(st, &view, SLOT, end), None);
+            // N2 now knows too who asked for the slot, so it keeps the requester's 2 hours
+            let seen = st.evidence_for(out, SLOT).lock_records;
+            let who = seen
+                .iter()
+                .find_map(|r| crate::intent::peer_lock_record(&view, &xhex(0x21), r));
+            assert_eq!(who, Some((SLOT, xhex(0x33))));
         }
         let a = answer_intent(&n1.me.storage, &n1.rounds, &ask, &xhex(0x22), &xhex(0x21));
         assert_eq!(a.status, IntentStatus::Fenced);

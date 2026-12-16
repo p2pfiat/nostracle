@@ -164,6 +164,8 @@ pub struct StoredRound {
 struct CoinBefore {
     key: String,
     lock: Option<ExitRequestLock>,
+    signed: Option<DisputeResponse>,
+    coin: Option<CoinRecords>,
     fences: Option<BTreeSet<u64>>,
     committed: Option<BTreeSet<u64>>,
     requesters: Option<BTreeMap<u64, String>>,
@@ -176,6 +178,8 @@ impl CoinBefore {
         Self {
             key: key.to_string(),
             lock: st.exit_locks.get(key).cloned(),
+            signed: st.dispute_locks.get(key).cloned(),
+            coin: st.coins.get(key).cloned(),
             fences: st.fences.get(key).cloned(),
             committed: st.committed.get(key).cloned(),
             requesters: st.committed_requesters.get(key).cloned(),
@@ -192,6 +196,8 @@ impl CoinBefore {
             };
         }
         set(&mut st.exit_locks, &self.key, self.lock);
+        set(&mut st.dispute_locks, &self.key, self.signed);
+        set(&mut st.coins, &self.key, self.coin);
         set(&mut st.fences, &self.key, self.fences);
         set(&mut st.committed, &self.key, self.committed);
         set(&mut st.committed_requesters, &self.key, self.requesters);
@@ -353,8 +359,9 @@ impl FileStorage {
         if let Some(existing) = st.dispute_locks.get(&key) {
             return Ok(existing.clone());
         }
+        let before = CoinBefore::of(&st, &key);
         st.dispute_locks.insert(key, resp.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(resp)
     }
 
@@ -367,8 +374,9 @@ impl FileStorage {
     ) -> Result<DisputeResponse> {
         let key = vtxo_outpoint.trim().to_lowercase();
         let mut st = self.state.lock().unwrap();
+        let before = CoinBefore::of(&st, &key);
         st.dispute_locks.insert(key, resp.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(resp)
     }
 
@@ -388,7 +396,10 @@ impl FileStorage {
             return Ok(existing.clone());
         }
         st.frozen_slots.insert(key.to_string(), proofs.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Err(e) = self.persist(&st) {
+            st.frozen_slots.remove(key);
+            anyhow::bail!("{e}");
+        }
         Ok(proofs)
     }
 
@@ -409,8 +420,9 @@ impl FileStorage {
         if let Some(existing) = st.exit_locks.get(&key) {
             return Ok(existing.clone());
         }
+        let before = CoinBefore::of(&st, &key);
         st.exit_locks.insert(key, lock.clone());
-        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.persist_or_undo(&mut st, before)?;
         Ok(lock)
     }
 
@@ -612,7 +624,9 @@ impl FileStorage {
                     "a round kept slot {slot} of {key}, which is fenced here"
                 );
                 anyhow::ensure!(
-                    !priced || signed_for.as_ref().is_none_or(|r| r == requester),
+                    signed_for
+                        .as_ref()
+                        .is_none_or(|r| r.eq_ignore_ascii_case(requester.trim())),
                     "a round kept slot {slot} of {key} for {requester}; it is signed for {} here",
                     signed_for.as_deref().unwrap_or_default()
                 );
@@ -644,19 +658,18 @@ impl FileStorage {
                 st.committed_requesters
                     .entry(key.clone())
                     .or_default()
-                    .insert(slot, requester.clone());
+                    .insert(slot, requester.trim().to_lowercase());
             }
             // locked but not priced: an `unpriceable` round may still fence it
             RoundOutcome::Keep { priced: false, .. } => {}
         }
-        if matches!(outcome, RoundOutcome::Keep { .. }) {
-            st.evidence
-                .entry(key.clone())
-                .or_default()
-                .entry(slot)
-                .or_default()
-                .add(evidence);
-        }
+        // kept for a fence too: its lock records say whose request it was (the 2 hours of P5)
+        st.evidence
+            .entry(key.clone())
+            .or_default()
+            .entry(slot)
+            .or_default()
+            .add(evidence);
         st.rounds.entry(key).or_default().push(StoredRound {
             key: round.clone(),
             outcome: outcome.clone(),
@@ -760,6 +773,7 @@ impl FileStorage {
         let mut terms = manifest.clone();
         terms.lock_records.clear();
         terms.slot_attestations.clear();
+        let before = CoinBefore::of(&st, &key);
         let coin = st.coins.entry(key).or_insert_with(|| CoinRecords {
             manifest: terms,
             records: BTreeMap::new(),
@@ -767,7 +781,7 @@ impl FileStorage {
         if !coin.records.contains_key(record_key) {
             coin.records
                 .insert(record_key.to_string(), record_json.to_string());
-            self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
+            self.persist_or_undo(&mut st, before)?;
         }
         Ok(())
     }

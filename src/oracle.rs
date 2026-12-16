@@ -1448,9 +1448,22 @@ impl Service {
                 Some(vec![])
             };
             // Part C, B0: the peers' own coin views, read over the peer API in a task of its own
-            // and used once they arrived; B1 catches what they miss.
-            if let (true, Some(ctx), Some(locks)) = (lock_wanted, &self.peer_ctx, &mut peer_locks) {
-                for (peer, json) in self.peer_calls.peer_view_records(ctx, &view, t) {
+            // and used once they arrived; B1 catches what they miss. Also the records that came up
+            // in rounds: a Nostracle without a lock on a fenced slot knows from them who asked for
+            // it, and so who still has to wait (P5; Antigravity's review of PR 44).
+            if let (true, Some(ctx)) = (lock_wanted, &self.peer_ctx) {
+                let locks = peer_locks.get_or_insert_with(Vec::new);
+                let mut records = self.peer_calls.peer_view_records(ctx, &view, t);
+                let kept = self.oracle.storage.all_evidence(&view.vtxo_outpoint);
+                for json in kept.into_values().flat_map(|e| e.lock_records) {
+                    if let Ok(ev) = Event::from_json(&json) {
+                        let author = ev.pubkey.to_hex();
+                        if author != ctx.own_hex {
+                            records.push((author, json));
+                        }
+                    }
+                }
+                for (peer, json) in records {
                     if locks.iter().any(|p| p.record_json == json) {
                         continue;
                     }
