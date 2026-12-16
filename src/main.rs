@@ -169,12 +169,16 @@ async fn main() -> Result<()> {
             if let Err(e) = svc.publish_profile().await {
                 log::warn!("profile: {e:#}");
             }
+            if let Err(e) = svc.publish_peer_address().await {
+                log::warn!("peer api address: {e:#}");
+            }
             if once {
                 if let Err(e) = svc.tick().await {
                     log::error!("tick: {e:#}");
                 }
                 return Ok(());
             }
+            svc.spawn_peer_api();
             let mut notifications = svc.subscribe_incoming().await?;
             let mut tick_interval = tokio::time::interval(tick);
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

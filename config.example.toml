@@ -75,3 +75,10 @@ name  = "nostracle"
 # custom_min_lead_secs    = 600
 # custom_max_horizon_secs = 31536000
 # public_attestation_delay_secs = 86400   # optional: free for everyone after a delay
+
+# Peer API (draft 5, P6; build step 3, part C): a signed HTTP API for the other Nostracles,
+# reached over Tor. Off unless `listen` is set. See deploy/tor/README.md.
+# [peer_api]
+# listen = "0.0.0.0:8790"
+# onion_address = "http://xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.onion"
+# tor_socks = "socks5h://172.30.90.10:9050"

@@ -70,6 +70,23 @@ pub struct Config {
     /// Optional kind-1 social feed posts of attested prices (BTC/USD, USD/BTC, ...).
     #[serde(default)]
     pub social_feed: SocialFeed,
+    /// Draft 5, P6 (build step 3, part C): the API this Nostracle serves to its peers.
+    #[serde(default)]
+    pub peer_api: PeerApi,
+}
+
+/// The peer API (part C). Off unless `listen` is set.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PeerApi {
+    /// Address the HTTP server listens on, for example `0.0.0.0:8790` inside a Docker network.
+    /// Never publish this port on the host: peers reach it through Tor.
+    pub listen: Option<String>,
+    /// This Nostracle's onion address (`http://xxxx.onion`), published in a `kind: 30078` event.
+    pub onion_address: Option<String>,
+    /// Tor's SOCKS proxy for calls to peers, `socks5h://host:port` (the `h`: `.onion` names are
+    /// resolved by Tor, never by local DNS).
+    pub tor_socks: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

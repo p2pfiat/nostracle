@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Signed nostr events for one oracle event and how many relays took them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -114,9 +114,11 @@ pub struct CoinRecords {
     pub records: BTreeMap<String, String>,
 }
 
+/// Cheap to clone: clones share one state (part C: the peer API reads it from its own tasks).
+#[derive(Clone)]
 pub struct FileStorage {
     path: PathBuf,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 
 pub fn maturity(ev: &OracleEventData) -> u64 {
@@ -137,7 +139,7 @@ impl FileStorage {
         };
         Ok(Self {
             path,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         })
     }
 
@@ -437,6 +439,42 @@ impl FileStorage {
             .records
             .get(record_key)
             .cloned()
+    }
+
+    /// The slots fenced for `vtxo_outpoint` (part C).
+    pub fn fences_for(&self, vtxo_outpoint: &str) -> Vec<u64> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let st = self.state.lock().unwrap();
+        st.fences
+            .get(&key)
+            .map(|f| f.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The slots committed for `vtxo_outpoint` (part C).
+    pub fn committed_for(&self, vtxo_outpoint: &str) -> Vec<u64> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        let st = self.state.lock().unwrap();
+        st.committed
+            .get(&key)
+            .map(|c| c.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The price sets frozen for `slot` in `currency`, per frozen key (one per threshold and
+    /// quorum, see `blind::frozen_slot_key`).
+    pub fn frozen_sets_for(
+        &self,
+        currency: &str,
+        slot: u64,
+    ) -> BTreeMap<String, Vec<SlotAttestationProof>> {
+        let prefix = format!("{}|{slot}|", currency.trim().to_uppercase());
+        let st = self.state.lock().unwrap();
+        st.frozen_slots
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     /// What this Nostracle keeps of `vtxo_outpoint` for its peers (part C).
