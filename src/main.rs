@@ -2,9 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use nostr_sdk::prelude::*;
 use nostracle::zaps::{self, BuyerMessage};
-use nostracle::{
-    config::Config, dispute, feeds, nip88, oracle, price, social, storage::FileStorage,
-};
+use nostracle::{config::Config, dispute, feeds, nip88, oracle, price, social, storage::FileStorage};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,10 +12,7 @@ use std::time::Duration;
 const FALLBACK_SCAN: Duration = Duration::from_secs(600);
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "DLC price oracle on nostr (draft DLC oracle NIP, kinds 88/89)"
-)]
+#[command(version, about = "DLC price oracle on nostr (draft DLC oracle NIP, kinds 88/89)")]
 struct Cli {
     #[arg(short, long, default_value = "config.toml")]
     config: PathBuf,
@@ -105,11 +100,7 @@ async fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Init => {
             if cfg.key_file.exists() || cfg.db_file.exists() {
-                bail!(
-                    "{:?} or {:?} already exists; refusing to overwrite",
-                    cfg.key_file,
-                    cfg.db_file
-                );
+                bail!("{:?} or {:?} already exists; refusing to overwrite", cfg.key_file, cfg.db_file);
             }
             let key = kormir::bitcoin::secp256k1::SecretKey::new(&mut rand::thread_rng());
             if let Some(d) = cfg.key_file.parent() {
@@ -117,18 +108,11 @@ async fn main() -> Result<()> {
             }
             std::fs::write(&cfg.key_file, hex::encode(key.secret_bytes()))?;
             FileStorage::create(&cfg.db_file)?;
-            println!(
-                "created {:?} and {:?}. Back up BOTH.",
-                cfg.key_file, cfg.db_file
-            );
+            println!("created {:?} and {:?}. Back up BOTH.", cfg.key_file, cfg.db_file);
         }
         Cmd::Pubkey => {
             let keys = own_keys(&cfg)?;
-            println!(
-                "{}\n{}",
-                keys.public_key().to_hex(),
-                keys.public_key().to_bech32()?
-            );
+            println!("{}\n{}", keys.public_key().to_hex(), keys.public_key().to_bech32()?);
         }
         Cmd::Price => {
             let http = reqwest::Client::new();
@@ -138,12 +122,7 @@ async fn main() -> Result<()> {
                 for q in &quotes {
                     println!("{:>9} {} {:>12.2}", q.source, f.code(), q.price);
                 }
-                match price::aggregate(
-                    &quotes,
-                    cfg.min_sources,
-                    cfg.min_agreeing,
-                    cfg.max_deviation,
-                ) {
+                match price::aggregate(&quotes, cfg.min_sources, cfg.min_agreeing, cfg.max_deviation) {
                     Ok(p) => println!("{:>9} {} {:>12.2}\n", "AGGREGATE", f.code(), p),
                     Err(e) => println!("{:>9} {} unavailable: {e:#}\n", "AGGREGATE", f.code()),
                 }
@@ -166,25 +145,14 @@ async fn main() -> Result<()> {
             };
             for &f in &cfg.pairs {
                 let quotes = feeds::collect_quotes(&http, f, &nostr_feeds).await;
-                match price::aggregate(
-                    &quotes,
-                    cfg.min_sources,
-                    cfg.min_agreeing,
-                    cfg.max_deviation,
-                ) {
+                match price::aggregate(&quotes, cfg.min_sources, cfg.min_agreeing, cfg.max_deviation) {
                     Ok(p) => {
                         let rounded = p.round().max(0.0) as u64;
-                        let ev =
-                            social::price_note(&keys, f, rounded, None, &cfg.social_feed, None)?;
+                        let ev = social::price_note(&keys, f, rounded, None, &cfg.social_feed, None)?;
                         println!("--- {} ({}) ---\n{}\n", f.code(), ev.id, ev.content);
                         if let Some(c) = &client {
                             let out = c.send_event(&ev).await?;
-                            println!(
-                                "published {} to {}/{} relays",
-                                ev.id,
-                                out.success.len(),
-                                cfg.relays.len()
-                            );
+                            println!("published {} to {}/{} relays", ev.id, out.success.len(), cfg.relays.len());
                         }
                     }
                     Err(e) => eprintln!("{} unavailable: {e:#}", f.code()),
@@ -274,26 +242,15 @@ async fn main() -> Result<()> {
             };
             std::process::exit(verify(&cfg, pk, since_secs).await?);
         }
-        Cmd::Buy {
-            oracle: o,
-            event_id,
-            custom,
-            sats,
-            key_file,
-            timeout_secs,
-        } => {
+        Cmd::Buy { oracle: o, event_id, custom, sats, key_file, timeout_secs } => {
             let oracle_pk = PublicKey::parse(&o)?;
             let keys = buyer_keys(&key_file)?;
             std::process::exit(
                 buy(&cfg, keys, oracle_pk, event_id, custom, sats, timeout_secs).await?,
             );
         }
-        Cmd::SignDispute {
-            request,
-            min_fee_sats,
-        } => {
-            let raw =
-                std::fs::read_to_string(&request).with_context(|| format!("read {request:?}"))?;
+        Cmd::SignDispute { request, min_fee_sats } => {
+            let raw = std::fs::read_to_string(&request).with_context(|| format!("read {request:?}"))?;
             let req: dispute::DisputeRequest = serde_json::from_str(&raw)?;
             let fiat = cfg
                 .pairs
@@ -304,20 +261,9 @@ async fn main() -> Result<()> {
             let http = reqwest::Client::new();
             let nostr_feeds = feeds::fetch_feeds(&cfg.nostr_feeds, oracle::now()).await;
             let quotes = feeds::collect_quotes(&http, fiat, &nostr_feeds).await;
-            let live_spot = price::aggregate(
-                &quotes,
-                cfg.min_sources,
-                cfg.min_agreeing,
-                cfg.max_deviation,
-            )?;
+            let live_spot = price::aggregate(&quotes, cfg.min_sources, cfg.min_agreeing, cfg.max_deviation)?;
             let sk = oracle::load_key(&cfg.key_file)?;
-            let resp = dispute::evaluate_and_sign_dispute(
-                &sk,
-                &req,
-                live_spot,
-                min_fee_sats,
-                oracle::now(),
-            )?;
+            let resp = dispute::evaluate_and_sign_dispute(&sk, &req, live_spot, min_fee_sats, oracle::now())?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Cmd::BumpNonces { by } => {
@@ -367,9 +313,7 @@ async fn buy(
         .fetch_metadata(oracle_pk, Duration::from_secs(15))
         .await?
         .context("oracle has no profile")?;
-    let lud16 = metadata
-        .lud16
-        .context("oracle profile has no Lightning address")?;
+    let lud16 = metadata.lud16.context("oracle profile has no Lightning address")?;
     let http = reqwest::Client::new();
     let pay = zaps::resolve_lud16(&http, &lud16).await?;
     let msat = sats.checked_mul(1000).context("amount too large")?;
@@ -401,18 +345,14 @@ async fn buy(
             (id, String::new())
         }
         (None, Some(c)) => {
-            let (pair, maturity) = c
-                .split_once(':')
-                .context("--custom must be PAIR:MATURITY")?;
+            let (pair, maturity) = c.split_once(':').context("--custom must be PAIR:MATURITY")?;
             let comment = format!("custom {pair} {maturity}");
             let (fiat, m) = zaps::parse_custom(&comment).context("invalid --custom")?;
             (oracle::event_id(fiat, m as u64), comment)
         }
         _ => bail!("give --event-id or --custom"),
     };
-    let request = EventBuilder::new(Kind::ZapRequest, comment)
-        .tags(tags)
-        .sign_with_keys(&keys)?;
+    let request = EventBuilder::new(Kind::ZapRequest, comment).tags(tags).sign_with_keys(&keys)?;
     let invoice: serde_json::Value = http
         .get(&pay.callback)
         .query(&[("amount", msat.to_string()), ("nostr", request.as_json())])
@@ -421,39 +361,22 @@ async fn buy(
         .error_for_status()?
         .json()
         .await?;
-    let pr = invoice["pr"]
-        .as_str()
-        .context("LNURL callback returned no invoice")?;
+    let pr = invoice["pr"].as_str().context("LNURL callback returned no invoice")?;
     println!("Pay this invoice ({sats} sats):\n\n{pr}\n\nWaiting for delivery of {wanted}...");
 
     let deadline = oracle::now() + timeout_secs;
     // NIP-59 randomises gift wrap timestamps up to two days into the past.
     let since = Timestamp::from(oracle::now().saturating_sub(3 * 86400));
-    let filter = Filter::new()
-        .kind(Kind::GiftWrap)
-        .pubkey(keys.public_key())
-        .since(since);
+    let filter = Filter::new().kind(Kind::GiftWrap).pubkey(keys.public_key()).since(since);
     while oracle::now() < deadline {
-        for wrap in client
-            .fetch_events(filter.clone(), Duration::from_secs(10))
-            .await?
-            .iter()
-        {
-            let Ok(gift) = client.unwrap_gift_wrap(wrap).await else {
-                continue;
-            };
+        for wrap in client.fetch_events(filter.clone(), Duration::from_secs(10)).await?.iter() {
+            let Ok(gift) = client.unwrap_gift_wrap(wrap).await else { continue };
             if gift.sender != oracle_pk {
                 continue;
             }
-            let Ok(msg) = serde_json::from_str::<BuyerMessage>(&gift.rumor.content) else {
-                continue;
-            };
+            let Ok(msg) = serde_json::from_str::<BuyerMessage>(&gift.rumor.content) else { continue };
             match msg {
-                BuyerMessage::Attestation {
-                    event_id,
-                    announcement_id,
-                    attestation,
-                } if event_id == wanted => {
+                BuyerMessage::Attestation { event_id, announcement_id, attestation } if event_id == wanted => {
                     let att = Event::from_json(&attestation)?;
                     let ann_id = EventId::from_hex(&announcement_id)?;
                     let anns = client
@@ -461,18 +384,12 @@ async fn buy(
                         .await?;
                     let ann_ev = anns.first().context("announcement not found on relays")?;
                     let ann = nip88::verify_announcement(ann_ev)?;
-                    anyhow::ensure!(
-                        ann.oracle_public_key.serialize() == oracle_pk.to_bytes(),
-                        "wrong oracle key"
-                    );
+                    anyhow::ensure!(ann.oracle_public_key.serialize() == oracle_pk.to_bytes(), "wrong oracle key");
                     let (_, value) = nip88::verify_attestation(&att, ann_ev, &ann)?;
                     println!("verified attestation {event_id} = {value}\n{attestation}");
                     return Ok(0);
                 }
-                BuyerMessage::Error {
-                    payment_hash,
-                    message,
-                } => {
+                BuyerMessage::Error { payment_hash, message } => {
                     println!("oracle message for payment {payment_hash}: {message}");
                 }
                 _ => {}
@@ -495,10 +412,7 @@ async fn verify(cfg: &Config, pk: PublicKey, since_secs: u64) -> Result<i32> {
     let since = Timestamp::from(oracle::now().saturating_sub(since_secs));
     let filter = Filter::new()
         .author(pk)
-        .kinds([
-            Kind::Custom(nip88::KIND_ANNOUNCEMENT),
-            Kind::Custom(nip88::KIND_ATTESTATION),
-        ])
+        .kinds([Kind::Custom(nip88::KIND_ANNOUNCEMENT), Kind::Custom(nip88::KIND_ATTESTATION)])
         .since(since);
     let events = client
         .fetch_events(filter, Duration::from_secs(20))
@@ -526,10 +440,7 @@ async fn verify(cfg: &Config, pk: PublicKey, since_secs: u64) -> Result<i32> {
     for e in &atts {
         let ann_id = e.tags.event_ids().next().copied();
         let Some((ann_ev, ann)) = ann_id.and_then(|id| by_id.get(&id)) else {
-            println!(
-                "attestation {} references an announcement not fetched (older than --since-secs?)",
-                e.id
-            );
+            println!("attestation {} references an announcement not fetched (older than --since-secs?)", e.id);
             continue;
         };
         match nip88::verify_attestation(e, ann_ev, ann) {
