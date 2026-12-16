@@ -401,7 +401,7 @@ pub(crate) fn open_state(env: &Envelope) -> Result<(String, StateMsg)> {
 /// Check that `msg` may make a Nostracle join its round, for every Nostracle alike: a start
 /// signed by its initiator, for an aligned slot of the contract and not too early. Every joining
 /// message of a `requester` round must show the conflict itself.
-fn check_start(signer: &str, msg: &StateMsg) -> Result<()> {
+pub(crate) fn check_start(signer: &str, msg: &StateMsg) -> Result<()> {
     let m = &msg.manifest;
     let (initiator, start): (String, StartMsg) =
         msg.start_env.open_any_age(KIND_START, ROUND_PATH)?;

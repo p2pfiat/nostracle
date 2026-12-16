@@ -194,7 +194,7 @@ impl Rounds {
         if self.running.lock().unwrap().contains_key(&key) {
             return Ok(None);
         }
-        let (_, msg) = round::open_state(env)?;
+        let (signer, msg) = round::open_state(env)?;
         match crate::intent::known_manifest_hash(&me.storage, &key.outpoint) {
             Some(h) => {
                 ensure!(
@@ -203,7 +203,18 @@ impl Rounds {
                 );
                 Ok(None)
             }
-            None => Ok(Some(msg.manifest)),
+            None => {
+                // before anything is looked up for it: anyone can sign terms with keys of its own
+                ensure!(
+                    msg.manifest
+                        .oracle_pubkeys_hex
+                        .iter()
+                        .any(|p| p.trim().eq_ignore_ascii_case(&me.own_hex)),
+                    "this Nostracle is not in the coin's quorum"
+                );
+                round::check_start(&signer, &msg)?;
+                Ok(Some(msg.manifest))
+            }
         }
     }
 
@@ -477,7 +488,9 @@ mod tests {
         manifest_view, test_lock_record, ExitRequest, PeerSlot, SlotState,
         REQUESTER_REPLACE_AFTER_SECS,
     };
-    use crate::intent::{answer_intent, IntentStatus, SignIntent};
+    use crate::intent::{
+        answer_intent, decide, Commitment, IntentAnswer, IntentStatus, Outcome, SignIntent,
+    };
     use crate::peer_api::DELTA_SECS;
 
     const OPENED: u64 = 1_795_000_200;
@@ -784,6 +797,182 @@ mod tests {
             assert_eq!(c, Some((SLOT, xhex(0x33))));
             assert!(!n.me.storage.is_fenced(out, SLOT));
         }
+    }
+
+    /// The answer N3 gives to `ask` when it claims to be committed to `to`.
+    fn claim(ask: &SignIntent, to: &SignIntent) -> Vec<(String, IntentAnswer)> {
+        let mut a = IntentAnswer::to_test(ask, IntentStatus::Conflict);
+        a.conflict = Some(Commitment {
+            slot: to.slot,
+            requester: to.requester.clone(),
+            evidence: SlotEvidence::of(&to.manifest),
+        });
+        vec![(xhex(0x23), a)]
+    }
+
+    /// N1 holds a later slot and promised N2 the earlier one, which N2 may have signed. A round
+    /// that keeps the later slot must not make N1 break that promise, and it still ends.
+    #[tokio::test]
+    async fn a_kept_later_slot_never_takes_over_a_promise() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = [Node::new(dir.path(), 0x21), Node::new(dir.path(), 0x22)];
+        let (early, late) = (request(0x33, SLOT), request(0x33, SLOT + 600));
+        nodes[0].lock(0x21, &late);
+        nodes[1].lock(0x22, &early);
+        let out = &early.vtxo_outpoint;
+        let st = &nodes[0].me.storage;
+        let ask = intent(&early, 0x22, &prices(SLOT).await);
+        let a = answer_intent(st, &nodes[0].rounds, &ask, &xhex(0x22), &xhex(0x21));
+        assert_eq!(a.status, IntentStatus::Ok, "{}", a.reason);
+        let st2 = &nodes[1].me.storage;
+        st2.commit_slot(out, SLOT, &xhex(0x33)).unwrap();
+
+        let later = intent(&late, 0x21, &prices(SLOT + 600).await);
+        let shown = SlotEvidence::of(&later.manifest);
+        let t = SLOT + 1_300;
+        let first = nodes[0]
+            .rounds
+            .begin(
+                &nodes[0].me,
+                &later.manifest,
+                SLOT + 600,
+                Reason::SubQuorum,
+                &shown,
+                t,
+            )
+            .unwrap();
+        run(&nodes, first, t); // also checks that it ends
+        for n in &nodes {
+            let st = &n.me.storage;
+            assert!(st.kept_with_prices(out, SLOT + 600));
+            assert_eq!(st.commitment(out), Some((SLOT, xhex(0x33))));
+            assert!(!st.is_fenced(out, SLOT + 600));
+        }
+        // N2 goes on with the slot it was promised
+        let a = answer_intent(st, &nodes[0].rounds, &ask, &xhex(0x22), &xhex(0x21));
+        assert_eq!(a.status, IntentStatus::Ok, "{}", a.reason);
+    }
+
+    /// N3 answers every intent with a later slot that has its evidence. Once a round kept the
+    /// earlier slot, that is no reason any more.
+    #[tokio::test]
+    async fn a_later_slot_does_not_block_a_kept_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = [Node::new(dir.path(), 0x21), Node::new(dir.path(), 0x22)];
+        let (early, late) = (request(0x33, SLOT), request(0x33, SLOT + 600));
+        nodes[0].lock(0x21, &early);
+        let ask = intent(&early, 0x21, &prices(SLOT).await);
+        let later = intent(&late, 0x22, &prices(SLOT + 600).await);
+        let st = &nodes[0].me.storage;
+        let says = claim(&ask, &later);
+        assert!(matches!(
+            decide(&ask, &says, &[], st),
+            Outcome::Conflict(c) if c.slot == SLOT + 600
+        ));
+        let t = SLOT + 700;
+        let shown = SlotEvidence::of(&ask.manifest);
+        let first = nodes[0]
+            .rounds
+            .begin(
+                &nodes[0].me,
+                &ask.manifest,
+                SLOT,
+                Reason::SubQuorum,
+                &shown,
+                t,
+            )
+            .unwrap();
+        run(&nodes, first, t);
+        assert_eq!(decide(&ask, &says, &[], st), Outcome::Sign);
+        // an earlier slot still is one
+        let says = claim(&later, &ask);
+        let o = decide(&later, &says, &[], &nodes[1].me.storage);
+        assert!(matches!(o, Outcome::Conflict(c) if c.slot == SLOT));
+    }
+
+    /// After a `requester` round, the party it did not pick is no reason either, and no other
+    /// round on the slot changes the pick.
+    #[tokio::test]
+    async fn the_other_requester_does_not_block_the_picked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (request(0x33, SLOT), request(0x44, SLOT));
+        let proofs = prices(SLOT).await;
+        let (ia, ib) = (intent(&a, 0x21, &proofs), intent(&b, 0x22, &proofs));
+        let (lo, hi) = if ia.requester < ib.requester {
+            (ia, ib)
+        } else {
+            (ib, ia)
+        };
+        let out = &a.vtxo_outpoint;
+        for (i, (picked, other)) in [(&lo, &hi), (&hi, &lo)].into_iter().enumerate() {
+            let st = FileStorage::open(dir.path().join(format!("{i}.json"))).unwrap();
+            let mut earlier = IntentAnswer::to_test(picked, IntentStatus::Earlier);
+            earlier.lock_records = vec![test_lock_record(&b, 0x23), test_lock_record(&a, 0x23)];
+            earlier.lock_records.sort_by_key(|r| {
+                crate::intent::peer_lock_record(&picked.manifest, &xhex(0x23), r)
+                    .is_none_or(|(_, who)| who != other.requester)
+            });
+            let known = &other.manifest.lock_records;
+            let says = [(xhex(0x23), earlier)];
+            assert!(matches!(
+                decide(picked, &claim(picked, other), &[], &st),
+                Outcome::Conflict(_)
+            ));
+            if other.requester < picked.requester {
+                assert!(matches!(
+                    decide(picked, &says, known, &st),
+                    Outcome::Earlier { slot: SLOT, .. }
+                ));
+            }
+            let keep = |r: &SignIntent| RoundOutcome::Keep {
+                requester: r.requester.clone(),
+                priced: true,
+            };
+            let key = |reason| key_of(&picked.manifest, SLOT, reason);
+            let none = SlotEvidence::default();
+            st.apply_round(&key(Reason::Requester), &keep(picked), &none)
+                .unwrap();
+            st.apply_round(&key(Reason::SubQuorum), &keep(other), &none)
+                .unwrap();
+            assert_eq!(st.commitment(out), Some((SLOT, picked.requester.clone())));
+            assert_eq!(
+                decide(picked, &claim(picked, other), &[], &st),
+                Outcome::Sign
+            );
+            assert_eq!(decide(picked, &says, known, &st), Outcome::Sign);
+            // the one that lost is still refused
+            assert!(matches!(
+                decide(other, &claim(other, picked), &[], &st),
+                Outcome::Conflict(_)
+            ));
+        }
+    }
+
+    /// Terms that anyone could sign with keys of its own lead to no lookup of their coin.
+    #[test]
+    fn a_stranger_cannot_make_this_nostracle_look_up_a_coin() {
+        let dir = tempfile::tempdir().unwrap();
+        let n1 = Node::new(dir.path(), 0x21);
+        let req = request(0x33, SLOT);
+        let none = SlotEvidence::default();
+        let first = n1
+            .rounds
+            .begin(
+                &n1.me,
+                &manifest_view(&req),
+                SLOT,
+                Reason::SubQuorum,
+                &none,
+                SLOT + 700,
+            )
+            .unwrap();
+        let n2 = Node::new(dir.path(), 0x22);
+        assert!(n2.rounds.unknown_coin(&n2.me, &first[0].env).is_ok());
+        let outside = Node::new(dir.path(), 0x24);
+        assert!(outside
+            .rounds
+            .unknown_coin(&outside.me, &first[0].env)
+            .is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -3197,7 +3197,8 @@ pub(crate) mod tests {
             decide(&intent, &[(n2.clone(), e.clone())], &[], &sender),
             Outcome::Earlier {
                 slot: earlier_slot,
-                requester: xhex(0x33)
+                requester: xhex(0x33),
+                records: vec![]
             }
         );
         // an `earlier` that its own record does not back is ignored
@@ -3392,24 +3393,27 @@ pub(crate) mod tests {
         assert_eq!(e.status, IntentStatus::Earlier, "{}", e.reason);
         assert!(!st.is_committed(&lo.vtxo_outpoint, slot));
         let sender = FileStorage::open(dir.path().join("sender.json")).unwrap();
-        let lower = Outcome::Earlier {
-            slot,
-            requester: lo_key.clone(),
+        // and it carries the `Cert_2`, to start a round with
+        let lower = |o: Outcome| match o {
+            Outcome::Earlier {
+                slot: s,
+                requester,
+                records,
+            } => {
+                assert_eq!((s, &requester), (slot, &lo_key));
+                let n = cert_peers(&with_n3.manifest, slot, &lo_key, "", &records).len();
+                assert_eq!(n, 2);
+            }
+            o => panic!("{o:?}"),
         };
-        assert_eq!(
-            decide(&with_n3, &[(n2.clone(), e.clone())], &[], &sender),
-            lower
-        );
+        lower(decide(&with_n3, &[(n2.clone(), e.clone())], &[], &sender));
         // the record may also come from a peer's coin view (B0) rather than the intent
-        assert_eq!(
-            decide(
-                &intent,
-                &[(n2.clone(), e.clone())],
-                &[test_lock_record(&lo, 0x23)],
-                &sender
-            ),
-            lower
-        );
+        lower(decide(
+            &intent,
+            &[(n2.clone(), e.clone())],
+            &[test_lock_record(&lo, 0x23)],
+            &sender,
+        ));
         // without N3's record, the answerer's alone is no `Cert_2`
         assert_eq!(decide(&intent, &[(n2, e)], &[], &sender), Outcome::Sign);
     }

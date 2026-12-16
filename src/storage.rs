@@ -238,6 +238,18 @@ impl State {
             .copied()
             .find(|c| *c != slot && !fenced.is_some_and(|f| f.contains(c)))
     }
+
+    /// The requester a `requester` round picked for `slot`.
+    fn picked(&self, key: &str, slot: u64) -> Option<&String> {
+        self.rounds.get(key)?.iter().find_map(|r| match &r.outcome {
+            RoundOutcome::Keep { requester, .. }
+                if r.key.slot == slot && r.key.reason == crate::round::Reason::Requester =>
+            {
+                Some(requester)
+            }
+            _ => None,
+        })
+    }
 }
 
 impl FileStorage {
@@ -577,12 +589,18 @@ impl FileStorage {
     /// Store what a round decided, and do it, in one write (part C, 3.4): fence the slot, or
     /// commit it for the requester the round kept.
     ///
-    /// A round may move a commitment to the other requester, never once this Nostracle signed. Anything that contradicts what it already did is refused and nothing is
-    /// written: that cannot happen while the honest Nostracles reach each other, so it fails
-    /// closed.
+    /// A round may move a commitment to the other requester, never once this Nostracle signed.
+    /// Anything that contradicts what it already did is refused and nothing is written: that
+    /// cannot happen while the honest Nostracles reach each other, so it fails closed.
     ///
-    /// A slot that is kept with its prices also takes the place of an unsigned commitment to
-    /// another slot of the coin.
+    /// A slot that is kept with its prices also takes the place of an unsigned commitment to a
+    /// later slot of the coin: the earliest slot wins. Never of one to an earlier slot, which a
+    /// peer may have signed on this Nostracle's word. The outcome is then stored, so the round
+    /// ends, but this Nostracle stays committed to the earlier slot
+    /// (Antigravity's review of PR 45).
+    ///
+    /// Of two rounds that kept the slot for different requesters, the `requester` round counts,
+    /// whichever came last: every honest Nostracle then ends at the same one.
     pub fn apply_round(
         &self,
         round: &RoundKey,
@@ -613,6 +631,13 @@ impl FileStorage {
             .get(&key)
             .filter(|l| l.target_slot_epoch == slot && st.dispute_locks.contains_key(&key))
             .map(|l| l.requester_pubkey_hex.trim().to_lowercase());
+        let signed_slot = st
+            .exit_locks
+            .get(&key)
+            .filter(|_| st.dispute_locks.contains_key(&key))
+            .map(|l| l.target_slot_epoch);
+        let promised = st.other_commitment(&key, slot);
+        let holds_earlier = signed_slot.into_iter().chain(promised).any(|s| s < slot);
         match outcome {
             RoundOutcome::Fence => anyhow::ensure!(
                 !committed && signed_for.is_none(),
@@ -623,6 +648,7 @@ impl FileStorage {
                     !fenced,
                     "a round kept slot {slot} of {key}, which is fenced here"
                 );
+                let requester = st.picked(&key, slot).unwrap_or(requester);
                 anyhow::ensure!(
                     signed_for
                         .as_ref()
@@ -631,8 +657,8 @@ impl FileStorage {
                     signed_for.as_deref().unwrap_or_default()
                 );
                 anyhow::ensure!(
-                    !priced || signed_for.is_some() || !st.dispute_locks.contains_key(&key),
-                    "a round kept slot {slot} of {key}; another slot is signed here"
+                    !priced || signed_slot.is_none_or(|s| s <= slot),
+                    "a round kept slot {slot} of {key}; a later slot is signed here"
                 );
             }
         }
@@ -641,10 +667,14 @@ impl FileStorage {
             RoundOutcome::Fence => {
                 st.fences.entry(key.clone()).or_default().insert(slot);
             }
+            RoundOutcome::Keep { priced: true, .. } if holds_earlier => {
+                log::warn!("{key}: a round kept slot {slot}, but an earlier one is committed here");
+            }
             RoundOutcome::Keep {
                 requester,
                 priced: true,
             } => {
+                let requester = st.picked(&key, slot).unwrap_or(requester).clone();
                 if let Some(c) = st.other_commitment(&key, slot) {
                     log::info!("{key}: a round moved the commitment from slot {c} to {slot}");
                     if let Some(all) = st.committed.get_mut(&key) {
@@ -726,6 +756,24 @@ impl FileStorage {
             .cloned()
             .unwrap_or_default();
         Some((slot, requester))
+    }
+
+    /// Whether a round kept `slot` of `vtxo_outpoint` with its prices. Every honest Nostracle is
+    /// then committed to it or to an earlier slot, never to a later one.
+    pub fn kept_with_prices(&self, vtxo_outpoint: &str, slot: u64) -> bool {
+        self.rounds_for(vtxo_outpoint).iter().any(|r| {
+            r.key.slot == slot && matches!(r.outcome, RoundOutcome::Keep { priced: true, .. })
+        })
+    }
+
+    /// The requester that a `requester` round picked for `slot` of `vtxo_outpoint`, if one ran.
+    pub fn picked_requester(&self, vtxo_outpoint: &str, slot: u64) -> Option<String> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state
+            .lock()
+            .unwrap()
+            .picked(&key, slot)
+            .map(|r| r.trim().to_lowercase())
     }
 
     /// The rounds decided for `vtxo_outpoint` (part C).

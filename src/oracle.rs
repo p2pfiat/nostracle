@@ -1341,13 +1341,26 @@ impl Service {
                 "asking the other Nostracles first (sign-intent); retry in a minute"
             )),
             // a round clears the earlier slot, or keeps it: then this Nostracle joins it
-            Some(Outcome::Earlier { slot, requester }) => {
-                // the other requester's `Cert_2` on this very slot: this lock has to join it
-                anyhow::ensure!(
-                    slot < lock.target_slot_epoch,
-                    "a peer holds slot {slot} for {requester}; not signing it for {}",
-                    lock.requester_pubkey_hex
-                );
+            Some(Outcome::Earlier {
+                slot,
+                requester,
+                records,
+            }) => {
+                // The other requester's `Cert_2` on this very slot. This lock may join it; a round
+                // picks one of the two, so a peer cannot hold up the signature by only showing it.
+                if slot == lock.target_slot_epoch {
+                    let mut both = own_evidence;
+                    both.add(&SlotEvidence {
+                        lock_records: records,
+                        slot_attestations: vec![],
+                    });
+                    let reason = Some(crate::round::Reason::Requester);
+                    let err = self.settle_by_round(ctx, req, slot, reason, &both);
+                    return Err(err.context(format!(
+                        "a peer holds slot {slot} for {requester}; not signing it for {}",
+                        lock.requester_pubkey_hex
+                    )));
+                }
                 Err(self
                     .settle_by_round(ctx, req, slot, None, &SlotEvidence::default())
                     .context(format!(
