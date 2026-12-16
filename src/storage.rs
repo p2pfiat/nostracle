@@ -109,8 +109,9 @@ struct State {
 pub struct CoinRecords {
     /// The contract terms, as both parties signed them (without lock records and attestations).
     pub manifest: DisputeRequest,
-    /// Its own signed records for the coin, as Nostr event JSON.
-    pub records: BTreeSet<String>,
+    /// Its own signed records for the coin, as Nostr event JSON, per logical key
+    /// (`8882|slot|requester`, `8881|leaf|stage`): signed once, sent again after a restart.
+    pub records: BTreeMap<String, String>,
 }
 
 pub struct FileStorage {
@@ -320,6 +321,25 @@ impl FileStorage {
                 return Ok(existing.clone());
             }
         }
+        // Part C: under one lock with the write, so a fence or commit taken meanwhile is seen
+        // (Antigravity's review of PR 41). Never a lock on a fenced slot, never a fence on, or a
+        // move off, a committed slot.
+        let fenced = st.fences.get(&key);
+        let committed = st.committed.get(&key);
+        anyhow::ensure!(
+            !fenced.is_some_and(|f| f.contains(&lock.target_slot_epoch)),
+            "slot {} of {key} is fenced",
+            lock.target_slot_epoch
+        );
+        let moved_off = st
+            .exit_locks
+            .get(&key)
+            .map(|e| e.target_slot_epoch)
+            .filter(|s| replace && *s != lock.target_slot_epoch);
+        if let Some(c) = committed {
+            let hit = fence.iter().chain(moved_off.iter()).find(|s| c.contains(s));
+            anyhow::ensure!(hit.is_none(), "slot {} of {key} is committed", hit.unwrap());
+        }
         if !fence.is_empty() {
             st.fences
                 .entry(key.clone())
@@ -371,12 +391,14 @@ impl FileStorage {
             .is_some_and(|c| c.contains(&slot))
     }
 
-    /// Keep a signed record this Nostracle published for `vtxo_outpoint`, with the coin's terms
-    /// (part C). The lock records and attestations of `manifest` are not kept with the terms.
+    /// Keep a signed record this Nostracle published for `vtxo_outpoint` under `record_key`, with
+    /// the coin's terms (part C). The lock records and attestations of `manifest` are not kept
+    /// with the terms. A record already kept under that key stays.
     pub fn keep_coin_record(
         &self,
         vtxo_outpoint: &str,
         manifest: &DisputeRequest,
+        record_key: &str,
         record_json: &str,
     ) -> Result<()> {
         let key = vtxo_outpoint.trim().to_lowercase();
@@ -386,12 +408,27 @@ impl FileStorage {
         terms.slot_attestations.clear();
         let coin = st.coins.entry(key).or_insert_with(|| CoinRecords {
             manifest: terms,
-            records: BTreeSet::new(),
+            records: BTreeMap::new(),
         });
-        if coin.records.insert(record_json.to_string()) {
+        if !coin.records.contains_key(record_key) {
+            coin.records
+                .insert(record_key.to_string(), record_json.to_string());
             self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(())
+    }
+
+    /// The record kept under `record_key` for `vtxo_outpoint` (part C), if any.
+    pub fn coin_record(&self, vtxo_outpoint: &str, record_key: &str) -> Option<String> {
+        let key = vtxo_outpoint.trim().to_lowercase();
+        self.state
+            .lock()
+            .unwrap()
+            .coins
+            .get(&key)?
+            .records
+            .get(record_key)
+            .cloned()
     }
 
     /// What this Nostracle keeps of `vtxo_outpoint` for its peers (part C).

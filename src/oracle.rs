@@ -1216,7 +1216,7 @@ impl Service {
             };
             // The peers' records for the requested slot may make a `Cert_2`, so this Nostracle
             // can join it late (draft 5, P3).
-            // All of them: a later record of a peer shows that it moved off a slot (P5).
+            // All of them: each valid record counts in a `Cert_2` (part C, 3.5).
             for p in peer_locks.iter().flatten() {
                 if !rpc.params.lock_records.contains(&p.record_json) {
                     rpc.params.lock_records.push(p.record_json.clone());
@@ -1671,15 +1671,28 @@ impl Service {
         if self.published_exit_reqs.borrow().contains(&key) {
             return;
         }
-        let ev = EventBuilder::new(Kind::Custom(blind::KIND_EXIT_REQUEST), content)
-            .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
-            .sign_with_keys(&self.oracle.nostr_keys());
+        // part C: kept per coin, to serve peers directly (`GET /v1/coins`); signed once
+        let record_key = format!(
+            "8882|{}|{}",
+            lock.target_slot_epoch, lock.requester_pubkey_hex
+        );
+        let ev = match self
+            .oracle
+            .storage
+            .coin_record(&lock.vtxo_outpoint, &record_key)
+            .and_then(|j| Event::from_json(j).ok())
+        {
+            Some(kept) => Ok(kept),
+            None => EventBuilder::new(Kind::Custom(blind::KIND_EXIT_REQUEST), content)
+                .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
+                .sign_with_keys(&self.oracle.nostr_keys()),
+        };
         match ev {
             Ok(ev) => {
-                // part C: kept per coin, to serve peers directly (`GET /v1/coins`)
                 if let Err(e) = self.oracle.storage.keep_coin_record(
                     &lock.vtxo_outpoint,
                     &blind::manifest_view(req),
+                    &record_key,
                     &ev.as_json(),
                 ) {
                     log::warn!("keep exit request record: {e}");
@@ -1732,16 +1745,26 @@ impl Service {
         if self.published_sigs.borrow().contains(&key) {
             return true;
         }
-        let ev = EventBuilder::new(Kind::Custom(dispute::KIND_DISPUTE_SIGNATURE), content)
-            .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
-            .sign_with_keys(&self.oracle.nostr_keys());
+        let record_key = format!("8881|{}|{stage_tag}", res.leaf_hash_hex);
+        let ev = match self
+            .oracle
+            .storage
+            .coin_record(&req.vtxo_outpoint, &record_key)
+            .and_then(|j| Event::from_json(j).ok())
+        {
+            Some(kept) => Ok(kept),
+            None => EventBuilder::new(Kind::Custom(dispute::KIND_DISPUTE_SIGNATURE), content)
+                .tag(Tag::custom(TagKind::custom("x"), [outpoint]))
+                .sign_with_keys(&self.oracle.nostr_keys()),
+        };
         match ev {
             Ok(ev) => {
-                if let Err(e) =
-                    self.oracle
-                        .storage
-                        .keep_coin_record(&req.vtxo_outpoint, req, &ev.as_json())
-                {
+                if let Err(e) = self.oracle.storage.keep_coin_record(
+                    &req.vtxo_outpoint,
+                    req,
+                    &record_key,
+                    &ev.as_json(),
+                ) {
                     log::warn!("keep dispute signature record: {e}");
                 }
                 if !self.send(client, &ev).await.is_empty() {
@@ -1956,8 +1979,8 @@ pub fn status(cfg: &Config) -> Result<Status> {
 /// this one if `own`. Locks for the other party do not count: a `Cert_2` needs one requester, so
 /// they cannot make a slot signable (draft 5, P3 and P5).
 fn locks_on_slot(locks: &[PeerLock], slot: u64, holder: &str, own: bool) -> usize {
-    // only a peer's latest records count, as in `blind::cert_peers` (Antigravity's review of
-    // PR 40): otherwise a stale record could keep a slot from giving way that no `Cert_2` signs
+    // only a peer's latest records count here: this only decides whether a round may start
+    // (part C, 3.5); a `Cert_2` counts every valid record (`blind::cert_peers`)
     let mut latest: HashMap<&str, u64> = HashMap::new();
     for p in locks {
         let at = latest.entry(p.oracle.as_str()).or_insert(p.locked_at);

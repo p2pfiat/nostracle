@@ -593,6 +593,8 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             now,
         ) || (joining
             && !signed
+            && !existing_slot.committed
+            && !storage.is_committed(&req.vtxo_outpoint, existing.target_slot_epoch)
             && (existing.target_slot_epoch > req.target_slot_epoch
                 || (existing.target_slot_epoch == req.target_slot_epoch
                     && (!existing.certified
@@ -2746,6 +2748,20 @@ mod tests {
 
         assert!(moved.certified);
 
+        // Part C (Antigravity's review of PR 41): a `Cert_2` join never replaces a committed
+        // lock, for an earlier slot or for a lower requester on the same slot.
+        let n2e = FileStorage::open(dir.join("n2e.json")).unwrap();
+        evaluate_and_lock_exit_request(&sk(0x22), &lp_req, now_lp, None, &n2e).unwrap();
+        n2e.commit_slot(&lp_req.vtxo_outpoint, slot_s2).unwrap();
+        assert!(evaluate_and_lock_exit_request(&sk(0x22), &join, now_lp, None, &n2e).is_err());
+        assert!(
+            evaluate_and_lock_exit_request(&sk(0x22), &user_s2_join, now_lp, None, &n2e).is_err()
+        );
+        let kept = n2e.get_exit_lock(&lp_req.vtxo_outpoint).unwrap();
+        assert_eq!(kept.target_slot_epoch, slot_s2);
+        assert_eq!(kept.requester_pubkey_hex, xhex(0x44));
+        assert!(!n2e.is_fenced(&lp_req.vtxo_outpoint, slot_s2));
+
         // No flip-flop (Antigravity's re-review of PR 39): a malicious N3 that locked S2 for both
         // parties gives each a `Cert_2` with an honest peer. However the two are sent, in any
         // order and as often as anyone likes, N2 ends on the lower requester pubkey and stays.
@@ -2893,7 +2909,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("n1.json");
         let opened = 1_795_000_000u64;
-        let slot = opened + 3 * 86_400;
+        let slot = (opened + 3 * 86_400) / 600 * 600;
         let (req, _) =
             make_v6_exit_request("short", "USD", 0x33, opened, opened + 30 * 86_400, slot);
         let out = req.vtxo_outpoint.clone();
@@ -2905,8 +2921,45 @@ mod tests {
             assert!(st.commit_slot(&out, slot + 600).is_err());
             let mut view = manifest_view(&req);
             view.lock_records = vec![test_lock_record(&req, 0x21)];
-            st.keep_coin_record(&out, &view, "{\"kind\":8882}").unwrap();
-            st.keep_coin_record(&out, &view, "{\"kind\":8882}").unwrap();
+            st.keep_coin_record(&out, &view, "8882|1", "{\"kind\":8882}")
+                .unwrap();
+            // a record signed again under the same key does not grow the store
+            st.keep_coin_record(&out, &view, "8882|1", "{\"kind\":8882,\"again\":1}")
+                .unwrap();
+
+            // `fence_and_lock` checks under the same lock as its write: never a lock on a
+            // fenced slot, never a fence on or a move off a committed slot.
+            let lock_on = |s: u64| ExitRequestLock {
+                target_slot_epoch: s,
+                ..evaluate_and_lock_exit_request(
+                    &sk(0x21),
+                    &req,
+                    slot - 60,
+                    None,
+                    &FileStorage::open(dir.join(format!("tmp-{s}.json"))).unwrap(),
+                )
+                .unwrap()
+            };
+            let held = FileStorage::open(dir.join("held.json")).unwrap();
+            held.fence_and_lock(&out, lock_on(slot), true, &[]).unwrap();
+            held.commit_slot(&out, slot).unwrap();
+            assert!(held
+                .fence_and_lock(&out, lock_on(slot + 600), true, &[])
+                .is_err());
+            assert!(held
+                .fence_and_lock(&out, lock_on(slot), true, &[slot])
+                .is_err());
+            held.fence_slot(&out, slot + 1_200).unwrap();
+            assert!(held
+                .fence_and_lock(&out, lock_on(slot + 1_200), false, &[])
+                .is_ok()); // not replacing: the existing lock is returned unchanged
+            assert_eq!(held.get_exit_lock(&out).unwrap().target_slot_epoch, slot);
+            let fresh = FileStorage::open(dir.join("fresh.json")).unwrap();
+            fresh.fence_slot(&out, slot).unwrap();
+            assert!(fresh
+                .fence_and_lock(&out, lock_on(slot), false, &[])
+                .is_err());
+            assert!(fresh.get_exit_lock(&out).is_none());
         }
         let st = FileStorage::open(&path).unwrap();
         assert!(st.is_committed(&out, slot));
@@ -2914,6 +2967,10 @@ mod tests {
         assert!(st.is_fenced(&out, slot + 600));
         let coin = st.coin_records(&out.to_uppercase()).unwrap();
         assert_eq!(coin.records.len(), 1);
+        assert_eq!(
+            st.coin_record(&out, "8882|1").as_deref(),
+            Some("{\"kind\":8882}")
+        );
         assert!(coin.manifest.lock_records.is_empty());
         assert_eq!(coin.manifest.vtxo_outpoint, req.vtxo_outpoint);
         let _ = std::fs::remove_dir_all(&dir);
