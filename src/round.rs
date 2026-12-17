@@ -156,7 +156,7 @@ pub fn earliest_start(manifest: &DisputeRequest, slot: u64, reason: Reason) -> u
 
 /// The facts of a slot that the messages of a round show. Bounded: at most one lock per
 /// (Nostracle, party), two prices per Nostracle and one commitment per (Nostracle, party).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     /// (Nostracle, requester) of the valid lock records on the slot.
     locks: BTreeSet<(String, String)>,
@@ -440,8 +440,8 @@ pub enum Action {
     Decided(RoundOutcome),
 }
 
-/// One running round.
-#[derive(Debug, Clone)]
+/// One running round. Stored as it is, so a short restart does not lose it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Round {
     key: RoundKey,
     start: Start,
@@ -751,6 +751,28 @@ pub fn sign_outcome(
         outcome: outcome.clone(),
     };
     Envelope::sign(secret, KIND_OUTCOME, ROUND_PATH, &msg, now)
+}
+
+/// The parts of `evidence` that show something about `slot`, as a state message would carry them,
+/// and the parties it makes a `Cert_2` for.
+pub fn checked_evidence(
+    manifest: &DisputeRequest,
+    slot: u64,
+    evidence: &SlotEvidence,
+) -> (SlotEvidence, Vec<String>) {
+    let statement = Statement {
+        lock_records: evidence.lock_records.clone(),
+        slot_attestations: evidence.slot_attestations.clone(),
+        committed_for: None,
+    }
+    .tidy(manifest, slot);
+    let mut facts = Facts::default();
+    facts.add(manifest, slot, "", &statement);
+    let evidence = SlotEvidence {
+        lock_records: statement.lock_records,
+        slot_attestations: statement.slot_attestations,
+    };
+    (evidence, facts.certified(manifest))
 }
 
 /// Whether the slot of `evidence` has a `Cert_2` for `requester` and its prices.

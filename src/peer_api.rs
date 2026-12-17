@@ -345,6 +345,17 @@ async fn sign_intent(State(st): State<ApiState>, Json(env): Json<Envelope>) -> A
     if intent.created_at != env.served_at {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // Away before, and not caught up: no answer yet. The sender asks again until Δ passed.
+    if let Some((ctx, calls)) = &st.peers {
+        // only for the contract this Nostracle locked: any other gets `invalid` below
+        let terms = &intent.manifest;
+        if crate::intent::knows_contract(&st.storage, terms)
+            && !ctx.rounds.is_current(&ctx.me(), terms, now)
+        {
+            calls.catch_up(ctx, terms, now);
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
     let rounds = st
         .peers
         .as_ref()
@@ -367,6 +378,9 @@ async fn round(
     let (ctx, calls) = st.peers.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let no_use = |e: anyhow::Error| {
         log::info!("{} from {}: {e:#}", env.kind, env.signer);
+        if e.is::<crate::rounds::NotStored>() {
+            return StatusCode::SERVICE_UNAVAILABLE; // send it again
+        }
         StatusCode::BAD_REQUEST
     };
     let me = ctx.me();
@@ -409,14 +423,20 @@ async fn coin(State(st): State<ApiState>, Path(outpoint): Path<String>) -> ApiRe
     if !valid_outpoint(&outpoint) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let s = &st.storage;
+    let view = coin_view(&st.storage, &outpoint);
+    st.signed("coin", &coin_path(&outpoint), &view)
+}
+
+/// What this Nostracle shows of a coin.
+pub fn coin_view(s: &FileStorage, outpoint: &str) -> CoinView {
+    let outpoint = outpoint.trim().to_lowercase();
     let kept = s.coin_records(&outpoint);
     let exit_lock = s.get_exit_lock(&outpoint);
     let frozen = match (&kept, &exit_lock) {
         (Some(k), Some(l)) => s.frozen_sets_for(&k.manifest.currency, l.target_slot_epoch),
         _ => BTreeMap::new(),
     };
-    let view = CoinView {
+    CoinView {
         outpoint: outpoint.clone(),
         exit_lock,
         fences: s.fences_for(&outpoint),
@@ -430,8 +450,7 @@ async fn coin(State(st): State<ApiState>, Path(outpoint): Path<String>) -> ApiRe
         frozen,
         rounds: s.rounds_for(&outpoint),
         evidence: s.all_evidence(&outpoint),
-    };
-    st.signed("coin", &coin_path(&outpoint), &view)
+    }
 }
 
 async fn slot(

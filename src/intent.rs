@@ -27,6 +27,10 @@ pub const SIGN_INTENT_PATH: &str = "/v1/sign-intent";
 pub const OUTCOME_TTL_SECS: u64 = 600;
 /// The same for a reason not to sign: a round may take it away.
 pub const REFUSAL_TTL_SECS: u64 = 60;
+/// Coins a Nostracle catches up on at the same time by itself; requests may add some.
+const CATCH_UP_AT_ONCE: usize = 8;
+/// How long it waits for its own answer through Tor.
+const REACH_SECS: u64 = 10;
 /// How long a peer's coin view counts for B0.
 pub const VIEW_TTL_SECS: u64 = 600;
 /// How long a peer's address is reused before it is looked up again.
@@ -214,6 +218,12 @@ pub(crate) fn known_manifest_hash(storage: &FileStorage, outpoint: &str) -> Opti
         .map(|c| manifest_hash(&c.manifest))
 }
 
+/// Whether `manifest` is the contract this Nostracle locked its coin for.
+pub fn knows_contract(storage: &FileStorage, manifest: &DisputeRequest) -> bool {
+    known_manifest_hash(storage, &manifest.vtxo_outpoint)
+        .is_some_and(|h| h == manifest_hash(manifest))
+}
+
 /// The receiver's side of B1.
 ///
 /// It answers only for a coin it locked itself, and only for the contract it locked it for:
@@ -254,6 +264,13 @@ pub fn answer_intent(
     if let Some(env) = rounds.running(&outpoint, intent.slot) {
         let mut answer = IntentAnswer::to(intent, IntentStatus::InRound, "a round runs on it");
         answer.round = Some(env);
+        return answer;
+    }
+    if let Some(claim) = storage.doubt_on(&outpoint, intent.slot) {
+        // one word: the sender counts it only together with another
+        let reason = "a peer says it was fenced while this Nostracle was away";
+        let mut answer = IntentAnswer::to(intent, IntentStatus::Fenced, reason);
+        answer.rounds = vec![claim];
         return answer;
     }
     let proven = rounds::proven_fences(storage, &intent.manifest, intent.slot);
@@ -467,6 +484,10 @@ struct PeerCallsInner {
     addresses: HashMap<String, (u64, String)>,
     /// B0 fetches running, per outpoint.
     fetching: HashMap<String, u64>,
+    /// Catching up, per outpoint: since when, and whether this Nostracle knew the coin.
+    catching_up: HashMap<String, (u64, bool)>,
+    /// When it last tried to, per outpoint.
+    tried: HashMap<String, u64>,
 }
 
 fn intent_key(outpoint: &str, slot: u64, requester: &str) -> String {
@@ -488,6 +509,8 @@ pub struct PeerCtx {
     /// `peer_api.peers`: addresses from the config, which win over the address events.
     pub overrides: HashMap<String, String>,
     pub rounds: Rounds,
+    /// This Nostracle's own onion address, to see whether its peers can reach it.
+    pub own_url: Option<String>,
     /// To check a coin that a peer's round names and this Nostracle does not know.
     pub chain: Arc<crate::chain::Chain>,
 }
@@ -539,6 +562,12 @@ impl PeerCalls {
             let outcome = match outcome {
                 Outcome::Wait => None,
                 _ if in_round => None,
+                _ if !ctx
+                    .rounds
+                    .is_current(&ctx.me(), &intent.manifest, crate::oracle::now()) =>
+                {
+                    None
+                }
                 o => settle_outcome(&ctx.storage, &intent, o),
             };
             let intents = &mut calls.inner.lock().unwrap().intents;
@@ -656,9 +685,131 @@ impl PeerCalls {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             timer.tick().await;
-            let out = ctx.rounds.tick(&ctx.me(), crate::oracle::now());
+            let now = crate::oracle::now();
+            let out = ctx.rounds.tick(&ctx.me(), now);
             self.send_rounds(ctx, out);
+            for terms in self.next_to_catch_up(ctx, now) {
+                self.catch_up(ctx, &terms, now);
+            }
         }
+    }
+
+    /// Note every few seconds that this Nostracle is up and that its peers can reach it: it reads
+    /// its own `/v1/info` through Tor. Until the process ends.
+    pub async fn watch_reach(&self, ctx: &PeerCtx) {
+        loop {
+            let at = crate::oracle::now();
+            let reached = match &ctx.own_url {
+                None => Ok(()),
+                Some(url) => {
+                    let limit = Duration::from_secs(REACH_SECS);
+                    tokio::time::timeout(limit, reach(&ctx.http, url, &ctx.own_hex))
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in {REACH_SECS} s")))
+                }
+            };
+            let noted = reached.and_then(|()| {
+                ctx.rounds.alive(&ctx.me(), at, crate::oracle::now())?;
+                Ok(())
+            });
+            if let Err(e) = noted {
+                log::warn!("peers may not reach this Nostracle: {e:#}");
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
+    /// The coins to catch up on now: those with a decided round that waits for it, then the ones
+    /// tried longest ago, so coins whose peers are gone do not hold up the others.
+    fn next_to_catch_up(&self, ctx: &PeerCtx, now: u64) -> Vec<DisputeRequest> {
+        let mut coins = ctx.rounds.waiting(&ctx.me(), now);
+        let behind = ctx.storage.coins_behind();
+        if coins.is_empty() && behind.is_empty() {
+            return coins;
+        }
+        let inner = self.inner.lock().unwrap();
+        let tried = |m: &DisputeRequest| {
+            let key = m.vtxo_outpoint.trim().to_lowercase();
+            inner.tried.get(&key).copied().unwrap_or(0)
+        };
+        coins.extend(behind);
+        coins.sort_by_key(tried);
+        let busy = inner.catching_up.values().filter(|(_, known)| *known);
+        coins.truncate(CATCH_UP_AT_ONCE.saturating_sub(busy.count()));
+        coins
+    }
+
+    /// Read what the peers decided on a coin (`Rounds::catch_up`), in a task of its own. Not
+    /// before the rounds that this Nostracle missed have ended. A coin it does not know is looked
+    /// up first, and has its own limit: strangers can ask for made-up ones
+    /// (Antigravity's review of PR 46).
+    pub fn catch_up(&self, ctx: &PeerCtx, manifest: &DisputeRequest, now: u64) {
+        let outpoint = manifest.vtxo_outpoint.trim().to_lowercase();
+        let known = knows_contract(&ctx.storage, manifest);
+        let (absence, back_at) = ctx.storage.last_absence();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            // twice Δ: also the pause after a try that no peer answered
+            inner
+                .catching_up
+                .retain(|_, (at, _)| now <= at.saturating_add(2 * peer_api::DELTA_SECS));
+            let busy = inner.catching_up.values().filter(|(_, k)| *k == known);
+            let limit = if known { 4 } else { 1 } * CATCH_UP_AT_ONCE;
+            if now <= back_at.saturating_add(rounds::SETTLE_SECS)
+                || busy.count() >= limit
+                || inner.catching_up.contains_key(&outpoint)
+            {
+                return;
+            }
+            inner.catching_up.insert(outpoint.clone(), (now, known));
+            inner.tried.retain(|_, at| now <= at.saturating_add(86_400));
+            inner.tried.insert(outpoint.clone(), now);
+        }
+        let (calls, ctx, manifest) = (self.clone(), ctx.clone(), manifest.clone());
+        tokio::spawn(async move {
+            let done = || calls.inner.lock().unwrap().catching_up.remove(&outpoint);
+            if !known {
+                if let Err(e) = ctx.chain.check_coin(&manifest).await {
+                    log::info!("not catching up on {outpoint}: {e:#}");
+                    done();
+                    return;
+                }
+            }
+            let reads = peers_of(&manifest, &ctx.own_hex).into_iter().map(|peer| {
+                let (calls, ctx, outpoint) = (calls.clone(), ctx.clone(), outpoint.clone());
+                async move {
+                    let delta = Duration::from_secs(peer_api::DELTA_SECS);
+                    tokio::time::timeout(delta, async {
+                        loop {
+                            if let Some(url) = calls.address_of(&ctx, &peer).await {
+                                match get_coin(&ctx.http, &url, &peer, &outpoint).await {
+                                    Ok(view) => return (peer, view),
+                                    Err(e) => log::info!("coin view of {peer}: {e:#}"),
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                    })
+                    .await
+                    .ok()
+                }
+            });
+            let views: Vec<_> = join_spawned(reads).await.into_iter().flatten().collect();
+            let now = crate::oracle::now();
+            if ctx.storage.last_absence().0 != absence {
+                // away again meanwhile: what it read may be too old
+                done();
+                return;
+            }
+            match ctx.rounds.catch_up(&ctx.me(), &manifest, &views, now) {
+                Ok(out) => {
+                    log::info!("caught up on {outpoint}");
+                    calls.send_rounds(&ctx, out);
+                    done();
+                }
+                Err(e) => log::warn!("catching up on {outpoint}: {e:#}"),
+            }
+        });
     }
 
     /// The lock records of the peers' fresh coin views for `req`'s coin (without fenced slots),
@@ -878,6 +1029,15 @@ pub async fn post_intent(
         crate::oracle::now(),
     )?;
     Ok(serde_json::from_value(v)?)
+}
+
+/// Whether `url` answers as `own_hex`.
+async fn reach(http: &reqwest::Client, url: &str, own_hex: &str) -> Result<()> {
+    let path = "/v1/info";
+    let url = format!("{}{path}", url.trim_end_matches('/'));
+    let env = read_envelope(http.get(url).send().await?).await?;
+    peer_api::open(&env, "info", path, Some(own_hex), crate::oracle::now())?;
+    Ok(())
 }
 
 /// `POST /v1/round` to the peer at `url`. `Ok` once it has the message, also when it has no use

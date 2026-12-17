@@ -178,7 +178,7 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            svc.spawn_peer_api();
+            svc.spawn_peer_api()?;
             let mut notifications = svc.subscribe_incoming().await?;
             let mut tick_interval = tokio::time::interval(tick);
             tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

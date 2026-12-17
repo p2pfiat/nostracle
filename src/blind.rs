@@ -1667,6 +1667,48 @@ pub(crate) mod tests {
                 .unwrap_err();
         assert!(format!("{err:#}").contains("fenced"), "{err:#}");
 
+        // Part C: nor is a slot that a peer says was fenced while this Nostracle was away, nor
+        // one while another slot of the coin is committed. Without either, it is signed.
+        let out = &exit_req.vtxo_outpoint;
+        let sign = |name: &str, prepare: &dyn Fn(&FileStorage)| {
+            let st = FileStorage::open(dir.join(name)).unwrap();
+            evaluate_and_lock_exit_request(&sk(0x21), &exit_req, now_p1, None, &st).unwrap();
+            prepare(&st);
+            evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &st)
+        };
+        let err = sign("events-doubt.json", &|st| {
+            let reason = crate::round::Reason::SubQuorum;
+            st.doubt_slot(crate::storage::StoredRound {
+                key: crate::rounds::key_of(&manifest_view(&exit_req), slot, reason),
+                outcome: crate::round::RoundOutcome::Fence,
+                proof: vec![],
+            })
+            .unwrap();
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("was away"), "{err:#}");
+        let err = sign("events-other.json", &|st| {
+            st.commit_slot(out, slot + 600, &xhex(0x33)).unwrap();
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("is committed"), "{err:#}");
+        sign("events-plain.json", &|_| ()).unwrap();
+        // once signed, no later claim takes the payout away: it can be served again
+        let st = FileStorage::open(dir.join("events-plain.json")).unwrap();
+        st.doubt_slot(crate::storage::StoredRound {
+            key: crate::rounds::key_of(
+                &manifest_view(&exit_req),
+                slot,
+                crate::round::Reason::SubQuorum,
+            ),
+            outcome: crate::round::RoundOutcome::Fence,
+            proof: vec![],
+        })
+        .unwrap();
+        st.note_outage(slot, slot + 5_000, slot + 5_000).unwrap();
+        assert!(st.is_caught_up(out, 0));
+        evaluate_and_sign_dispute_locked(&sk(0x21), &exact_req, 0.0, 0, slot + 10, &st).unwrap();
+
         // 3. After the grace (1 h), 2-of-3 proofs (p1 + p2 -> mean 60,050 EUR) work and counterparty (LP 0x44) can also finish!
         let mut r2 = dreq.clone();
         r2.slot_attestations = vec![p1.clone(), p2.clone()];
