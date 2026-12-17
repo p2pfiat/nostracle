@@ -1069,11 +1069,14 @@ impl Service {
             Some(fiat) => {
                 if rpc.params.manifest_version >= 6 {
                     // v6 Blind Oracles settle strictly at the locked slot's attested median;
-                    // supplement any omitted peer attestations directly from Nostr relays.
+                    // supplement any omitted attestations from the peers and the Nostr relays.
                     rpc.params.slot_attestations =
                         self.supplement_slot_attestations(client, &rpc.params).await;
                     self.supplement_lock_records(client, &mut rpc.params).await;
-                    let checked = match self.sign_intent_gate(&rpc.params) {
+                    let gate = self
+                        .knows_the_prices(&rpc.params)
+                        .and_then(|()| self.sign_intent_gate(&rpc.params));
+                    let checked = match gate {
                         Ok(()) => self.check_onchain(&rpc.params).await,
                         Err(e) => Err(e),
                     };
@@ -2011,8 +2014,9 @@ impl Service {
         Some(false)
     }
 
-    /// Supplement Phase-2 `slot_attestations` directly from Nostr relays when a requester
-    /// submitted fewer than `n` proofs (prevents selective omission after grace period).
+    /// Add the attestations for the slot that the requester left out (P1: it never picks a
+    /// subset): this Nostracle's own from its storage, the peers' from the peers themselves
+    /// (part C4), and what is then still missing from the Nostr relays.
     async fn supplement_slot_attestations(
         &self,
         client: &Client,
@@ -2038,20 +2042,53 @@ impl Service {
             .iter()
             .map(|s| s.trim().to_lowercase())
             .collect();
+        let slot = req.target_slot_epoch;
+        let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
+        let mut direct = vec![];
+        if let Some(p) = blind::own_slot_proof(&self.oracle.storage, fiat, slot) {
+            direct.push((own, p));
+        }
+        if let Some(ctx) = &self.peer_ctx {
+            direct.extend(self.peer_calls.peer_prices(ctx, req, slot, now()).0);
+        }
+        for (author, proof) in direct {
+            if quorum.contains(&author) && present.insert(author) {
+                proofs.push(proof);
+            }
+        }
+        if present.is_superset(&quorum) {
+            return proofs; // nothing left to look for
+        }
         if let Some(found) = self
-            .fetch_slot_attestations(
-                client,
-                fiat.code(),
-                req.target_slot_epoch,
-                &quorum,
-                &present,
-                1,
-            )
+            .fetch_slot_attestations(client, fiat.code(), slot, &quorum, &present, 1)
             .await
         {
             proofs.extend(found.into_iter().map(|(_, p)| p));
         }
         proofs
+    }
+
+    /// P1: after the grace a slot is priced with the attestations this Nostracle knows. First ask
+    /// the peers, for at most Δ, so it does not leave out one that a peer has.
+    fn knows_the_prices(&self, req: &dispute::DisputeRequest) -> Result<()> {
+        let Some(ctx) = &self.peer_ctx else {
+            return Ok(());
+        };
+        let slot = req.target_slot_epoch;
+        let storage = &self.oracle.storage;
+        let (quorum, k) = (&req.oracle_pubkeys_hex, req.oracle_quorum_threshold);
+        let frozen = blind::frozen_slot_key(&req.currency, slot, quorum, k);
+        if req.slot_attestations.len() >= quorum.len()
+            || storage.get_dispute_lock(&req.vtxo_outpoint).is_some()
+            || storage.get_frozen_slot(&frozen).is_some()
+        {
+            return Ok(()); // all of them, or the set is fixed already
+        }
+        anyhow::ensure!(
+            !self.peer_calls.peer_prices(ctx, req, slot, now()).1,
+            "asking the other Nostracles for their price of slot {slot}; retry in a minute"
+        );
+        Ok(())
     }
 
     /// See the free function `fetch_slot_attestations`. `min_relays`: how many connected relays

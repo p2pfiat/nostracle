@@ -8,16 +8,16 @@
 //!
 //! Part C3b: while a round runs on a slot (`crate::rounds`), nothing is promised or signed for it.
 
-use crate::blind;
+use crate::blind::{self, SlotAttestationProof};
 use crate::dispute::DisputeRequest;
-use crate::peer_api::{self, CoinView, Envelope};
+use crate::peer_api::{self, CoinView, Envelope, SlotView};
 use crate::rounds::{self, Me, Outgoing, Rounds};
 use crate::storage::{FileStorage, SlotEvidence, StoredRound};
 use anyhow::{ensure, Context, Result};
 use kormir::bitcoin::secp256k1::SecretKey;
 use nostr_sdk::{Alphabet, Client, Event, Filter, JsonUtil, Kind, PublicKey, SingleLetterTag};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,6 +29,13 @@ pub const OUTCOME_TTL_SECS: u64 = 600;
 pub const REFUSAL_TTL_SECS: u64 = 60;
 /// Coins a Nostracle catches up on at the same time by itself; requests may add some.
 const CATCH_UP_AT_ONCE: usize = 8;
+/// How long a peer's prices of a slot are used, and how long one that gave no price of its own is
+/// not waited for again.
+pub const PRICE_TTL_SECS: u64 = 600;
+/// After this long, a peer without a price of its own is asked again.
+const PRICE_RETRY_SECS: u64 = 60;
+/// Slots whose prices are read from the peers at the same time.
+const PRICE_READS: usize = 16;
 /// How long it waits for its own answer through Tor.
 const REACH_SECS: u64 = 10;
 /// How long a peer's coin view counts for B0.
@@ -488,6 +495,56 @@ struct PeerCallsInner {
     catching_up: HashMap<String, (u64, bool)>,
     /// When it last tried to, per outpoint.
     tried: HashMap<String, u64>,
+    /// P1: the peers' prices, per `blind::frozen_slot_key`.
+    prices: HashMap<String, SlotPrices>,
+}
+
+/// What the peers showed of a slot's prices.
+#[derive(Default)]
+struct SlotPrices {
+    /// When they were asked last.
+    asked_at: u64,
+    /// The peers are being asked.
+    running: bool,
+    /// They were asked before, and answered or had Δ to do so.
+    asked: bool,
+    /// Per Nostracle of the quorum, its valid attestation.
+    proofs: BTreeMap<String, SlotAttestationProof>,
+}
+
+/// The valid attestations for `slot` of `req`'s quorum in `view`, by author: the peer's own, and
+/// those in the set it froze for this quorum. Each is signed by its author, so it does not matter
+/// who shows it.
+pub fn view_prices(
+    req: &DisputeRequest,
+    slot: u64,
+    view: &SlotView,
+) -> BTreeMap<String, SlotAttestationProof> {
+    let own = match (&view.announcement, &view.attestation) {
+        (Some(ann), Some(att)) => Some(SlotAttestationProof {
+            announcement_event_json: ann.clone(),
+            attestation_event_json: att.clone(),
+        }),
+        _ => None,
+    };
+    let quorum = &req.oracle_pubkeys_hex;
+    let key = blind::frozen_slot_key(&req.currency, slot, quorum, req.oracle_quorum_threshold);
+    let frozen = view.frozen.get(&key).into_iter().flatten();
+    let mut out = BTreeMap::new();
+    for p in own.iter().chain(frozen.take(quorum.len())) {
+        if p.announcement_event_json.len() + p.attestation_event_json.len()
+            > crate::round::MAX_PROOF_BYTES
+        {
+            continue;
+        }
+        match blind::slot_proof_price(&req.currency, slot, quorum, p) {
+            Ok((author, _)) => {
+                out.entry(author).or_insert_with(|| p.clone());
+            }
+            Err(e) => log::info!("a peer's price for slot {slot}: {e:#}"),
+        }
+    }
+    out
 }
 
 fn intent_key(outpoint: &str, slot: u64, requester: &str) -> String {
@@ -920,6 +977,94 @@ impl PeerCalls {
         out
     }
 
+    /// P1: the peers' attestations for `slot`, read from them directly (`GET /v1/slots`) besides
+    /// the relays, as far as they are here; and whether the peers are still being asked for the
+    /// first time. Until then a smaller set than all prices must not be used: it could leave out
+    /// one that a peer has.
+    ///
+    /// Reads in a task of its own. Only for the slot that this Nostracle locked the coin for, so
+    /// nobody makes it call made-up peers, or keeps it busy with many slots of one contract.
+    pub fn peer_prices(
+        &self,
+        ctx: &PeerCtx,
+        req: &DisputeRequest,
+        slot: u64,
+        now: u64,
+    ) -> (Vec<(String, SlotAttestationProof)>, bool) {
+        let locked = ctx.storage.get_exit_lock(&req.vtxo_outpoint);
+        if !knows_contract(&ctx.storage, req)
+            || locked.is_none_or(|l| l.target_slot_epoch != slot)
+            || slot > now
+        {
+            return (vec![], false);
+        }
+        let quorum = &req.oracle_pubkeys_hex;
+        let key = blind::frozen_slot_key(&req.currency, slot, quorum, req.oracle_quorum_threshold);
+        let peers = peers_of(req, &ctx.own_hex);
+        let missing: Vec<String>;
+        let answer;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner
+                .prices
+                .retain(|_, p| p.running || now <= p.asked_at.saturating_add(PRICE_TTL_SECS));
+            let reads = inner.prices.values().filter(|p| p.running).count();
+            let known = inner.prices.entry(key.clone()).or_default();
+            missing = peers
+                .into_iter()
+                .filter(|p| !known.proofs.contains_key(p))
+                .collect();
+            let due = !known.asked || now > known.asked_at.saturating_add(PRICE_RETRY_SECS);
+            let start = !missing.is_empty() && !known.running && due && reads < PRICE_READS;
+            if start {
+                known.running = true;
+                known.asked_at = now;
+            }
+            let proofs = known.proofs.iter();
+            answer = (
+                proofs.map(|(k, p)| (k.clone(), p.clone())).collect(),
+                !known.asked && !missing.is_empty(),
+            );
+            if !start {
+                return answer;
+            }
+        }
+        let (calls, ctx, req) = (self.clone(), ctx.clone(), req.clone());
+        tokio::spawn(async move {
+            let reads = missing.into_iter().map(|peer| {
+                let (calls, ctx, req, key) = (calls.clone(), ctx.clone(), req.clone(), key.clone());
+                async move {
+                    let delta = Duration::from_secs(peer_api::DELTA_SECS);
+                    let view = tokio::time::timeout(delta, async {
+                        loop {
+                            if let Some(url) = calls.address_of(&ctx, &peer).await {
+                                match get_slot(&ctx.http, &url, &peer, &req.currency, slot).await {
+                                    Ok(view) => return view,
+                                    Err(e) => log::info!("slot view of {peer}: {e:#}"),
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
+                    })
+                    .await;
+                    let Ok(view) = view else { return };
+                    let found = view_prices(&req, slot, &view);
+                    if let Some(known) = calls.inner.lock().unwrap().prices.get_mut(&key) {
+                        for (author, proof) in found {
+                            known.proofs.entry(author).or_insert(proof);
+                        }
+                    }
+                }
+            });
+            join_spawned(reads).await;
+            if let Some(known) = calls.inner.lock().unwrap().prices.get_mut(&key) {
+                known.running = false;
+                known.asked = true;
+            }
+        });
+        answer
+    }
+
     /// A peer's address: the config first, then its latest `kind: 30078` event.
     async fn address_of(&self, ctx: &PeerCtx, peer: &str) -> Option<String> {
         if let Some(url) = ctx.overrides.get(peer) {
@@ -1055,6 +1200,21 @@ pub async fn post_round(http: &reqwest::Client, url: &str, env: &Envelope) -> Re
     }
     res.error_for_status()?;
     Ok(())
+}
+
+/// `GET /v1/slots/{currency}/{slot}` from `peer` at `url`, opened and signed by `peer`.
+pub async fn get_slot(
+    http: &reqwest::Client,
+    url: &str,
+    peer: &str,
+    currency: &str,
+    slot: u64,
+) -> Result<SlotView> {
+    let path = peer_api::slot_path(currency, slot);
+    let url = format!("{}{path}", url.trim_end_matches('/'));
+    let res = read_envelope(http.get(url).send().await?).await?;
+    let v = peer_api::open(&res, "slot", &path, Some(peer), crate::oracle::now())?;
+    Ok(serde_json::from_value(v)?)
 }
 
 /// `GET /v1/coins/{outpoint}` from `peer` at `url`, opened and signed by `peer`.
