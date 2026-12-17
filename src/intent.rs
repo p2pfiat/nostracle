@@ -29,12 +29,15 @@ pub const OUTCOME_TTL_SECS: u64 = 600;
 pub const REFUSAL_TTL_SECS: u64 = 60;
 /// Coins a Nostracle catches up on at the same time by itself; requests may add some.
 const CATCH_UP_AT_ONCE: usize = 8;
-/// How long a peer's prices of a slot are used, and how long one that gave no price of its own is
-/// not waited for again.
-pub const PRICE_TTL_SECS: u64 = 600;
-/// After this long, a peer without a price of its own is asked again.
-const PRICE_RETRY_SECS: u64 = 60;
-/// Slots whose prices are read from the peers at the same time.
+/// How long what the peers showed of a slot's prices is kept after they were asked. Long: a peer
+/// that stays silent must not hold up the same slot again.
+pub const PRICE_KEEP_SECS: u64 = 86_400;
+/// The most slots it is kept for.
+const PRICE_SLOTS: usize = 512;
+/// This long after a read ended, a peer without a price of its own is asked again.
+const PRICE_RETRY_SECS: u64 = 300;
+/// Slots whose prices are read from the peers at the same time. Asking again may use half of them,
+/// so it never keeps out a slot that waits for its first answer.
 const PRICE_READS: usize = 16;
 /// How long it waits for its own answer through Tor.
 const REACH_SECS: u64 = 10;
@@ -502,12 +505,13 @@ struct PeerCallsInner {
 /// What the peers showed of a slot's prices.
 #[derive(Default)]
 struct SlotPrices {
-    /// When they were asked last.
-    asked_at: u64,
     /// The peers are being asked.
     running: bool,
-    /// They were asked before, and answered or had Δ to do so.
-    asked: bool,
+    /// When the last read ended.
+    asked_at: Option<u64>,
+    /// A read that began after the grace ended: they answered, or had Δ to do so. An earlier one
+    /// says nothing about a price that was shown late in the grace.
+    asked_after_grace: bool,
     /// Per Nostracle of the quorum, its valid attestation.
     proofs: BTreeMap<String, SlotAttestationProof>,
 }
@@ -978,9 +982,9 @@ impl PeerCalls {
     }
 
     /// P1: the peers' attestations for `slot`, read from them directly (`GET /v1/slots`) besides
-    /// the relays, as far as they are here; and whether the peers are still being asked for the
-    /// first time. Until then a smaller set than all prices must not be used: it could leave out
-    /// one that a peer has.
+    /// the relays, as far as they are here; and whether one is missing that the peers were not
+    /// asked for since the grace ended. Until then a smaller set than all prices must not be used:
+    /// it could leave out one that a peer has.
     ///
     /// Reads in a task of its own. Only for the slot that this Nostracle locked the coin for, so
     /// nobody makes it call made-up peers, or keeps it busy with many slots of one contract.
@@ -1001,34 +1005,46 @@ impl PeerCalls {
         let quorum = &req.oracle_pubkeys_hex;
         let key = blind::frozen_slot_key(&req.currency, slot, quorum, req.oracle_quorum_threshold);
         let peers = peers_of(req, &ctx.own_hex);
+        let after_grace = now >= slot.saturating_add(blind::SLOT_GRACE_SECS);
         let missing: Vec<String>;
         let answer;
         {
             let mut inner = self.inner.lock().unwrap();
-            inner
-                .prices
-                .retain(|_, p| p.running || now <= p.asked_at.saturating_add(PRICE_TTL_SECS));
+            inner.prices.retain(|_, p| {
+                p.running
+                    || p.asked_at
+                        .is_some_and(|at| now <= at.saturating_add(PRICE_KEEP_SECS))
+            });
             let reads = inner.prices.values().filter(|p| p.running).count();
-            let known = inner.prices.entry(key.clone()).or_default();
+            let none = SlotPrices::default();
+            let known = inner.prices.get(&key).unwrap_or(&none);
             missing = peers
                 .into_iter()
                 .filter(|p| !known.proofs.contains_key(p))
                 .collect();
-            let due = !known.asked || now > known.asked_at.saturating_add(PRICE_RETRY_SECS);
-            let start = !missing.is_empty() && !known.running && due && reads < PRICE_READS;
-            if start {
-                known.running = true;
-                known.asked_at = now;
-            }
+            let first = known.asked_at.is_none() || after_grace && !known.asked_after_grace;
+            let retry = known
+                .asked_at
+                .is_some_and(|at| now > at.saturating_add(PRICE_RETRY_SECS));
+            let start = !missing.is_empty()
+                && !known.running
+                && (first && reads < PRICE_READS || retry && reads < PRICE_READS / 2);
             let proofs = known.proofs.iter();
             answer = (
                 proofs.map(|(k, p)| (k.clone(), p.clone())).collect(),
-                !known.asked && !missing.is_empty(),
+                !known.asked_after_grace && !missing.is_empty(),
             );
             if !start {
                 return answer;
             }
+            if !inner.prices.contains_key(&key) && inner.prices.len() >= PRICE_SLOTS {
+                let idle = inner.prices.iter().filter(|(_, p)| !p.running);
+                let oldest = idle.min_by_key(|(_, p)| p.asked_at).map(|(k, _)| k.clone());
+                oldest.map(|k| inner.prices.remove(&k));
+            }
+            inner.prices.entry(key.clone()).or_default().running = true;
         }
+        let began = tokio::time::Instant::now();
         let (calls, ctx, req) = (self.clone(), ctx.clone(), req.clone());
         tokio::spawn(async move {
             let reads = missing.into_iter().map(|peer| {
@@ -1059,10 +1075,17 @@ impl PeerCalls {
             join_spawned(reads).await;
             if let Some(known) = calls.inner.lock().unwrap().prices.get_mut(&key) {
                 known.running = false;
-                known.asked = true;
+                known.asked_at = Some(now.saturating_add(began.elapsed().as_secs()));
+                known.asked_after_grace |= after_grace;
             }
         });
         answer
+    }
+
+    /// How many slots the peers were, or are being, asked for.
+    #[cfg(test)]
+    pub(crate) fn slots_asked(&self) -> usize {
+        self.inner.lock().unwrap().prices.len()
     }
 
     /// A peer's address: the config first, then its latest `kind: 30078` event.

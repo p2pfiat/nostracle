@@ -1074,7 +1074,7 @@ impl Service {
                         self.supplement_slot_attestations(client, &rpc.params).await;
                     self.supplement_lock_records(client, &mut rpc.params).await;
                     let gate = self
-                        .knows_the_prices(&rpc.params)
+                        .knows_the_prices(&mut rpc.params)
                         .and_then(|()| self.sign_intent_gate(&rpc.params));
                     let checked = match gate {
                         Ok(()) => self.check_onchain(&rpc.params).await,
@@ -2022,6 +2022,10 @@ impl Service {
         client: &Client,
         req: &dispute::DisputeRequest,
     ) -> Vec<blind::SlotAttestationProof> {
+        let storage = &self.oracle.storage;
+        if let Some(frozen) = storage.get_frozen_slot(&frozen_key_of(req)) {
+            return frozen; // fixed: nothing to look for
+        }
         let mut proofs = req.slot_attestations.clone();
         if req.target_slot_epoch == 0 || proofs.len() >= req.oracle_pubkeys_hex.len() {
             return proofs;
@@ -2045,10 +2049,12 @@ impl Service {
         let slot = req.target_slot_epoch;
         let own = hex::encode(dispute::oracle_xonly(&self.oracle_sk).serialize());
         let mut direct = vec![];
-        if let Some(p) = blind::own_slot_proof(&self.oracle.storage, fiat, slot) {
+        if let Some(p) = blind::own_slot_proof(storage, fiat, slot) {
             direct.push((own, p));
         }
-        if let Some(ctx) = &self.peer_ctx {
+        // not for a coin that is signed already: that payout is fixed
+        let signed = storage.get_dispute_lock(&req.vtxo_outpoint).is_some();
+        if let Some(ctx) = self.peer_ctx.as_ref().filter(|_| !signed) {
             direct.extend(self.peer_calls.peer_prices(ctx, req, slot, now()).0);
         }
         for (author, proof) in direct {
@@ -2069,25 +2075,34 @@ impl Service {
     }
 
     /// P1: after the grace a slot is priced with the attestations this Nostracle knows. First ask
-    /// the peers, for at most Δ, so it does not leave out one that a peer has.
-    fn knows_the_prices(&self, req: &dispute::DisputeRequest) -> Result<()> {
+    /// the peers, for at most Δ, so it does not leave out one that a peer has. Adds what they
+    /// showed while `supplement_slot_attestations` read the relays.
+    fn knows_the_prices(&self, req: &mut dispute::DisputeRequest) -> Result<()> {
         let Some(ctx) = &self.peer_ctx else {
             return Ok(());
         };
         let slot = req.target_slot_epoch;
         let storage = &self.oracle.storage;
-        let (quorum, k) = (&req.oracle_pubkeys_hex, req.oracle_quorum_threshold);
-        let frozen = blind::frozen_slot_key(&req.currency, slot, quorum, k);
-        if req.slot_attestations.len() >= quorum.len()
+        if req.slot_attestations.len() >= req.oracle_pubkeys_hex.len()
             || storage.get_dispute_lock(&req.vtxo_outpoint).is_some()
-            || storage.get_frozen_slot(&frozen).is_some()
+            || storage.get_frozen_slot(&frozen_key_of(req)).is_some()
         {
             return Ok(()); // all of them, or the set is fixed already
         }
+        let (shown, wait) = self.peer_calls.peer_prices(ctx, req, slot, now());
         anyhow::ensure!(
-            !self.peer_calls.peer_prices(ctx, req, slot, now()).1,
+            !wait,
             "asking the other Nostracles for their price of slot {slot}; retry in a minute"
         );
+        let quorum = &req.oracle_pubkeys_hex;
+        let here: HashSet<String> = req
+            .slot_attestations
+            .iter()
+            .filter_map(|p| blind::slot_proof_price(&req.currency, slot, quorum, p).ok())
+            .map(|(author, _)| author)
+            .collect();
+        let late = shown.into_iter().filter(|(a, _)| !here.contains(a));
+        req.slot_attestations.extend(late.map(|(_, p)| p));
         Ok(())
     }
 
@@ -2478,6 +2493,12 @@ pub async fn enough_relays(client: &Client, min_working_relays: usize) -> bool {
     connected >= min_working_relays.min(relays.len()).max(1)
 }
 
+/// The key of the price set that is frozen for the slot of `req`.
+fn frozen_key_of(req: &dispute::DisputeRequest) -> String {
+    let (quorum, k) = (&req.oracle_pubkeys_hex, req.oracle_quorum_threshold);
+    blind::frozen_slot_key(&req.currency, req.target_slot_epoch, quorum, k)
+}
+
 /// Valid `kind: 88` + `kind: 89` pairs for `slot` from the relays, one per oracle of `quorum`
 /// that is not in `skip`, as `(oracle_pubkey_hex, proof)`. `None` when fewer relays are
 /// connected than `min_working_relays`, or a read fails: then nothing proves a price is missing.
@@ -2571,6 +2592,122 @@ pub async fn fetch_slot_attestations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blind::tests::{make_slot_proof, make_v6_exit_request, sk, xhex};
+
+    /// N1 as a `Service` with part C on, its coin locked for a slot whose grace is over, the
+    /// request to sign it, and the prices of N1, N2 and N3.
+    async fn priced_service(
+        dir: &std::path::Path,
+    ) -> (
+        Service,
+        dispute::DisputeRequest,
+        Vec<blind::SlotAttestationProof>,
+    ) {
+        let (key, db) = (dir.join("key"), dir.join("db.json"));
+        std::fs::write(&key, hex::encode(sk(0x21).secret_bytes())).unwrap();
+        std::fs::write(&db, r#"{"next_nonce_index":0,"events":{}}"#).unwrap();
+        let onion = format!("http://{}.onion", "a".repeat(56));
+        let cfg: Config = toml::from_str(&format!(
+            r#"
+            key_file = {key:?}
+            db_file = {db:?}
+            relays = ["ws://127.0.0.1:1"]
+            pairs = ["EUR"]
+            nostr_feeds = {{ enabled = false }}
+            [[series]]
+            interval_secs = 3600
+            horizon_secs = 14400
+            [peer_api]
+            listen = "127.0.0.1:0"
+            tor_socks = "socks5h://127.0.0.1:1"
+            onion_address = "{onion}""#
+        ))
+        .unwrap();
+        let svc = Service::new(cfg, false).await.unwrap();
+        let slot = (now() - 4_800) / 600 * 600;
+        let opened = slot - 43_200;
+        let exit = make_v6_exit_request("short", "EUR", 0x33, opened, opened + 600, slot).0;
+        let st = &svc.oracle.storage;
+        blind::evaluate_and_lock_exit_request(&sk(0x21), &exit, slot - 60, None, st).unwrap();
+        let mut req = blind::manifest_view(&exit);
+        // what `handle_exit_request_wrap` keeps, so the contract is known
+        st.keep_coin_record(&req.vtxo_outpoint, &req, "8882|0|", "{}")
+            .unwrap();
+        req.target_slot_epoch = slot;
+        let mut all = vec![];
+        for (n, p) in [(0x21, 60_000), (0x22, 60_100), (0x23, 59_900)] {
+            all.push(make_slot_proof(n, Fiat::Eur, slot, p).await);
+        }
+        (svc, req, all)
+    }
+
+    /// A frozen slot and a signed coin are fixed: the peers are not asked for their prices.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fixed_price_asks_no_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, mut req, all) = priced_service(dir.path()).await;
+        let st = &svc.oracle.storage;
+        let client = Client::default();
+        req.slot_attestations = all[2..].to_vec();
+        st.freeze_slot(&frozen_key_of(&req), all[..2].to_vec())
+            .unwrap();
+        let found = svc.supplement_slot_attestations(&client, &req).await;
+        assert_eq!(found, all[..2]);
+        svc.knows_the_prices(&mut req).unwrap();
+        assert_eq!(svc.peer_calls.slots_asked(), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, mut req, _) = priced_service(dir.path()).await;
+        let signed: dispute::DisputeResponse = serde_json::from_value(serde_json::json!({
+            "contract_id": "", "oracle_pubkey_hex": "", "currency": "EUR",
+            "live_spot_price": 60_000.0, "user_payout_sats": 1, "lp_payout_sats": 1,
+            "bounty_sats": 0, "accrued_fiat": 0.0, "sighash_hex": "", "signature_hex": "",
+        }))
+        .unwrap();
+        let st = &svc.oracle.storage;
+        st.record_dispute_lock(&req.vtxo_outpoint, signed).unwrap();
+        svc.supplement_slot_attestations(&client, &req).await;
+        svc.knows_the_prices(&mut req).unwrap();
+        assert_eq!(svc.peer_calls.slots_asked(), 0);
+    }
+
+    /// The peers are asked before two prices are used, and what they show is used, also when it
+    /// arrived after the attestations were collected.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_price_that_arrives_late_is_not_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut svc, mut req, all) = priced_service(dir.path()).await;
+        // both peers have a price; N3's reaches N1 through the set that N2 froze
+        let n2 = FileStorage::open(dir.path().join("n2.json")).unwrap();
+        n2.freeze_slot(&frozen_key_of(&req), all[1..].to_vec())
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = crate::peer_api::ApiState::new(n2, sk(0x22));
+        tokio::spawn(async move { axum::serve(listener, crate::peer_api::router(state)).await });
+        let ctx = svc.peer_ctx.as_mut().unwrap();
+        ctx.http = reqwest::Client::new();
+        ctx.overrides = [(xhex(0x22), url)].into();
+        // N3 answers N1 that it has no price
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let n3 = format!("http://{}", other.local_addr().unwrap());
+        let n3_store = FileStorage::open(dir.path().join("n3.json")).unwrap();
+        let state = crate::peer_api::ApiState::new(n3_store, sk(0x23));
+        tokio::spawn(async move { axum::serve(other, crate::peer_api::router(state)).await });
+        ctx.overrides.insert(xhex(0x23), n3);
+
+        // the relays gave N1 and N2
+        req.slot_attestations = all[..2].to_vec();
+        let err = svc.knows_the_prices(&mut req).unwrap_err();
+        assert!(format!("{err:#}").contains("asking the other"), "{err:#}");
+        for _ in 0..100 {
+            if svc.knows_the_prices(&mut req).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(req.slot_attestations, all);
+    }
 
     #[test]
     fn slot_locks_count_per_requester() {

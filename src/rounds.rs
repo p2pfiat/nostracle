@@ -402,8 +402,11 @@ impl Rounds {
     fn away(&self, me: &Me, last: u64, now: u64) -> Result<()> {
         log::warn!("away from {last} to {now}: catching up on every coin first");
         me.storage.note_outage(last.min(now), last.max(now), now)?;
-        // of rounds that are dropped or too old by now (Antigravity's review of PR 46)
-        self.held.lock().unwrap().clear();
+        // Messages of rounds that are dropped go too. Not its word on a decided round: that is
+        // stored, and the peers can use it (Antigravity's reviews of PR 46 and 47).
+        let mut held = self.held.lock().unwrap();
+        held.retain(|m| m.env.kind == KIND_OUTCOME);
+        drop(held);
         let mut running = self.running.lock().unwrap();
         running.retain(|_, r| r.decided.is_some());
         save(&running, me)
@@ -1974,6 +1977,26 @@ mod tests {
         assert_eq!(price.unwrap(), 60_000.0);
     }
 
+    /// A context in which no peer has an address, so every peer is silent.
+    fn silent_peers(n: &Node) -> crate::intent::PeerCtx {
+        let http = reqwest::Client::new();
+        crate::intent::PeerCtx {
+            http: http.clone(),
+            nostr: None,
+            secret: n.me.secret,
+            own_hex: n.me.own_hex.clone(),
+            storage: n.me.storage.clone(),
+            overrides: Default::default(),
+            rounds: n.rounds.clone(),
+            own_url: None,
+            chain: Arc::new(crate::chain::Chain::new(http, &[], &[])),
+        }
+    }
+
+    async fn pass(secs: u64) {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    }
+
     /// A silent peer holds up pricing for Δ at most, once; it is asked again without waiting.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_silent_peer_delays_pricing_once() {
@@ -1982,28 +2005,93 @@ mod tests {
         let terms = manifest_view(&req);
         let n1 = Node::new(dir.path(), 0x21);
         n1.lock(0x21, &req);
-        let http = reqwest::Client::new();
-        let ctx = crate::intent::PeerCtx {
-            http: http.clone(),
-            nostr: None, // no address for either peer
-            secret: sk(0x21),
-            own_hex: xhex(0x21),
-            storage: n1.me.storage.clone(),
-            overrides: Default::default(),
-            rounds: n1.rounds.clone(),
-            own_url: None,
-            chain: Arc::new(crate::chain::Chain::new(http, &[], &[])),
-        };
+        let ctx = silent_peers(&n1);
         let calls = crate::intent::PeerCalls::default();
         let waits = |at| calls.peer_prices(&ctx, &terms, SLOT, at).1;
         let t = SLOT + 4_000;
         assert!(waits(t));
-        tokio::time::sleep(std::time::Duration::from_secs(DELTA_SECS - 1)).await;
+        pass(DELTA_SECS - 1).await;
         assert!(waits(t + DELTA_SECS - 1));
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        pass(2).await;
         assert!(!waits(t + DELTA_SECS + 1));
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        assert!(!waits(t + DELTA_SECS + 6));
+        // also much later, and while it is asked again
+        for later in [400, 5_000, 80_000] {
+            assert!(!waits(t + later));
+            pass(1).await;
+            assert!(!waits(t + later + 1));
+            pass(DELTA_SECS).await;
+        }
+    }
+
+    /// Asking during the grace does not count: a peer may show its price late in it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn peers_are_asked_again_once_the_grace_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        let ctx = silent_peers(&n1);
+        let calls = crate::intent::PeerCalls::default();
+        let waits = |at| calls.peer_prices(&ctx, &terms, SLOT, at).1;
+        let end = SLOT + blind::SLOT_GRACE_SECS;
+        assert!(waits(end - 100));
+        pass(DELTA_SECS + 1).await;
+        assert!(waits(end - 39)); // it ended, but within the grace
+        assert!(waits(end)); // at once, without the pause before a retry
+        pass(DELTA_SECS + 1).await;
+        assert!(!waits(end + DELTA_SECS + 1));
+    }
+
+    /// Slots with a silent peer that are asked for again and again do not keep out a new slot.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn asking_again_leaves_room_for_new_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = crate::intent::PeerCalls::default();
+        let slots: Vec<_> = (0..18)
+            .map(|i| {
+                let slot = SLOT + i * 600;
+                let req = request(0x33, slot);
+                let n = Node::new(&dir.path().join(i.to_string()), 0x21);
+                n.lock(0x21, &req);
+                (silent_peers(&n), manifest_view(&req), slot)
+            })
+            .collect();
+        let waits = |i: usize, at| {
+            let (ctx, terms, slot) = &slots[i];
+            calls.peer_prices(ctx, terms, *slot, at).1
+        };
+        let t = SLOT + 18 * 600 + blind::SLOT_GRACE_SECS;
+        assert!((0..17).all(|i| waits(i, t)));
+        assert_eq!(calls.slots_asked(), 16); // the last one waits for room
+        pass(DELTA_SECS + 1).await;
+        let t = t + DELTA_SECS + 1;
+        assert!((0..16).all(|i| !waits(i, t)) && waits(16, t));
+        pass(DELTA_SECS + 1).await;
+        assert!(!waits(16, t + DELTA_SECS + 1));
+        // all of them again, as often as an attacker likes; the new slot waits for Δ only
+        let t = t + 1_000;
+        assert!((0..17).all(|i| !waits(i, t)));
+        assert!(waits(17, t));
+        pass(DELTA_SECS + 1).await;
+        assert!(!waits(17, t + DELTA_SECS + 1));
+    }
+
+    /// After an absence, held messages of dropped rounds go; its stored word is still sent.
+    #[test]
+    fn away_keeps_only_held_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = Node::new(dir.path(), 0x21);
+        let message = |kind: &str| Outgoing {
+            peers: vec![xhex(0x22)],
+            env: Envelope::sign(&sk(0x21), kind, ROUND_PATH, &"x", SLOT).unwrap(),
+        };
+        let held = [KIND_STATE, KIND_OUTCOME, KIND_FORWARD].map(message);
+        n.rounds.held.lock().unwrap().extend(held);
+        n.rounds.away(&n.me, SLOT, SLOT + 1_000).unwrap();
+        let sent = n.rounds.tick(&n.me, SLOT + 1_000);
+        let kinds: Vec<_> = sent.iter().map(|m| m.env.kind.as_str()).collect();
+        assert_eq!(kinds, [KIND_OUTCOME]);
     }
 
     /// Only valid attestations of the quorum for this very slot count, whoever shows them.
