@@ -10,7 +10,7 @@
 //!
 //! Each oracle in the `k-of-n` quorum independently:
 //! 1. Verifies the dispute fee (`fee_paid_sats >= min_fee_sats`), that `dispute_timestamp` is about
-//!    now (it sets the accrued funding) and that the watchtower bounty is at most 1% of the pool,
+//!    now (it sets the accrued funding) and that the watchtower bounty is within `max_bounty_sats`,
 //! 2. Verifies BOTH BIP-340 Schnorr signatures (`user_manifest_sig` & `lp_manifest_sig`) over
 //!    the canonical tagged hash `SHA256(tag||tag||canonical_manifest)`, preventing address spoofing
 //!    or terms forgery by either party or a Watchtower,
@@ -75,10 +75,15 @@ pub(crate) const MAX_SPOT_DRIFT_RATIO: f64 = 0.01;
 const MAX_FUTURE_SECS: u64 = 300;
 /// ...and at most this far back. Clients keep the date of their first attempt when they retry.
 const MAX_AGE_SECS: u64 = 86_400;
-/// Largest watchtower bounty: 1% of the pool, between these. The manifest does not cover the bounty
-/// or its address, so this is what limits it (`bountyForCollateral` in p2pFiat).
+/// A watchtower bounty of 1% of the pool may always be paid, and at least this much.
 const MIN_BOUNTY_CAP_SATS: u64 = 1_000;
-const MAX_BOUNTY_CAP_SATS: u64 = 20_000;
+/// Exit design draft 6, D9: the bounty has a floor at what bringing the coin onchain costs at
+/// 20 sat/vB, three steps and the refund package included (29,700 sats in `bountyForCollateral` of
+/// p2pFiat). A bounty up to this much is allowed...
+const MAX_FLOOR_BOUNTY_SATS: u64 = 30_000;
+/// ...but never more than this share of the pool (5%, a tenth of a position at 100% collateral).
+/// Smaller contracts get no offline promise and no bounty.
+const MAX_FLOOR_BOUNTY_POOL_DIVISOR: u64 = 20;
 const MANIFEST_TAG: &[u8] = b"p2pfiat/dispute-manifest/v1";
 const MANIFEST_TAG_V2: &[u8] = b"p2pfiat/dispute-manifest/v2";
 const MANIFEST_TAG_V3: &[u8] = b"p2pfiat/dispute-manifest/v3";
@@ -106,9 +111,12 @@ pub struct OraclePayoutScript {
     pub ark_script_hex: String,
 }
 
-/// The largest bounty a dispute of a pool this size may pay.
+/// The largest bounty a dispute of a pool this size may pay: 1% of the pool (at least 1,000 sats,
+/// with no upper cap since D9), or the floor of D9 where the pool can carry it.
 pub fn max_bounty_sats(total_collateral_sats: u64) -> u64 {
-    (total_collateral_sats / 100).clamp(MIN_BOUNTY_CAP_SATS, MAX_BOUNTY_CAP_SATS)
+    let one_percent = (total_collateral_sats / 100).max(MIN_BOUNTY_CAP_SATS);
+    let floor = MAX_FLOOR_BOUNTY_SATS.min(total_collateral_sats / MAX_FLOOR_BOUNTY_POOL_DIVISOR);
+    one_percent.max(floor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2662,10 +2670,16 @@ mod tests {
 
     #[test]
     fn the_bounty_cap_follows_the_pool() {
+        // small pools: 1% with a minimum of 1,000 sats, or 5% when that is more
         assert_eq!(max_bounty_sats(4_000), 1_000);
-        assert_eq!(max_bounty_sats(100_000), 1_000);
-        assert_eq!(max_bounty_sats(333_334), 3_333);
-        assert_eq!(max_bounty_sats(50_000_000), 20_000);
+        assert_eq!(max_bounty_sats(100_000), 5_000);
+        assert_eq!(max_bounty_sats(333_334), 16_666);
+        // the floor of D9 (29,700 sats at 20 sat/vB) fits from a pool of 594,000 sats
+        assert!(max_bounty_sats(594_000) >= 29_700);
+        assert_eq!(max_bounty_sats(600_000), 30_000);
+        // large pools: 1% with no upper cap any more
+        assert_eq!(max_bounty_sats(2_000_000), 30_000);
+        assert_eq!(max_bounty_sats(50_000_000), 500_000);
     }
 
     #[test]
@@ -2704,7 +2718,7 @@ mod tests {
     #[test]
     fn rejects_excessive_bounty() {
         let sk = oracle_sk();
-        // nothing in the signed manifest limits the bounty or where it goes
+        // far above both 1% and the floor of D9
         let req = build_valid_req("short", 3.0, 72_000.0, 332_000);
         let err = evaluate_and_sign_dispute(&sk, &req, 72_000.0, 100, NOW).unwrap_err();
         assert!(
