@@ -180,51 +180,65 @@ async fn main() -> Result<()> {
             }
             svc.spawn_peer_api()?;
             let mut notifications = svc.subscribe_incoming().await?;
-            let mut tick_interval = tokio::time::interval(tick);
-            tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // The subscription replaces the old 30 s polling; this slow scan only catches
-            // what it missed. The first scan runs one period after start, since the
-            // subscription already reads the latest stored requests at start.
-            let mut fallback_interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + FALLBACK_SCAN,
-                FALLBACK_SCAN,
-            );
-            fallback_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    recv = async {
-                        match notifications.as_mut() {
-                            Some(rx) => rx.recv().await,
-                            None => std::future::pending().await,
-                        }
-                    } => {
-                        match recv {
-                            Ok(note) => {
-                                if let Err(e) = svc.handle_notification(note).await {
-                                    log::warn!("incoming notification: {e:#}");
+            // Two loops on this one thread: the tick, and the incoming requests. A request is
+            // answered while a tick waits on relays or price feeds, so a long tick (catching up
+            // after downtime) no longer makes `request_exit` time out at the LP or the app, or
+            // lets the notification stream overflow. `Service::work` keeps the zap deliveries
+            // apart from a tick.
+            let svc = &svc;
+            let ticks = async {
+                let mut tick_interval = tokio::time::interval(tick);
+                tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick_interval.tick().await;
+                    if let Err(e) = svc.tick_scheduled().await {
+                        log::error!("tick: {e:#}");
+                    }
+                }
+            };
+            let incoming = async {
+                // The subscription replaces the old 30 s polling; this slow scan only catches
+                // what it missed. The first scan runs one period after start, since the
+                // subscription already reads the latest stored requests at start.
+                let mut fallback_interval = tokio::time::interval_at(
+                    tokio::time::Instant::now() + FALLBACK_SCAN,
+                    FALLBACK_SCAN,
+                );
+                fallback_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        recv = async {
+                            match notifications.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match recv {
+                                Ok(note) => {
+                                    if let Err(e) = svc.handle_notification(note).await {
+                                        log::warn!("incoming notification: {e:#}");
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    log::warn!("notification stream lagged by {n} message(s)");
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    log::warn!("notification stream closed");
+                                    notifications = None;
                                 }
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                log::warn!("notification stream lagged by {n} message(s)");
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                log::warn!("notification stream closed");
-                                notifications = None;
-                            }
+                        }
+                        _ = fallback_interval.tick() => {
+                            svc.scan_incoming().await;
                         }
                     }
-                    _ = tick_interval.tick() => {
-                        if let Err(e) = svc.tick_scheduled().await {
-                            log::error!("tick: {e:#}");
-                        }
-                    }
-                    _ = fallback_interval.tick() => {
-                        svc.scan_incoming().await;
-                    }
-                    _ = tokio::signal::ctrl_c() => {
-                        log::info!("shutting down");
-                        break;
-                    }
+                }
+            };
+            tokio::select! {
+                _ = ticks => {}
+                _ = incoming => {}
+                _ = tokio::signal::ctrl_c() => {
+                    log::info!("shutting down");
                 }
             }
         }
