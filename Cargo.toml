@@ -25,5 +25,6 @@ base64 = "0.22"
 rand = "0.8"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 nostr-relay-builder = "0.44"

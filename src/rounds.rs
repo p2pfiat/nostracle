@@ -19,7 +19,6 @@ use crate::round::{
 use crate::storage::{FileStorage, SlotEvidence, StoredRound};
 use anyhow::{anyhow, ensure, Context, Result};
 use kormir::bitcoin::secp256k1::SecretKey;
-use nostr_sdk::JsonUtil;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -129,16 +128,12 @@ pub fn own_statement(storage: &FileStorage, manifest: &DisputeRequest, slot: u64
             .unwrap_or_default(),
     });
     if let Some(fiat) = Fiat::from_code(manifest.currency.trim()) {
-        let rec = storage.nostr_record(&format!("{}-{slot}", fiat.pair()));
-        if let (Some(ann), Some(att)) = (rec.announcement, rec.attestation) {
-            known.add(&SlotEvidence {
-                lock_records: vec![],
-                slot_attestations: vec![blind::SlotAttestationProof {
-                    announcement_event_json: ann.as_json(),
-                    attestation_event_json: att.as_json(),
-                }],
-            });
-        }
+        known.add(&SlotEvidence {
+            lock_records: vec![],
+            slot_attestations: blind::own_slot_proof(storage, fiat, slot)
+                .into_iter()
+                .collect(),
+        });
     }
     let committed_for = match storage.commitment(outpoint) {
         Some((c, r)) if c == slot => Some(r),
@@ -407,6 +402,11 @@ impl Rounds {
     fn away(&self, me: &Me, last: u64, now: u64) -> Result<()> {
         log::warn!("away from {last} to {now}: catching up on every coin first");
         me.storage.note_outage(last.min(now), last.max(now), now)?;
+        // Messages of rounds that are dropped go too. Not its word on a decided round: that is
+        // stored, and the peers can use it (Antigravity's reviews of PR 46 and 47).
+        let mut held = self.held.lock().unwrap();
+        held.retain(|m| m.env.kind == KIND_OUTCOME);
+        drop(held);
         let mut running = self.running.lock().unwrap();
         running.retain(|_, r| r.decided.is_some());
         save(&running, me)
@@ -821,6 +821,7 @@ mod tests {
         answer_intent, decide, Commitment, IntentAnswer, IntentStatus, Outcome, SignIntent,
     };
     use crate::peer_api::DELTA_SECS;
+    use nostr_sdk::JsonUtil;
 
     const OPENED: u64 = 1_795_000_200;
     // after the term both parties may ask for the exit
@@ -1892,6 +1893,228 @@ mod tests {
             assert!(n1.me.storage.coin_records(&out).is_none());
             assert!(!n1.me.storage.is_caught_up(&out, OPENED));
         }
+    }
+
+    /// P1: the relays give nothing; the peers' own answers complete the prices of a slot.
+    #[tokio::test(flavor = "current_thread")]
+    async fn prices_are_read_from_the_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = crate::oracle::now();
+        let slot = (now - 4_800) / 600 * 600;
+        let opened = slot - 43_200;
+        let req = make_v6_exit_request("short", "EUR", 0x33, opened, opened + 600, slot).0;
+        let terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        let all = prices(slot).await;
+        let keep_own = |n: &Node, p: &blind::SlotAttestationProof| {
+            let event = |j: &str| Some(nostr_sdk::Event::from_json(j).unwrap());
+            let id = format!("{}-{slot}", Fiat::Eur.pair());
+            n.me.storage
+                .update_nostr(&id, |r| {
+                    r.announcement = event(&p.announcement_event_json);
+                    r.attestation = event(&p.attestation_event_json);
+                })
+                .unwrap();
+        };
+        // N2 has its own price; N3 is down, but N2 froze N3's price with its own
+        let n2 = Node::new(dir.path(), 0x22);
+        keep_own(&n2, &all[1]);
+        let quorum = &terms.oracle_pubkeys_hex;
+        let key = blind::frozen_slot_key("EUR", slot, quorum, terms.oracle_quorum_threshold);
+        n2.me.storage.freeze_slot(&key, all[1..].to_vec()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = crate::peer_api::ApiState::new(n2.me.storage.clone(), sk(0x22));
+        tokio::spawn(async move { axum::serve(listener, crate::peer_api::router(state)).await });
+        let http = reqwest::Client::new();
+        let ctx = |overrides| crate::intent::PeerCtx {
+            http: http.clone(),
+            nostr: None,
+            secret: sk(0x21),
+            own_hex: xhex(0x21),
+            storage: n1.me.storage.clone(),
+            overrides,
+            rounds: n1.rounds.clone(),
+            own_url: None,
+            chain: Arc::new(crate::chain::Chain::new(http.clone(), &[], &[])),
+        };
+        let both = ctx([(xhex(0x22), url.clone()), (xhex(0x23), url)].into());
+        let calls = crate::intent::PeerCalls::default();
+
+        // only for the contract and the slot it locked
+        let mut other = terms.clone();
+        other.contract_id = "another".into();
+        assert!(!calls.peer_prices(&both, &other, slot, now).1);
+        assert!(!calls.peer_prices(&both, &terms, slot - 600, now).1);
+        assert!(!calls.peer_prices(&both, &terms, slot, slot - 1).1);
+
+        // the first call only starts asking; "N3" answers with N2's key, which counts for nothing
+        let (found, waits) = calls.peer_prices(&both, &terms, slot, now);
+        assert!(found.is_empty() && waits);
+        let mut found = vec![];
+        for _ in 0..100 {
+            let waits;
+            (found, waits) = calls.peer_prices(&both, &terms, slot, now);
+            if !waits {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let authors: Vec<_> = found.iter().map(|(a, _)| a.clone()).collect();
+        let mut expected = vec![xhex(0x22), xhex(0x23)];
+        expected.sort();
+        assert_eq!(authors, expected);
+
+        // with its own price that is all of them: the median of 3, also without any relay
+        keep_own(&n1, &all[0]);
+        let own = blind::own_slot_proof(&n1.me.storage, Fiat::Eur, slot).unwrap();
+        let mut proofs = vec![own];
+        proofs.extend(found.into_iter().map(|(_, p)| p));
+        let price = blind::verify_slot_median_price(
+            "EUR", slot, quorum, 2, &proofs, "", None, slot, // within the grace
+        );
+        assert_eq!(price.unwrap(), 60_000.0);
+    }
+
+    /// A context in which no peer has an address, so every peer is silent.
+    fn silent_peers(n: &Node) -> crate::intent::PeerCtx {
+        let http = reqwest::Client::new();
+        crate::intent::PeerCtx {
+            http: http.clone(),
+            nostr: None,
+            secret: n.me.secret,
+            own_hex: n.me.own_hex.clone(),
+            storage: n.me.storage.clone(),
+            overrides: Default::default(),
+            rounds: n.rounds.clone(),
+            own_url: None,
+            chain: Arc::new(crate::chain::Chain::new(http, &[], &[])),
+        }
+    }
+
+    async fn pass(secs: u64) {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    }
+
+    /// A silent peer holds up pricing for Δ at most, once; it is asked again without waiting.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_silent_peer_delays_pricing_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        let ctx = silent_peers(&n1);
+        let calls = crate::intent::PeerCalls::default();
+        let waits = |at| calls.peer_prices(&ctx, &terms, SLOT, at).1;
+        let t = SLOT + 4_000;
+        assert!(waits(t));
+        pass(DELTA_SECS - 1).await;
+        assert!(waits(t + DELTA_SECS - 1));
+        pass(2).await;
+        assert!(!waits(t + DELTA_SECS + 1));
+        // also much later, and while it is asked again
+        for later in [400, 5_000, 80_000] {
+            assert!(!waits(t + later));
+            pass(1).await;
+            assert!(!waits(t + later + 1));
+            pass(DELTA_SECS).await;
+        }
+    }
+
+    /// Asking during the grace does not count: a peer may show its price late in it.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn peers_are_asked_again_once_the_grace_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = request(0x33, SLOT);
+        let terms = manifest_view(&req);
+        let n1 = Node::new(dir.path(), 0x21);
+        n1.lock(0x21, &req);
+        let ctx = silent_peers(&n1);
+        let calls = crate::intent::PeerCalls::default();
+        let waits = |at| calls.peer_prices(&ctx, &terms, SLOT, at).1;
+        let end = SLOT + blind::SLOT_GRACE_SECS;
+        assert!(waits(end - 100));
+        pass(DELTA_SECS + 1).await;
+        assert!(waits(end - 39)); // it ended, but within the grace
+        assert!(waits(end)); // at once, without the pause before a retry
+        pass(DELTA_SECS + 1).await;
+        assert!(!waits(end + DELTA_SECS + 1));
+    }
+
+    /// Slots with a silent peer that are asked for again and again do not keep out a new slot.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn asking_again_leaves_room_for_new_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = crate::intent::PeerCalls::default();
+        let slots: Vec<_> = (0..18)
+            .map(|i| {
+                let slot = SLOT + i * 600;
+                let req = request(0x33, slot);
+                let n = Node::new(&dir.path().join(i.to_string()), 0x21);
+                n.lock(0x21, &req);
+                (silent_peers(&n), manifest_view(&req), slot)
+            })
+            .collect();
+        let waits = |i: usize, at| {
+            let (ctx, terms, slot) = &slots[i];
+            calls.peer_prices(ctx, terms, *slot, at).1
+        };
+        let t = SLOT + 18 * 600 + blind::SLOT_GRACE_SECS;
+        assert!((0..17).all(|i| waits(i, t)));
+        assert_eq!(calls.slots_asked(), 16); // the last one waits for room
+        pass(DELTA_SECS + 1).await;
+        let t = t + DELTA_SECS + 1;
+        assert!((0..16).all(|i| !waits(i, t)) && waits(16, t));
+        pass(DELTA_SECS + 1).await;
+        assert!(!waits(16, t + DELTA_SECS + 1));
+        // all of them again, as often as an attacker likes; the new slot waits for Δ only
+        let t = t + 1_000;
+        assert!((0..17).all(|i| !waits(i, t)));
+        assert!(waits(17, t));
+        pass(DELTA_SECS + 1).await;
+        assert!(!waits(17, t + DELTA_SECS + 1));
+    }
+
+    /// After an absence, held messages of dropped rounds go; its stored word is still sent.
+    #[test]
+    fn away_keeps_only_held_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = Node::new(dir.path(), 0x21);
+        let message = |kind: &str| Outgoing {
+            peers: vec![xhex(0x22)],
+            env: Envelope::sign(&sk(0x21), kind, ROUND_PATH, &"x", SLOT).unwrap(),
+        };
+        let held = [KIND_STATE, KIND_OUTCOME, KIND_FORWARD].map(message);
+        n.rounds.held.lock().unwrap().extend(held);
+        n.rounds.away(&n.me, SLOT, SLOT + 1_000).unwrap();
+        let sent = n.rounds.tick(&n.me, SLOT + 1_000);
+        let kinds: Vec<_> = sent.iter().map(|m| m.env.kind.as_str()).collect();
+        assert_eq!(kinds, [KIND_OUTCOME]);
+    }
+
+    /// Only valid attestations of the quorum for this very slot count, whoever shows them.
+    #[tokio::test]
+    async fn a_peer_cannot_show_a_false_price() {
+        let req = manifest_view(&request(0x33, SLOT));
+        let all = prices(SLOT).await;
+        let key = blind::frozen_slot_key("EUR", SLOT, &req.oracle_pubkeys_hex, 2);
+        let view = |own: &blind::SlotAttestationProof, frozen: Vec<_>| crate::peer_api::SlotView {
+            event_id: String::new(),
+            announcement: Some(own.announcement_event_json.clone()),
+            attestation: Some(own.attestation_event_json.clone()),
+            frozen: [(key.clone(), frozen)].into(),
+        };
+        let count = |v| crate::intent::view_prices(&req, SLOT, &v).len();
+        assert_eq!(count(view(&all[0], vec![])), 1);
+        assert_eq!(count(view(&all[0], all.clone())), 3);
+        // of another slot, of a stranger, or with another's attestation
+        let late = make_slot_proof(0x23, Fiat::Eur, SLOT + 600, 60_000).await;
+        let stranger = make_slot_proof(0x55, Fiat::Eur, SLOT, 60_000).await;
+        let mut mixed = all[1].clone();
+        mixed.attestation_event_json = all[2].attestation_event_json.clone();
+        assert_eq!(count(view(&late, vec![stranger, mixed])), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -827,6 +827,19 @@ pub fn verify_slot_median_price(
     }
 }
 
+/// This Nostracle's own announcement and attestation of `slot`, once it attested it.
+pub fn own_slot_proof(
+    storage: &FileStorage,
+    fiat: crate::price::Fiat,
+    slot: u64,
+) -> Option<SlotAttestationProof> {
+    let rec = storage.nostr_record(&format!("{}-{slot}", fiat.pair()));
+    Some(SlotAttestationProof {
+        announcement_event_json: rec.announcement?.as_json(),
+        attestation_event_json: rec.attestation?.as_json(),
+    })
+}
+
 /// Key of a frozen slot set: currency, slot, threshold and the sorted quorum.
 pub fn frozen_slot_key(
     currency: &str,
