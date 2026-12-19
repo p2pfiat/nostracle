@@ -106,6 +106,10 @@ pub struct Service {
     published_exit_reqs: RefCell<HashSet<String>>,
     topup: RefCell<TopUp>,
     backfill: RefCell<Backfill>,
+    /// Held by a tick and by zap deliveries, which write the same records. Requests
+    /// (`request_exit`, `sign_dispute`) do not take it: they run beside a tick, so a long tick
+    /// (catching up after downtime, slow relays) no longer holds them up.
+    work: tokio::sync::Mutex<()>,
     /// Part C: what a peer call needs (`peer_api.tor_socks` set), and the calls' shared state.
     peer_ctx: Option<crate::intent::PeerCtx>,
     peer_calls: crate::intent::PeerCalls,
@@ -208,6 +212,7 @@ impl Service {
         Ok(Self {
             topup: RefCell::new(topup),
             backfill: RefCell::default(),
+            work: tokio::sync::Mutex::new(()),
             cfg,
             oracle,
             oracle_sk: key,
@@ -316,10 +321,11 @@ impl Service {
 
     /// One pass of announce -> attest -> publish -> archive. Safe to call repeatedly.
     pub async fn tick(&self) -> Result<()> {
+        let _work = self.work.lock().await;
         let t = now();
         self.announce(t).await?;
         // A failing relay or zap scan must never hold up attesting.
-        if let Err(e) = self.process_zaps(t).await {
+        if let Err(e) = self.process_zaps_locked(t).await {
             log::warn!("zap scan: {e:#}");
         }
         if let Err(e) = self.process_disputes(t).await {
@@ -331,6 +337,7 @@ impl Service {
     /// Scheduled pass without zap/dispute relay polling (used in daemon mode alongside
     /// persistent Nostr subscriptions).
     pub async fn tick_scheduled(&self) -> Result<()> {
+        let _work = self.work.lock().await;
         let t = now();
         self.announce(t).await?;
         self.tick_after_scans(t).await
@@ -341,7 +348,7 @@ impl Service {
     /// subscription, or a lagged notification stream). Already-handled events are skipped.
     pub async fn scan_incoming(&self) {
         let t = now();
-        if let Err(e) = self.process_zaps(t).await {
+        if let Err(e) = self.process_zaps_with_work(t).await {
             log::warn!("fallback zap scan: {e:#}");
         }
         if let Err(e) = self.process_disputes(t).await {
@@ -418,11 +425,11 @@ impl Service {
                     .await?;
                 }
             }
-            Kind::ZapReceipt
-                if self.zapper.is_some_and(|z| event.pubkey == z)
-                    && self.handle_zap_receipt(&event, t).await? =>
-            {
-                self.deliver().await?;
+            Kind::ZapReceipt if self.zapper.is_some_and(|z| event.pubkey == z) => {
+                let _work = self.work.lock().await;
+                if self.handle_zap_receipt(&event, t).await? {
+                    self.deliver().await?;
+                }
             }
             _ => {}
         }
@@ -785,7 +792,14 @@ impl Service {
     }
 
     /// Read new zap receipts and record what they pay for.
-    async fn process_zaps(&self, t: u64) -> Result<()> {
+    /// `process_zaps` for a caller that does not hold `work` yet.
+    async fn process_zaps_with_work(&self, t: u64) -> Result<()> {
+        let _work = self.work.lock().await;
+        self.process_zaps_locked(t).await
+    }
+
+    /// Caller holds `work`.
+    async fn process_zaps_locked(&self, t: u64) -> Result<()> {
         let (Some(client), Some(zapper)) = (&self.nostr, self.zapper) else {
             return Ok(());
         };
