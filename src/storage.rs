@@ -366,6 +366,21 @@ impl FileStorage {
         self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// Like `update_nostr`, but in memory only: call `save` once the batch is done. Only for
+    /// bookkeeping that is cheap to lose, such as relay acks: a crash before `save` means those
+    /// events are sent once more. Every write puts the whole file on disk, so one per event made
+    /// a catch-up after an outage take many minutes.
+    pub fn update_nostr_unsaved(&self, event_id: &str, f: impl FnOnce(&mut NostrRecord)) {
+        let mut st = self.state.lock().unwrap();
+        f(st.nostr.entry(event_id.to_string()).or_default());
+    }
+
+    /// Write the state to disk now.
+    pub fn save(&self) -> Result<()> {
+        let st = self.state.lock().unwrap();
+        self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     pub fn last_social_post(&self, unit: &str) -> u64 {
         self.state
             .lock()
@@ -1146,8 +1161,17 @@ impl FileStorage {
     }
 
     pub fn mark_missed(&self, event_id: &str) -> Result<()> {
+        self.mark_missed_all(&[event_id.to_string()])
+    }
+
+    /// Mark these events missed with one write, however many there are.
+    pub fn mark_missed_all(&self, event_ids: &[String]) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        if st.missed.insert(event_id.to_string()) {
+        let mut changed = false;
+        for id in event_ids {
+            changed |= st.missed.insert(id.clone());
+        }
+        if changed {
             self.persist(&st).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(())

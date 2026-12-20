@@ -116,6 +116,11 @@ pub struct Service {
 }
 
 /// May this event's attestation be published for everyone at time `t`?
+/// Order in which `publish` handles events: lowest first. Nearest to now, matured or not.
+fn publish_rank(maturity: u64, t: u64) -> u64 {
+    maturity.abs_diff(t)
+}
+
 pub fn attestation_is_public(cfg: &Config, maturity: u64, t: u64) -> bool {
     match &cfg.pricing {
         None => true,
@@ -470,6 +475,8 @@ impl Service {
     async fn attest(&self, t: u64) -> Result<()> {
         let mut prices: HashMap<String, Option<i64>> = HashMap::new();
         let mut nostr_feeds: Option<Feeds> = None;
+        // Written in one go below: after an outage there can be dozens.
+        let mut missed = Vec::new();
         for ev in self.oracle.storage.list_events() {
             let m = maturity(&ev);
             if !ev.signatures.is_empty() || m > t || self.oracle.storage.is_missed(&ev.event_id) {
@@ -481,7 +488,7 @@ impl Service {
                     ev.event_id,
                     self.cfg.max_attest_delay_secs
                 );
-                self.oracle.storage.mark_missed(&ev.event_id)?;
+                missed.push(ev.event_id.clone());
                 continue;
             }
             let fiat = match unit_of(&ev).as_deref() {
@@ -521,7 +528,7 @@ impl Service {
                 .map_err(|e| anyhow!("attest {}: {e}", ev.event_id))?;
             log::info!("attested {} = {p} {}", ev.event_id, fiat.code());
         }
-        Ok(())
+        self.oracle.storage.mark_missed_all(&missed)
     }
 
     /// Add or drop backup relays; see `relays::TopUp`. Never fails: it must not hold up a tick.
@@ -637,8 +644,10 @@ impl Service {
         let mut budget = PUBLISH_BATCH;
         let mut backfill_left = BACKFILL_PER_TICK;
         let mut events = self.oracle.storage.list_events();
-        // Most urgent first: nearest maturity.
-        events.sort_by_key(maturity);
+        // Most urgent first: nearest to now, on either side. After an outage the new prices go
+        // out before the rebroadcasts of the last two days; the same events are sent either way.
+        events.sort_by_key(|ev| publish_rank(maturity(ev), t));
+        let mut unsaved = false;
         for ev in events {
             if budget == 0 {
                 break;
@@ -764,7 +773,8 @@ impl Service {
             if ann_acks < need {
                 log::warn!("announcement {id}: only {ann_acks}/{need} relays accepted");
             }
-            self.oracle.storage.update_nostr(&id, |r| {
+            unsaved = true;
+            self.oracle.storage.update_nostr_unsaved(&id, |r| {
                 r.announcement_acks = ann_acks;
                 r.attestation_acks = att_acks;
                 r.social_note_acks = social_acks;
@@ -777,7 +787,11 @@ impl Service {
                 if full_send {
                     r.last_broadcast = t;
                 }
-            })?;
+            });
+        }
+        // One write for the whole pass, not one per event.
+        if unsaved {
+            self.oracle.storage.save()?;
         }
         Ok(())
     }
@@ -2557,6 +2571,15 @@ pub async fn fetch_slot_attestations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publish_handles_new_prices_before_old_rebroadcasts() {
+        let t = 1_000_000;
+        // two days old, just matured, maturing soon, far ahead
+        let mut ms = vec![t - 2 * 86_400, t - 600, t + 1_200, t + 3 * 86_400];
+        ms.sort_by_key(|m| publish_rank(*m, t));
+        assert_eq!(ms, vec![t - 600, t + 1_200, t - 2 * 86_400, t + 3 * 86_400]);
+    }
 
     #[test]
     fn slot_locks_count_per_requester() {

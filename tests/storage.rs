@@ -73,3 +73,30 @@ async fn archive_and_bump() {
     assert_eq!(FileStorage::open(&db).unwrap().next_nonce_index(), 1008);
     assert!(FileStorage::create(&db).is_err(), "create must not overwrite");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn batched_writes_reach_disk_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("events.json");
+    let st = FileStorage::create(&db).unwrap();
+
+    // relay acks stay in memory until `save`
+    st.update_nostr_unsaved("btcusd-1000", |r| r.announcement_acks = 3);
+    assert_eq!(st.nostr_record("btcusd-1000").announcement_acks, 3);
+    assert_eq!(
+        FileStorage::open(&db).unwrap().nostr_record("btcusd-1000").announcement_acks,
+        0
+    );
+    st.save().unwrap();
+    assert_eq!(
+        FileStorage::open(&db).unwrap().nostr_record("btcusd-1000").announcement_acks,
+        3
+    );
+
+    // many missed events, one write
+    let ids: Vec<String> = (1..=3).map(|i| format!("btcusd-{i}")).collect();
+    st.mark_missed_all(&ids).unwrap();
+    st.mark_missed_all(&[]).unwrap();
+    let back = FileStorage::open(&db).unwrap();
+    assert!(ids.iter().all(|id| back.is_missed(id)));
+}
