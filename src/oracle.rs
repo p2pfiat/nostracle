@@ -353,11 +353,15 @@ impl Service {
     /// subscription, or a lagged notification stream). Already-handled events are skipped.
     pub async fn scan_incoming(&self) {
         let t = now();
-        if let Err(e) = self.process_zaps_with_work(t).await {
-            log::warn!("fallback zap scan: {e:#}");
-        }
         if let Err(e) = self.process_disputes(t).await {
             log::warn!("fallback dispute scan: {e:#}");
+        }
+        let Ok(_work) = self.work.try_lock() else {
+            log::debug!("fallback zap scan skipped: tick in progress");
+            return;
+        };
+        if let Err(e) = self.process_zaps_locked(t).await {
+            log::warn!("fallback zap scan: {e:#}");
         }
     }
 
@@ -431,7 +435,12 @@ impl Service {
                 }
             }
             Kind::ZapReceipt if self.zapper.is_some_and(|z| event.pubkey == z) => {
-                let _work = self.work.lock().await;
+                let Ok(_work) = self.work.try_lock() else {
+                    log::debug!(
+                        "zap receipt deferred: tick in progress; fallback scan will pick it up"
+                    );
+                    return Ok(());
+                };
                 if self.handle_zap_receipt(&event, t).await? {
                     self.deliver().await?;
                 }
@@ -814,14 +823,7 @@ impl Service {
         }
     }
 
-    /// Read new zap receipts and record what they pay for.
-    /// `process_zaps` for a caller that does not hold `work` yet.
-    async fn process_zaps_with_work(&self, t: u64) -> Result<()> {
-        let _work = self.work.lock().await;
-        self.process_zaps_locked(t).await
-    }
-
-    /// Caller holds `work`.
+    /// Read new zap receipts and record what they pay for. Caller holds `work`.
     async fn process_zaps_locked(&self, t: u64) -> Result<()> {
         let (Some(client), Some(zapper)) = (&self.nostr, self.zapper) else {
             return Ok(());
@@ -2681,5 +2683,47 @@ mod tests {
     #[test]
     fn event_ids() {
         assert_eq!(event_id(Fiat::Eur, 1_763_650_800), "btceur-1763650800");
+    }
+
+    #[tokio::test]
+    async fn incoming_does_not_block_when_work_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("oracle.key");
+        let db_file = dir.path().join("events.json");
+        let sk = kormir::bitcoin::secp256k1::SecretKey::from_slice(&[7u8; 32]).unwrap();
+        std::fs::write(&key_file, hex::encode(sk.secret_bytes())).unwrap();
+        let st = FileStorage::open(&db_file).unwrap();
+        st.save().unwrap();
+
+        let mut cfg: Config = toml::from_str(
+            r#"relays = ["wss://a"]
+            min_relay_acks = 1"#,
+        )
+        .unwrap();
+        cfg.key_file = key_file;
+        cfg.db_file = db_file;
+
+        let mut svc = Service::new(cfg, false).await.unwrap();
+        let zapper_keys = Keys::generate();
+        svc.zapper = Some(zapper_keys.public_key());
+
+        let _held = svc.work.lock().await;
+
+        tokio::time::timeout(Duration::from_millis(200), svc.scan_incoming())
+            .await
+            .expect("scan_incoming must not block while work is held");
+
+        let zap = EventBuilder::new(Kind::ZapReceipt, "")
+            .sign_with_keys(&zapper_keys)
+            .unwrap();
+        let note = RelayPoolNotification::Event {
+            relay_url: RelayUrl::parse("wss://a").unwrap(),
+            subscription_id: SubscriptionId::new("sub"),
+            event: Box::new(zap),
+        };
+        tokio::time::timeout(Duration::from_millis(200), svc.handle_notification(note))
+            .await
+            .expect("handle_notification must not block on zap receipt while work is held")
+            .unwrap();
     }
 }
