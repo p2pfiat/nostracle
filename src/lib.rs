@@ -15,4 +15,5 @@ pub mod round;
 pub mod rounds;
 pub mod social;
 pub mod storage;
+pub mod traffic;
 pub mod zaps;

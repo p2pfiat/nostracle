@@ -164,6 +164,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Run { dry_run, once } => {
             let tick = Duration::from_secs(cfg.tick_secs);
+            let traffic_file = nostracle::traffic::ledger_path(&cfg.db_file);
             let svc = oracle::Service::new(cfg, !dry_run).await?;
             log::info!("oracle pubkey {}", svc.oracle.public_key());
             if let Err(e) = svc.publish_profile().await {
@@ -234,9 +235,12 @@ async fn main() -> Result<()> {
                     }
                 }
             };
+            // Own network use per day, in traffic.json next to the events (see traffic.rs).
+            let traffic = nostracle::traffic::run(traffic_file);
             tokio::select! {
                 _ = ticks => {}
                 _ = incoming => {}
+                _ = traffic => {}
                 _ = tokio::signal::ctrl_c() => {
                     log::info!("shutting down");
                 }
