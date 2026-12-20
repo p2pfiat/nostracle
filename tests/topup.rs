@@ -110,10 +110,17 @@ async fn added_relay_is_caught_up_without_resending_to_the_others() {
         .iter()
         .all(|r| accepted_by(r, &url1) && !accepted_by(r, &url2)));
 
-    // Restart with a second relay: only the catch-up runs, no full broadcast.
+    // Restart with a second relay: only the catch-up runs, no full broadcast, and only a
+    // few events per tick.
     let svc = Service::new(config(&dir, &[&url1, &url2], &url1, 0), true)
         .await
         .unwrap();
+    svc.tick().await.unwrap();
+    let caught_up = records(&svc)
+        .iter()
+        .filter(|r| accepted_by(r, &url2))
+        .count();
+    assert_eq!(caught_up, nostracle::relays::BACKFILL_PER_TICK);
     svc.tick().await.unwrap();
     let after = records(&svc);
     assert!(after

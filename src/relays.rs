@@ -7,9 +7,16 @@ use std::collections::{HashMap, HashSet};
 pub const MAX_FAILS: u32 = 3;
 /// A backup that stopped working is not tried again for this long.
 pub const BACKUP_RETRY_SECS: u64 = 3600;
-/// After a relay refused an announcement, catch-up sends to it stop for this long: it may
-/// be limiting our rate.
+/// After a relay refused an event, catch-up sends to it stop for this long: it may be
+/// limiting our rate. Each further refusal in a row doubles the pause, up to
+/// `BACKFILL_MAX_PAUSE_SECS`; a catch-up it accepts ends the doubling.
 pub const BACKFILL_PAUSE_SECS: u64 = 300;
+/// The longest pause after refusals in a row. A relay that bans us for a while must not
+/// be asked every few minutes.
+pub const BACKFILL_MAX_PAUSE_SECS: u64 = 2 * 3600;
+/// Catch-up sends per publish pass (one tick). Catching up is never urgent, and a burst of
+/// old events from one address gets it rate-limited or banned, for the fresh events too.
+pub const BACKFILL_PER_TICK: usize = 2;
 /// A refused announcement is not offered to that relay again for this long. It may never
 /// take it (e.g. too old), and must not hold up the next ones.
 pub const BACKFILL_RETRY_SECS: u64 = 6 * 3600;
@@ -120,6 +127,8 @@ impl TopUp {
 pub struct Backfill {
     paused: HashMap<RelayUrl, u64>,
     refused: HashMap<(RelayUrl, EventId), u64>,
+    /// Refusals in a row per relay, since it last accepted a catch-up.
+    strikes: HashMap<RelayUrl, u32>,
 }
 
 impl Backfill {
@@ -148,11 +157,33 @@ impl Backfill {
             .collect()
     }
 
+    /// `relay` refused `event`: pause catch-up sends to it, and do not offer it `event`
+    /// again for a long while.
     pub fn failed(&mut self, relay: &RelayUrl, event: EventId, t: u64) {
         self.refused.retain(|_, at| *at > t);
-        self.paused.insert(relay.clone(), t + BACKFILL_PAUSE_SECS);
+        self.pause(relay, t);
         self.refused
             .insert((relay.clone(), event), t + BACKFILL_RETRY_SECS);
+    }
+
+    /// `relay` refused something (any event): pause catch-up sends to it, longer for each
+    /// refusal in a row.
+    pub fn pause(&mut self, relay: &RelayUrl, t: u64) {
+        let n = self.strikes.entry(relay.clone()).or_insert(0);
+        *n = n.saturating_add(1);
+        let secs = BACKFILL_PAUSE_SECS
+            .saturating_mul(1u64 << (*n - 1).min(16))
+            .min(BACKFILL_MAX_PAUSE_SECS);
+        let until = t + secs;
+        let at = self.paused.entry(relay.clone()).or_insert(0);
+        *at = (*at).max(until);
+    }
+
+    /// These relays accepted a catch-up: they take our events again at this pace.
+    pub fn accepted<'a>(&mut self, relays: impl IntoIterator<Item = &'a RelayUrl>) {
+        for r in relays {
+            self.strikes.remove(r);
+        }
     }
 }
 
@@ -275,6 +306,57 @@ mod tests {
             b.targets(&both, &[], one, BACKFILL_RETRY_SECS),
             [url("a"), url("x")]
         );
+    }
+
+    #[test]
+    fn refusals_in_a_row_double_the_pause_up_to_the_cap() {
+        let mut b = Backfill::default();
+        let ev = EventId::all_zeros();
+        let x = l(&["x"]);
+        let mut t = 0;
+        let mut pause = BACKFILL_PAUSE_SECS;
+        for _ in 0..8 {
+            b.pause(&url("x"), t);
+            assert!(
+                b.targets(&x, &[], ev, t + pause - 1).is_empty(),
+                "paused {pause}"
+            );
+            t += pause;
+            assert_eq!(b.targets(&x, &[], ev, t), [url("x")]);
+            pause = (pause * 2).min(BACKFILL_MAX_PAUSE_SECS);
+        }
+        assert_eq!(pause, BACKFILL_MAX_PAUSE_SECS, "the cap is reached");
+    }
+
+    #[test]
+    fn an_accepted_catch_up_ends_the_doubling() {
+        let mut b = Backfill::default();
+        let ev = EventId::all_zeros();
+        let x = l(&["x"]);
+        b.pause(&url("x"), 0);
+        b.pause(&url("x"), BACKFILL_PAUSE_SECS);
+        b.accepted([&url("x")]);
+        let t = 10 * BACKFILL_PAUSE_SECS;
+        b.pause(&url("x"), t);
+        assert_eq!(
+            b.targets(&x, &[], ev, t + BACKFILL_PAUSE_SECS),
+            [url("x")],
+            "back to the short pause"
+        );
+    }
+
+    #[test]
+    fn a_pause_is_never_shortened() {
+        let mut b = Backfill::default();
+        let ev = EventId::all_zeros();
+        for _ in 0..4 {
+            b.pause(&url("x"), 0);
+        }
+        b.accepted([&url("x")]);
+        b.pause(&url("x"), 1);
+        assert!(b
+            .targets(&l(&["x"]), &[], ev, 1 + BACKFILL_PAUSE_SECS)
+            .is_empty());
     }
 
     #[test]

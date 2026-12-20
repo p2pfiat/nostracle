@@ -8,7 +8,7 @@ use crate::dispute;
 use crate::feeds::{self, Feeds};
 use crate::nip88;
 use crate::price::{self, Fiat};
-use crate::relays::{Backfill, Change, TopUp};
+use crate::relays::{Backfill, Change, TopUp, BACKFILL_PER_TICK};
 use crate::social;
 use crate::storage::{maturity, FileStorage, Payment, PaymentStatus};
 use crate::zaps::{self, BuyerMessage, VerifiedZap, ZapTarget};
@@ -578,11 +578,16 @@ impl Service {
                         .borrow_mut()
                         .observe(&out.success, out.failed.keys());
                 }
-                if ev.kind == Kind::Custom(nip88::KIND_ANNOUNCEMENT) {
-                    for relay in out.failed.keys() {
-                        self.backfill.borrow_mut().failed(relay, ev.id, now());
+                // Any refusal may be a rate limit: catching up with that relay waits.
+                let mut backfill = self.backfill.borrow_mut();
+                for relay in out.failed.keys() {
+                    if ev.kind == Kind::Custom(nip88::KIND_ANNOUNCEMENT) {
+                        backfill.failed(relay, ev.id, now());
+                    } else {
+                        backfill.pause(relay, now());
                     }
                 }
+                drop(backfill);
                 out.success
             }
             Err(e) => {
@@ -618,6 +623,7 @@ impl Service {
             }
         }
         self.topup.borrow_mut().observe(&out.success, []);
+        self.backfill.borrow_mut().accepted(&out.success);
         out.success
     }
 
@@ -629,6 +635,7 @@ impl Service {
         let need = self.cfg.min_relay_acks;
         let relays = self.topup.borrow().current();
         let mut budget = PUBLISH_BATCH;
+        let mut backfill_left = BACKFILL_PER_TICK;
         let mut events = self.oracle.storage.list_events();
         // Most urgent first: nearest maturity.
         events.sort_by_key(maturity);
@@ -669,7 +676,8 @@ impl Service {
                 && rec.last_broadcast + self.cfg.rebroadcast_secs <= t;
             let send_ann = rec.announcement_acks < need || rebroadcast;
             // Relays added since, or that refused it. Nobody needs the nonces of matured events.
-            let lacking = if m > t && !send_ann {
+            // Only a few per pass: catching up is never urgent, and a burst gets us banned.
+            let lacking = if m > t && !send_ann && backfill_left > 0 {
                 let working: Vec<String> = relays
                     .iter()
                     .filter(|r| self.topup.borrow().works(r))
@@ -707,6 +715,7 @@ impl Service {
                 ann_acks = ann_acks.max(accepted.len());
             } else if !lacking.is_empty() {
                 budget -= 1;
+                backfill_left -= 1;
                 accepted = self.send_backfill(client, &ann_ev, lacking).await;
             }
             if let (true, Some(a)) = (send_att, &att_ev) {
