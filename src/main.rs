@@ -8,8 +8,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// How often daemon mode re-polls relays for dispute requests and zap receipts, as a
-/// safety net behind the persistent subscription.
-const FALLBACK_SCAN: Duration = Duration::from_secs(600);
+/// safety net behind the persistent subscription. Each scan downloads the stored gift wraps
+/// of the last 48 hours again (about 2 MB over the relays, measured 2026-12-21): every 10
+/// minutes that was ~290 MB a day per Nostracle. A relay that reconnects needs no scan, since
+/// nostr-sdk then subscribes again and the relay re-sends what it stored. Our own stream lagging
+/// or closing does need one: it is scanned right away (see the `incoming` loop).
+const FALLBACK_SCAN: Duration = Duration::from_secs(3600);
 
 #[derive(Parser)]
 #[command(version, about = "DLC price oracle on nostr (draft DLC oracle NIP, kinds 88/89)")]
@@ -221,11 +225,13 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                    log::warn!("notification stream lagged by {n} message(s)");
+                                    log::warn!("notification stream lagged by {n} message(s): scanning now");
+                                    svc.scan_incoming().await;
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                    log::warn!("notification stream closed");
+                                    log::warn!("notification stream closed: scanning now");
                                     notifications = None;
+                                    svc.scan_incoming().await;
                                 }
                             }
                         }
