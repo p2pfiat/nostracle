@@ -1616,9 +1616,7 @@ mod tests {
         let path = dir.path().join("db.json");
         let st = FileStorage::open(&path).unwrap();
         let out = coin.manifest.vtxo_outpoint.clone();
-        // the temporary file cannot be created where a directory stands
-        let block = path.with_extension("json.tmp");
-        std::fs::create_dir(&block).unwrap();
+        crate::journal::blocked::block(&path);
         assert!(st.commit_slot(&out, SLOT, &coin.lo).is_err());
         assert!(st.commit_slot(&out, SLOT, &coin.lo).is_err());
         assert!(!st.is_committed(&out, SLOT));
@@ -1647,7 +1645,7 @@ mod tests {
         assert!(st.get_dispute_lock(&out).is_none());
         assert!(st.get_frozen_slot("k").is_none());
         assert!(st.coin_records(&out).is_none());
-        std::fs::remove_dir(&block).unwrap();
+        crate::journal::blocked::allow(&path);
         st.commit_slot(&out, SLOT, &coin.lo).unwrap();
         assert!(FileStorage::open(&path).unwrap().is_committed(&out, SLOT));
     }

@@ -1,6 +1,6 @@
 # Copy to config.toml and adjust.
 key_file = "data/oracle.key"
-db_file  = "data/events.json"   # BACK UP together with the key (see README)
+db_file  = "data/events.json"   # BACK UP with events.journal and the key (see README)
 
 # Wallets look for announcements, attestations and dispute answers on the p2pFiat
 # web app's own relays, so keep those here (marked "app").

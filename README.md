@@ -62,7 +62,7 @@ The fastest way to run a 24/7 Nostracle on an Umbrel (Raspberry Pi ARM64) or any
 Install and run https://github.com/p2pfiat/nostracle 24/7 with Docker on my Umbrel (umbrel@home.local) or Linux server. Ask me for my oracle name and optional Lightning address first, initialize the keypair, verify `nostracle status`, and print my npub1… so I can join the p2pFiat quorum.
 ```
 
-*(Works out of the box with the included [`Dockerfile`](Dockerfile) and [`config.example.toml`](config.example.toml). Always back up `data/oracle.key` and `data/events.json` together — see [Keys and backups](#operating-it) below.)*
+*(Works out of the box with the included [`Dockerfile`](Dockerfile) and [`config.example.toml`](config.example.toml). Always back up `data/oracle.key`, `data/events.json` and `data/events.journal` together — see [Keys and backups](#operating-it) below.)*
 
 <details>
 <summary>📋 <strong>Full step-by-step AI Agent System Prompt (expand to copy)</strong></summary>
@@ -95,7 +95,7 @@ Then perform these exact steps automatically:
 7. Report back:
    - My Nostracle's **`npub1…`** (so I can share it with `@p2pfiat` to join the NIP-51 curated quorum!)
    - Confirmation that `status` is healthy and price feeds are working
-   - A clear reminder to ALWAYS back up `data/oracle.key` and `data/events.json` TOGETHER (never restore an older `events.json` with the same key).
+   - A clear reminder to ALWAYS back up `data/oracle.key`, `data/events.json` and `data/events.journal` TOGETHER (never restore an older `events.json` with the same key).
 ```
 
 </details>
@@ -211,9 +211,16 @@ Deployment files: [`Dockerfile`](Dockerfile) (with a `status` healthcheck),
   downtime around maturities (default daily series: 00:00 UTC).
 - **Archive:** events are moved to `events.archive.jsonl` `archive_after_secs`
   after maturity, keeping `events.json` small.
+- **Journal:** a save appends only what changed to `events.journal`, next to `events.json`. Once the
+  journal is as large as `events.json`, the whole state goes to a new `events.json` and the journal
+  starts empty. The two belong together: without its journal, or with that of another
+  `events.json`, nothing starts.
+- **Going back to a version before the journal:** such a version stops at the new `events.json`.
+  Stop the oracle, run `nostracle export-db --out data/events-old.json`, remove `events.json` and
+  `events.journal`, and rename the export to `events.json`. Never use an older copy instead.
 
-> **Keys and backups.** Back up `oracle.key` once (offline) and `events.json`
-> often (`deploy/backup.sh`, e.g. every 10 minutes). Nonces are derived from the key
+> **Keys and backups.** Back up `oracle.key` once (offline), and `events.json`
+> with `events.journal` often (`deploy/backup.sh`, e.g. every 10 minutes). Nonces are derived from the key
 > and a counter stored in the db. Reusing a nonce for two different outcomes leaks
 > the key. So:
 > - `run` refuses to start without the db;
@@ -221,7 +228,9 @@ Deployment files: [`Dockerfile`](Dockerfile) (with a `status` healthcheck),
 >   starting**, with N larger than the nonces used since the backup (default
 >   schedule: ~1 000 per day; `--by 100000` is plenty and harmless). Events announced
 >   after the backup are re-announced with new nonces; contracts built on the lost
->   announcements will refund.
+>   announcements will refund. Restore `events.json` and `events.journal` of the same moment,
+>   and remove a journal that is not from the backup. If the backup has no journal,
+>   `bump-nonces` accepts that; `run` does not before it.
 > - **with the peer API on, also delete `events.alive` before starting on a restored
 >   backup.** It says when this Nostracle was last up. Without it, the Nostracle first
 >   reads what its peers decided on every contract, before it signs anything.
