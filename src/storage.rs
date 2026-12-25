@@ -7,14 +7,15 @@
 //! 2. An event is never signed twice with different outcomes (same key leak).
 //!    `save_signatures` refuses if signatures already exist.
 //!
-//! Every mutation rewrites the whole file via write-to-temp + rename. Finished
-//! events are moved to an append-only archive so the live file stays small.
+//! Every mutation is on disk before it returns: as a line in the journal next to the file, see
+//! `journal`. Finished events are moved to an append-only archive so the live file stays small.
 
 use crate::blind::{ExitRequestLock, SlotAttestationProof};
 use crate::dispute::{DisputeRequest, DisputeResponse};
+use crate::journal::{self, one, put, Entries, Journal, Missing, Scan};
 use crate::peer_api::Envelope;
 use crate::round::{RoundKey, RoundOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use kormir::error::Error as KError;
 use kormir::storage::{OracleEventData, Storage};
 use kormir::{OracleAnnouncement, Signature};
@@ -138,6 +139,84 @@ struct State {
     doubts: BTreeMap<String, BTreeMap<u64, StoredRound>>,
 }
 
+impl Entries for State {
+    fn each(&self, out: &mut Scan) -> serde_json::Result<()> {
+        // every field by name: a new one does not compile until it is saved here
+        let State {
+            next_nonce_index,
+            events,
+            nostr,
+            missed,
+            payments,
+            last_social_post,
+            dispute_locks,
+            exit_locks,
+            frozen_slots,
+            fences,
+            committed,
+            committed_requesters,
+            coins,
+            rounds,
+            evidence,
+            running,
+            outages,
+            absences,
+            back_at,
+            caught_up,
+            doubts,
+        } = self;
+        out.entry("next_nonce_index", "", next_nonce_index)?;
+        out.entry("missed", "", missed)?;
+        out.entry("running", "", running)?;
+        out.entry("outages", "", outages)?;
+        out.entry("absences", "", absences)?;
+        out.entry("back_at", "", back_at)?;
+        out.map("events", events)?;
+        out.map("nostr", nostr)?;
+        out.map("payments", payments)?;
+        out.map("last_social_post", last_social_post)?;
+        out.map("dispute_locks", dispute_locks)?;
+        out.map("exit_locks", exit_locks)?;
+        out.map("frozen_slots", frozen_slots)?;
+        out.map("fences", fences)?;
+        out.map("committed", committed)?;
+        out.map("committed_requesters", committed_requesters)?;
+        out.map("coins", coins)?;
+        out.map("rounds", rounds)?;
+        out.map("evidence", evidence)?;
+        out.map("caught_up", caught_up)?;
+        out.map("doubts", doubts)?;
+        Ok(())
+    }
+
+    fn set(&mut self, field: &str, key: &str, value: Option<&str>) -> Result<()> {
+        match field {
+            "next_nonce_index" => one(&mut self.next_nonce_index, value),
+            "missed" => one(&mut self.missed, value),
+            "running" => one(&mut self.running, value),
+            "outages" => one(&mut self.outages, value),
+            "absences" => one(&mut self.absences, value),
+            "back_at" => one(&mut self.back_at, value),
+            "events" => put(&mut self.events, key, value),
+            "nostr" => put(&mut self.nostr, key, value),
+            "payments" => put(&mut self.payments, key, value),
+            "last_social_post" => put(&mut self.last_social_post, key, value),
+            "dispute_locks" => put(&mut self.dispute_locks, key, value),
+            "exit_locks" => put(&mut self.exit_locks, key, value),
+            "frozen_slots" => put(&mut self.frozen_slots, key, value),
+            "fences" => put(&mut self.fences, key, value),
+            "committed" => put(&mut self.committed, key, value),
+            "committed_requesters" => put(&mut self.committed_requesters, key, value),
+            "coins" => put(&mut self.coins, key, value),
+            "rounds" => put(&mut self.rounds, key, value),
+            "evidence" => put(&mut self.evidence, key, value),
+            "caught_up" => put(&mut self.caught_up, key, value),
+            "doubts" => put(&mut self.doubts, key, value),
+            _ => anyhow::bail!("unknown field"),
+        }
+    }
+}
+
 /// Lock records and attestations of one slot of a coin, as Nostr event JSON.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotEvidence {
@@ -243,6 +322,7 @@ pub struct CoinRecords {
 pub struct FileStorage {
     path: PathBuf,
     state: Arc<Mutex<State>>,
+    journal: Arc<Mutex<Journal>>,
 }
 
 pub fn maturity(ev: &OracleEventData) -> u64 {
@@ -283,10 +363,18 @@ impl State {
 
 impl FileStorage {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_with(path.as_ref(), Missing::Refuse)
+    }
+
+    /// Open a db file restored from a backup, also when its journal is gone. Only to skip the
+    /// nonce counter ahead (`bump_nonces`) before anything else.
+    pub fn open_restored(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), Missing::Accept)
+    }
+
+    fn open_with(path: &Path, missing: Missing) -> Result<Self> {
         let state = if path.exists() {
-            let bytes = std::fs::read(&path).with_context(|| format!("read {path:?}"))?;
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {path:?}"))?
+            journal::load(path, missing)?
         } else {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -294,8 +382,9 @@ impl FileStorage {
             State::default()
         };
         Ok(Self {
-            path,
+            path: path.to_path_buf(),
             state: Arc::new(Mutex::new(state)),
+            journal: Arc::new(Mutex::new(Journal::new(path))),
         })
     }
 
@@ -303,6 +392,8 @@ impl FileStorage {
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         anyhow::ensure!(!path.exists(), "{path:?} already exists");
+        let journal = journal::journal_path(path);
+        anyhow::ensure!(!journal.exists(), "{journal:?} is there without {path:?}");
         let s = Self::open(path)?;
         s.persist(&s.state.lock().unwrap())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -313,19 +404,17 @@ impl FileStorage {
         self.path.with_extension("archive.jsonl")
     }
 
+    /// Put what changed on disk.
     fn persist(&self, state: &State) -> Result<(), KError> {
-        let tmp = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec(state).map_err(|_| KError::Internal)?;
-        let write = || -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
-        };
-        write().map_err(|e| {
-            log::error!("persist {:?}: {e}", self.path);
+        self.journal.lock().unwrap().save(state).map_err(|e| {
+            log::error!("persist {:?}: {e:#}", self.path);
             KError::StorageFailure
         })
+    }
+
+    /// Write the whole state to a new file that versions before the journal can read.
+    pub fn export(&self, to: &Path) -> Result<()> {
+        journal::write_plain(&*self.state.lock().unwrap(), to)
     }
 
     /// Write the state, or put `before` back when that fails.
@@ -368,8 +457,8 @@ impl FileStorage {
 
     /// Like `update_nostr`, but in memory only: call `save` once the batch is done. Only for
     /// bookkeeping that is cheap to lose, such as relay acks: a crash before `save` means those
-    /// events are sent once more. Every write puts the whole file on disk, so one per event made
-    /// a catch-up after an outage take many minutes.
+    /// events are sent once more. A write per event is a sync per event, which made a catch-up
+    /// after an outage slow.
     pub fn update_nostr_unsaved(&self, event_id: &str, f: impl FnOnce(&mut NostrRecord)) {
         let mut st = self.state.lock().unwrap();
         f(st.nostr.entry(event_id.to_string()).or_default());

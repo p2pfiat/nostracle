@@ -1802,9 +1802,8 @@ mod tests {
         let state2 = n2.rounds.receive(&n2.me, &first[0].env, t).unwrap();
         let env = &state2[0].env;
 
-        // the temporary file cannot be created where a directory stands
-        let block = dir.path().join("33.json.tmp");
-        std::fs::create_dir(&block).unwrap();
+        let db = dir.path().join("33.json");
+        crate::journal::blocked::block(&db);
         let key = key_of(&manifest_view(&req), SLOT, Reason::SubQuorum);
         let shown = || {
             let running = n1.rounds.running.lock().unwrap();
@@ -1814,15 +1813,15 @@ mod tests {
         let e = n1.rounds.receive(&n1.me, env, t + 1).unwrap_err();
         assert!(e.is::<NotStored>());
         assert_eq!(shown(), before);
-        std::fs::remove_dir(&block).unwrap();
+        crate::journal::blocked::allow(&db);
         n1.rounds.receive(&n1.me, env, t + 2).unwrap();
         assert_ne!(shown(), before);
 
-        std::fs::create_dir(&block).unwrap();
+        crate::journal::blocked::block(&db);
         let round2 = t + round::ROUND1_SECS + 1;
         assert!(n1.rounds.tick(&n1.me, round2).is_empty());
         assert!(n1.rounds.tick(&n1.me, round2 + 2).is_empty());
-        std::fs::remove_dir(&block).unwrap();
+        crate::journal::blocked::allow(&db);
         let late = n1.rounds.tick(&n1.me, round2 + 4);
         assert!(late.iter().any(|o| o.env.kind == KIND_FORWARD));
         assert!(n1.rounds.tick(&n1.me, round2 + 6).is_empty());

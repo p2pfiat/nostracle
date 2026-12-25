@@ -89,6 +89,12 @@ enum Cmd {
         #[arg(long, default_value_t = 100)]
         min_fee_sats: u64,
     },
+    /// Write the whole db to a new file that versions before the journal can read. Stop `run`
+    /// first. Use that file as the db to go back to such a version.
+    ExportDb {
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Skip the nonce counter ahead. REQUIRED after restoring an older db backup.
     BumpNonces {
         #[arg(long)]
@@ -290,8 +296,14 @@ async fn main() -> Result<()> {
             let resp = dispute::evaluate_and_sign_dispute(&sk, &req, live_spot, min_fee_sats, oracle::now())?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
+        Cmd::ExportDb { out } => {
+            anyhow::ensure!(cfg.db_file.exists(), "{:?} does not exist", cfg.db_file);
+            FileStorage::open(&cfg.db_file)?.export(&out)?;
+            println!("wrote {out:?}");
+        }
         Cmd::BumpNonces { by } => {
-            let st = FileStorage::open(&cfg.db_file)?;
+            anyhow::ensure!(cfg.db_file.exists(), "{:?} does not exist", cfg.db_file);
+            let st = FileStorage::open_restored(&cfg.db_file)?;
             println!("next nonce index now {}", st.bump_nonces(by)?);
         }
     }
