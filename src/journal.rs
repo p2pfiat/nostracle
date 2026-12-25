@@ -17,15 +17,17 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How a db file of this version starts. Older files are the bare state.
-const MARK: &[u8] = b"{\"format\":2,";
+/// How a db file with a format starts. Older files are the bare state.
+const MARK: &[u8] = b"{\"format\":";
+/// How a db file of this version starts.
+const MARK_2: &[u8] = b"{\"format\":2,";
 /// A journal smaller than this never leads to a new db file.
 const MIN_JOURNAL_LIMIT: u64 = 1 << 20;
 
@@ -35,6 +37,21 @@ pub trait Entries: Serialize + DeserializeOwned + Default {
     fn each(&self, out: &mut Scan) -> serde_json::Result<()>;
     /// Set one entry to a value in JSON, or remove it (`None`).
     fn set(&mut self, field: &str, key: &str, value: Option<&str>) -> Result<()>;
+}
+
+/// `Entries::set` for a field that is a map.
+pub fn put<T: DeserializeOwned>(map: &mut BTreeMap<String, T>, key: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(v) => map.insert(key.to_string(), serde_json::from_str(v)?),
+        None => map.remove(key),
+    };
+    Ok(())
+}
+
+/// `Entries::set` for a single value. It is never removed, so `None` is an empty `Option`.
+pub fn one<T: DeserializeOwned>(to: &mut T, value: Option<&str>) -> Result<()> {
+    *to = serde_json::from_str(value.unwrap_or("null"))?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -50,7 +67,6 @@ struct DbFile<'a, S> {
 
 #[derive(Deserialize)]
 struct DbFileOwned<S> {
-    format: u32,
     id: String,
     before: Option<String>,
     state: S,
@@ -91,6 +107,9 @@ impl Scan {
     ) -> serde_json::Result<()> {
         self.buf.clear();
         serde_json::to_writer(&mut self.buf, value)?;
+        if !key.is_empty() && self.buf == b"null" {
+            return Err(serde::ser::Error::custom(format!("{field} {key}: null would read as removed")));
+        }
         let hash = self.hasher.hash_one(&self.buf);
         if let Some(seen) = self.seen.get_mut(field).and_then(|f| f.get_mut(key)) {
             seen.round = self.round;
@@ -200,7 +219,8 @@ impl Journal {
     fn write_all<S: Entries>(&mut self, state: &S) -> Result<()> {
         self.len = None;
         let path = journal_path(&self.db);
-        let before = read_optional(&path)?.map(|b| header_of(&b)).transpose()?;
+        // One without a valid first line belongs to no db file: it is replaced as if it was absent.
+        let before = read_optional(&path)?.and_then(|b| header_of(&b).ok());
         let id = format!("{:016x}", rand::random::<u64>());
         let mut header = serde_json::to_vec(&Header { journal: id.clone() })?;
         header.push(b'\n');
@@ -320,10 +340,13 @@ fn load_once<S: Entries>(db: &Path, missing: Missing) -> Result<S> {
         }
         return serde_json::from_slice(&bytes).with_context(|| format!("parse {db:?}"));
     }
+    ensure!(bytes.starts_with(MARK_2), "{db:?} has an unknown format: a newer version wrote it");
     let file: DbFileOwned<S> = serde_json::from_slice(&bytes).with_context(|| format!("parse {db:?}"))?;
-    ensure!(file.format == 2, "{db:?} has the unknown format {}", file.format);
     let mut state = file.state;
-    let journal_id = journal.as_deref().map(header_of).transpose()?;
+    let journal_id = match journal.as_deref().map(header_of) {
+        Some(Err(e)) if missing == Missing::Refuse => return Err(e).with_context(|| format!("read {path:?}")),
+        id => id.and_then(Result::ok),
+    };
     match (journal, journal_id) {
         (Some(j), Some(id)) if id == file.id => replay(&mut state, &j).with_context(|| format!("read {path:?}"))?,
         (_, Some(id)) if file.before.as_ref() == Some(&id) => {}
@@ -388,27 +411,27 @@ pub mod blocked {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
     struct Small {
         counter: u32,
         items: BTreeMap<String, String>,
+        maybe: Option<u32>,
     }
 
     impl Entries for Small {
         fn each(&self, out: &mut Scan) -> serde_json::Result<()> {
             out.entry("counter", "", &self.counter)?;
-            out.map("items", &self.items)
+            out.map("items", &self.items)?;
+            out.entry("maybe", "", &self.maybe)
         }
         fn set(&mut self, field: &str, key: &str, value: Option<&str>) -> Result<()> {
-            match (field, value) {
-                ("counter", Some(v)) => self.counter = serde_json::from_str(v)?,
-                ("items", Some(v)) => drop(self.items.insert(key.into(), serde_json::from_str(v)?)),
-                ("items", None) => drop(self.items.remove(key)),
+            match field {
+                "counter" => one(&mut self.counter, value),
+                "items" => put(&mut self.items, key, value),
+                "maybe" => one(&mut self.maybe, value),
                 _ => bail!("unknown"),
             }
-            Ok(())
         }
     }
 
@@ -559,6 +582,47 @@ mod tests {
         // a backup of both files is complete
         std::fs::write(journal_path(&db), backup_journal).unwrap();
         assert_eq!(read(&db).unwrap().counter, 7);
+    }
+
+    #[test]
+    fn a_newer_format_is_named() {
+        let (_dir, db, _, _) = setup();
+        let next = String::from_utf8(std::fs::read(&db).unwrap()).unwrap().replacen(":2,", ":3,", 1);
+        std::fs::write(&db, next).unwrap();
+        for missing in [Missing::Refuse, Missing::Accept] {
+            let e = load::<Small>(&db, missing).unwrap_err().to_string();
+            assert!(e.contains("unknown format"), "{e}");
+        }
+    }
+
+    /// `bump-nonces` after a restore: it reads the db file alone, and its save works again.
+    #[test]
+    fn a_journal_without_a_first_line_stops_only_a_normal_start() {
+        for junk in ["", "{\"jour", "junk\n[[\"counter\",\"\",9]]\n"] {
+            let (_dir, db, _, _) = setup();
+            std::fs::write(journal_path(&db), junk).unwrap();
+            assert!(read(&db).is_err(), "{junk:?}");
+            let mut s: Small = load(&db, Missing::Accept).unwrap();
+            assert_eq!(s.counter, 1);
+            s.counter = 1000;
+            Journal::new(&db).save(&s).unwrap();
+            assert_eq!(read(&db).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn an_empty_option_is_not_a_removed_entry() {
+        let (_dir, db, mut s, mut j) = setup();
+        for v in [Some(4), None, Some(5), None] {
+            s.maybe = v;
+            j.save(&s).unwrap();
+            assert_eq!(read(&db).unwrap(), s);
+        }
+        assert!(one(&mut s.counter, None).is_err(), "a number cannot be empty");
+        // in a map the two would look the same on disk, so it cannot be saved
+        let mut scan = Scan::default();
+        let map = BTreeMap::from([("k".to_string(), None::<u32>)]);
+        assert!(scan.map("items", &map).is_err());
     }
 
     #[test]

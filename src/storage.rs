@@ -12,15 +12,14 @@
 
 use crate::blind::{ExitRequestLock, SlotAttestationProof};
 use crate::dispute::{DisputeRequest, DisputeResponse};
-use crate::journal::{self, Entries, Journal, Missing, Scan};
+use crate::journal::{self, one, put, Entries, Journal, Missing, Scan};
 use crate::peer_api::Envelope;
 use crate::round::{RoundKey, RoundOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use kormir::error::Error as KError;
 use kormir::storage::{OracleEventData, Storage};
 use kormir::{OracleAnnouncement, Signature};
 use nostr_sdk::Event;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -191,17 +190,6 @@ impl Entries for State {
     }
 
     fn set(&mut self, field: &str, key: &str, value: Option<&str>) -> Result<()> {
-        fn put<T: DeserializeOwned>(map: &mut BTreeMap<String, T>, key: &str, value: Option<&str>) -> Result<()> {
-            match value {
-                Some(v) => map.insert(key.to_string(), serde_json::from_str(v)?),
-                None => map.remove(key),
-            };
-            Ok(())
-        }
-        fn one<T: DeserializeOwned>(to: &mut T, value: Option<&str>) -> Result<()> {
-            *to = serde_json::from_str(value.context("no value")?)?;
-            Ok(())
-        }
         match field {
             "next_nonce_index" => one(&mut self.next_nonce_index, value),
             "missed" => one(&mut self.missed, value),
