@@ -126,6 +126,8 @@ pub struct ExitRequest {
     pub watchtower_fee_script_hex: String,
     #[serde(default)]
     pub watchtower_start_at: u64,
+    #[serde(default)]
+    pub long_exit_delay_secs: u64,
     /// Draft 5, P3: raw `kind: 8882` lock records of peer Nostracles for `target_slot_epoch`, as
     /// Nostr event JSON. A `Cert_2` lets this Nostracle join a slot outside the window of P2.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -292,6 +294,7 @@ pub(crate) fn manifest_view(req: &ExitRequest) -> DisputeRequest {
         watchtower_bounty_script_hex: req.watchtower_bounty_script_hex.clone(),
         watchtower_fee_script_hex: req.watchtower_fee_script_hex.clone(),
         watchtower_start_at: req.watchtower_start_at,
+        long_exit_delay_secs: req.long_exit_delay_secs,
         near_ark_expiry: false,
         lock_records: req.lock_records.clone(),
     }
@@ -506,8 +509,8 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     peer_slots: &[PeerSlot],
 ) -> Result<ExitRequestLock> {
     ensure!(
-        matches!(req.manifest_version, 6..=8),
-        "request_exit requires manifest_version 6 to 8 (got {})",
+        matches!(req.manifest_version, 6..=9),
+        "request_exit requires manifest_version 6 to 9 (got {})",
         req.manifest_version
     );
     let view = manifest_view(req);
@@ -538,6 +541,9 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
     // Side-based authorization:
     // - v6: Short side may exit at any time; Long side only >= ends_at or <24h before Ark expiry.
     // - v7 (Measure #3): Symmetrical early exit — both short and long (user and LP) may exit any time.
+    // - v9: the long side is locked for the term and settles at a price of after it. No exception: a
+    //   coin near its expiry is kept by putting it onchain, which needs no Nostracle, and every
+    //   honest Nostracle refuses alike, so a `Cert_2` for such a slot proves nothing.
     let near_ark_expiry =
         ark_expires_at.is_some_and(|exp| exp <= now.saturating_add(ARK_EXPIRY_GRACE_SECS));
     // Draft 5, P3: with a `Cert_2` (the locks of enough peers on this slot for this requester),
@@ -559,6 +565,13 @@ pub fn evaluate_and_lock_exit_request_with_peer_state(
             req.ends_at
         );
     }
+
+    ensure!(
+        req.manifest_version < 9 || requester != long_pk || req.target_slot_epoch >= req.ends_at,
+        "the long side is locked until {}; slot {} is before that",
+        req.ends_at,
+        req.target_slot_epoch
+    );
 
     // Verify requester's BIP-340 signature over the exit request hash.
     let req_pk_bytes = hex::decode(&requester).context("invalid requester_pubkey_hex")?;
@@ -1306,6 +1319,7 @@ pub(crate) mod tests {
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
             watchtower_start_at: 0,
+            long_exit_delay_secs: 0,
             lock_records: Vec::new(),
         };
         let view = manifest_view(&req);
@@ -1409,6 +1423,7 @@ pub(crate) mod tests {
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
             watchtower_start_at: 0,
+            long_exit_delay_secs: 0,
             near_ark_expiry: false,
             lock_records: Vec::new(),
         };

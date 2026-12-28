@@ -15,16 +15,16 @@
 //! the term on, and the party of the leaf signs both transactions first.
 
 use crate::dispute::{
-    check_dispute_leaf, check_exact_payout_ctx, compute_dispute_payouts, oracle_xonly,
-    resolve_v7_oracle_outputs, sign_sighash, DisputeRequest, DisputeResponse, MAX_SPOT_DRIFT_RATIO,
-    PAYOUT_TOLERANCE_SATS,
+    check_dispute_leaf, check_exact_payout_ctx, check_term_over, compute_dispute_payouts,
+    locked_long_key, oracle_xonly, resolve_v7_oracle_outputs, sign_sighash, DisputeRequest,
+    DisputeResponse, MAX_SPOT_DRIFT_RATIO, PAYOUT_TOLERANCE_SATS,
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine as _;
 use kormir::bitcoin::absolute::LockTime;
 use kormir::bitcoin::consensus::deserialize;
 use kormir::bitcoin::hashes::Hash;
-use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CSV, OP_DROP};
+use kormir::bitcoin::opcodes::all::{OP_CHECKSIG, OP_CHECKSIGVERIFY, OP_CLTV, OP_CSV, OP_DROP};
 use kormir::bitcoin::psbt::Psbt;
 use kormir::bitcoin::script::Instruction;
 use kormir::bitcoin::secp256k1::schnorr::Signature as SchnorrSig;
@@ -32,7 +32,7 @@ use kormir::bitcoin::secp256k1::{Message, Secp256k1, SecretKey, XOnlyPublicKey};
 use kormir::bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use kormir::bitcoin::taproot::{LeafVersion, TapLeafHash, TaprootBuilder};
 use kormir::bitcoin::transaction::Version;
-use kormir::bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut};
+use kormir::bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxOut};
 use std::str::FromStr;
 
 /// The request asks for an offchain (Arkade) dispute.
@@ -48,8 +48,9 @@ const P2A_SCRIPT: [u8; 4] = [0x51, 0x02, 0x4e, 0x73];
 const NUMS_INTERNAL_KEY_HEX: &str =
     "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 
-/// The keys of an offchain dispute leaf, in script order: (party, oracles, server).
-pub type ArkLeafKeys = ([u8; 32], Vec<[u8; 32]>, [u8; 32]);
+/// The keys of an offchain dispute leaf, in script order (party, oracles, server), and the time it
+/// opens at when it is a locked one (v9).
+pub type ArkLeafKeys = ([u8; 32], Vec<[u8; 32]>, [u8; 32], Option<u64>);
 
 pub fn is_ark(req: &DisputeRequest) -> bool {
     req.dispute_mode.trim().eq_ignore_ascii_case(ARK_MODE)
@@ -79,10 +80,20 @@ fn push_key(ins: &Instruction) -> Option<[u8; 32]> {
 
 /// The keys of an offchain dispute leaf, which must be exactly
 /// `<party> CHECKSIGVERIFY (<oracle> CHECKSIGVERIFY)+ <server> CHECKSIG`: no delay, at least two
-/// oracles.
+/// oracles. The long side's leaf of a v9 contract starts with `<time> CLTV DROP`.
 pub fn ark_leaf_keys(script: &ScriptBuf) -> Result<ArkLeafKeys> {
-    let ins = instructions(script)?;
+    let mut ins = instructions(script)?;
     let not_ark = || anyhow::anyhow!("dispute leaf is not a v5 offchain leaf");
+    let mut opens_at = None;
+    if matches!(ins.get(1), Some(Instruction::Op(o)) if *o == OP_CLTV) {
+        ensure!(
+            matches!(ins.get(2), Some(Instruction::Op(o)) if *o == OP_DROP),
+            not_ark()
+        );
+        let at = ins[0].script_num().ok_or_else(not_ark)?;
+        opens_at = Some(u64::try_from(at).map_err(|_| not_ark())?);
+        ins.drain(..3);
+    }
     ensure!(ins.len() >= 8 && ins.len() % 2 == 0, not_ark());
     let mut keys = Vec::with_capacity(ins.len() / 2);
     for i in (0..ins.len()).step_by(2) {
@@ -100,7 +111,7 @@ pub fn ark_leaf_keys(script: &ScriptBuf) -> Result<ArkLeafKeys> {
     }
     let server = keys.pop().ok_or_else(not_ark)?;
     let party = keys.remove(0);
-    Ok((party, keys, server))
+    Ok((party, keys, server, opens_at))
 }
 
 /// The server key of Arkade's checkpoint leaf, which must be exactly
@@ -218,8 +229,8 @@ pub fn check_ark_dispute(
     now: u64,
 ) -> Result<ArkDispute> {
     ensure!(
-        matches!(req.manifest_version, 5..=8),
-        "an offchain dispute needs a v5 to v8 manifest"
+        matches!(req.manifest_version, 5..=9),
+        "an offchain dispute needs a v5 to v9 manifest"
     );
     ensure!(req.bounty_sats == 0, "an offchain dispute pays no bounty");
     ensure!(
@@ -230,7 +241,18 @@ pub fn check_ark_dispute(
     // the leaf: committed, with this oracle's key, the server of the manifest last
     let leaf_hash = check_dispute_leaf(req, oracle)?;
     let leaf = hex_script("dispute_script_hex", &req.dispute_script_hex)?;
-    let (party, leaf_oracles, server) = ark_leaf_keys(&leaf)?;
+    let (party, leaf_oracles, server, opens_at) = ark_leaf_keys(&leaf)?;
+    // v9: the long side's leaf, and only that one, opens at the end of the term
+    let locked = locked_long_key(req).is_some_and(|long| long == hex::encode(party));
+    ensure!(
+        opens_at == locked.then_some(req.ends_at),
+        "the dispute leaf opens at {opens_at:?}, not as its manifest says"
+    );
+    check_term_over(req, &hex::encode(party), now)?;
+    let lock_time = match opens_at {
+        Some(at) => LockTime::from_consensus(u32::try_from(at).context("time lock out of range")?),
+        None => LockTime::ZERO,
+    };
     let oracle_outs = resolve_v7_oracle_outputs(req, &leaf_oracles, true)?;
     let oracle_count = oracle_outs.len();
     let total_oracle_fees: u64 = oracle_outs.iter().map(|(_, a)| *a).sum();
@@ -263,12 +285,17 @@ pub fn check_ark_dispute(
     let ck = parse_tx("raw_ck_tx_hex", &req.raw_ck_tx_hex)?;
     ensure!(ck.version == Version(3), "the checkpoint must be version 3");
     ensure!(
-        ck.lock_time == LockTime::ZERO,
-        "the checkpoint must have no lock time"
+        ck.lock_time == lock_time,
+        "the checkpoint must have lock time {lock_time}"
     );
     ensure!(
         ck.input.len() == 1,
         "the checkpoint must have exactly 1 input"
+    );
+    // a final sequence would switch the lock time off, and the leaf could not be spent
+    ensure!(
+        opens_at.is_none() || ck.input[0].sequence == Sequence::ENABLE_LOCKTIME_NO_RBF,
+        "the checkpoint does not enable its lock time"
     );
     let outpoint = OutPoint::from_str(req.vtxo_outpoint.trim())
         .context("invalid vtxo_outpoint (expected txid:vout)")?;
@@ -302,12 +329,16 @@ pub fn check_ark_dispute(
         "the Ark transaction must be version 3"
     );
     ensure!(
-        ark.lock_time == LockTime::ZERO,
-        "the Ark transaction must have no lock time"
+        ark.lock_time == lock_time,
+        "the Ark transaction must have lock time {lock_time}"
     );
     ensure!(
         ark.input.len() == 1,
         "the Ark transaction must have exactly 1 input"
+    );
+    ensure!(
+        opens_at.is_none() || ark.input[0].sequence == Sequence::ENABLE_LOCKTIME_NO_RBF,
+        "the Ark transaction does not enable its lock time"
     );
     ensure!(
         ark.input[0].previous_output == OutPoint::new(ck.compute_txid(), 0),
@@ -648,7 +679,8 @@ pub(crate) fn evaluate_and_sign_exact_ctx(
 /// The coin is locked to an earlier signature: only the same Ark transaction (which also fixes the
 /// checkpoint) is signed again, for any committed leaf with this oracle's key, without re-pricing.
 /// In v7 with oracle fees, a Round-2 fallback leaf changes the oracle outputs & txid while preserving
-/// exact user and LP payouts.
+/// exact user and LP payouts. In v9 the leaves of the two sides have other lock times, which changes
+/// the txid too.
 pub fn resign_locked(
     oracle_sk: &SecretKey,
     req: &DisputeRequest,
@@ -656,14 +688,14 @@ pub fn resign_locked(
     now: u64,
 ) -> Result<DisputeResponse> {
     let d = check_ark_dispute(req, &oracle_xonly(oracle_sk), now)?;
-    let allow_v7_fallback = req.manifest_version >= 7
-        && req.oracle_fee_sats > 0
-        && d.leaf_hash.to_string() != existing.leaf_hash_hex
-        && d.user_sats == existing.user_payout_sats
-        && d.lp_sats == existing.lp_payout_sats
-        && d.total_oracle_fees > 0;
+    let allow_other_leaf =
+        ((req.manifest_version >= 7 && req.oracle_fee_sats > 0 && d.total_oracle_fees > 0)
+            || req.manifest_version >= 9)
+            && d.leaf_hash.to_string() != existing.leaf_hash_hex
+            && d.user_sats == existing.user_payout_sats
+            && d.lp_sats == existing.lp_payout_sats;
     ensure!(
-        existing.txid_hex == d.ark_txid || allow_v7_fallback,
+        existing.txid_hex == d.ark_txid || allow_other_leaf,
         "vtxo_outpoint {} already signed for dispute tx {} (sighash {}); single-sign lock prevents cherry-picking",
         req.vtxo_outpoint,
         if existing.txid_hex.is_empty() { "(pre-v2 lock)" } else { existing.txid_hex.as_str() },
@@ -927,7 +959,8 @@ mod tests {
         let f = fixture();
         let leaf =
             ScriptBuf::from_bytes(hex::decode(f["dispute_script_hex"].as_str().unwrap()).unwrap());
-        let (party, oracles, server) = ark_leaf_keys(&leaf).unwrap();
+        let (party, oracles, server, opens_at) = ark_leaf_keys(&leaf).unwrap();
+        assert_eq!(opens_at, None);
         assert_eq!(
             hex::encode(party),
             f["manifest"]["user_pubkey_hex"].as_str().unwrap()
@@ -1143,6 +1176,7 @@ mod tests {
             watchtower_bounty_script_hex: req.watchtower_bounty_script_hex.clone(),
             watchtower_fee_script_hex: req.watchtower_fee_script_hex.clone(),
             watchtower_start_at: req.watchtower_start_at,
+            long_exit_delay_secs: req.long_exit_delay_secs,
             lock_records: Vec::new(),
         };
         crate::blind::evaluate_and_lock_exit_request(

@@ -47,7 +47,7 @@ pub struct Coin {
 }
 
 /// The relative delay of a dispute leaf (`<csv> OP_CSV OP_DROP ...`), as a BIP-68 sequence.
-fn leaf_delay(script: &ScriptBuf) -> Result<u32> {
+pub(crate) fn leaf_delay(script: &ScriptBuf) -> Result<u32> {
     let n = match script.instructions().next() {
         Some(Ok(ins)) => ins
             .script_num()

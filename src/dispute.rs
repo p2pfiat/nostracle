@@ -92,6 +92,13 @@ const MANIFEST_TAG_V5: &[u8] = b"p2pfiat/dispute-manifest/v5";
 const MANIFEST_TAG_V6: &[u8] = b"p2pfiat/dispute-manifest/v6";
 const MANIFEST_TAG_V7: &[u8] = b"p2pfiat/dispute-manifest/v7";
 const MANIFEST_TAG_V8: &[u8] = b"p2pfiat/dispute-manifest/v8";
+const MANIFEST_TAG_V9: &[u8] = b"p2pfiat/dispute-manifest/v9";
+/// Times an absolute time lock can hold: from there on a number is a time, not a block height, and
+/// a script number has 4 bytes.
+const MIN_CLTV_TIME: u64 = 500_000_000;
+const MAX_CLTV_TIME: u64 = 0x7fff_ffff;
+/// BIP-68: the delay counts in units of 512 s.
+const SEQUENCE_TYPE_FLAG: u32 = 1 << 22;
 /// The user's consent to a forced exit before `ends_at`, over the manifest hash.
 const EXIT_CONSENT_TAG: &[u8] = b"p2pfiat/exit-consent/v1";
 /// Upper bound on committed dispute leaves (C(10,5) = 252), so a request cannot make the
@@ -268,6 +275,10 @@ pub struct DisputeRequest {
     /// before the coin's batch expires on Arkade. A coin in an earlier block pays none.
     #[serde(default)]
     pub watchtower_start_at: u64,
+    /// v9: how long the long side's onchain leaves wait (seconds, BIP-68 steps of 512 s): the rest
+    /// of the term when the coin was made. Offchain, its leaves open at `ends_at`.
+    #[serde(default)]
+    pub long_exit_delay_secs: u64,
     /// Optional non-manifest flag indicating Ark expiry grace for direct evaluation paths.
     #[serde(default)]
     pub near_ark_expiry: bool,
@@ -379,9 +390,10 @@ fn canonical_oracle_payout_scripts(req: &DisputeRequest) -> String {
 
 /// Compute the deterministic BIP-340 tagged hash binding all immutable contract terms and
 /// payout scripts so neither party can spoof outputs: `p2pfiat/dispute-manifest/v1` over the
-/// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2..=v8` over all committed leaf hashes.
+/// single `dispute_script_hex`, or `p2pfiat/dispute-manifest/v2..=v9` over all committed leaf hashes.
 pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
     let (tag, dispute_field) = match req.manifest_version {
+        9 => (MANIFEST_TAG_V9, canonical_leaf_hashes(req)),
         8 => (MANIFEST_TAG_V8, canonical_leaf_hashes(req)),
         7 => (MANIFEST_TAG_V7, canonical_leaf_hashes(req)),
         6 => (MANIFEST_TAG_V6, canonical_leaf_hashes(req)),
@@ -454,6 +466,9 @@ pub fn compute_manifest_hash(req: &DisputeRequest) -> [u8; 32] {
             req.watchtower_fee_script_hex.trim().to_lowercase(),
             req.watchtower_start_at,
         ));
+    }
+    if req.manifest_version >= 9 {
+        canonical.push_str(&format!("|{}", req.long_exit_delay_secs));
     }
     tagged_hash(tag, canonical.as_bytes())
 }
@@ -571,6 +586,80 @@ pub(crate) fn verify_v7_manifest_fields(
     if req.manifest_version >= 8 {
         verify_v8_bounty_fields(req)?;
     }
+    if req.manifest_version >= 9 {
+        verify_v9_lock_fields(req)?;
+    }
+    Ok(())
+}
+
+/// v9: the side is unambiguous, the end of the term fits an absolute time lock and the long's delay
+/// fits a BIP-68 one.
+fn verify_v9_lock_fields(req: &DisputeRequest) -> Result<()> {
+    let side = req.side.trim().to_lowercase();
+    ensure!(
+        side == "long" || side == "short",
+        "v9 manifest side must be 'long' or 'short'"
+    );
+    ensure!(
+        !req.user_pubkey_hex
+            .trim()
+            .eq_ignore_ascii_case(req.lp_pubkey_hex.trim()),
+        "v9 manifest has one key for both sides"
+    );
+    ensure!(
+        (MIN_CLTV_TIME..=MAX_CLTV_TIME).contains(&req.ends_at),
+        "v9 manifest ends_at {} is not a time a leaf can be locked to",
+        req.ends_at
+    );
+    let steps = req.long_exit_delay_secs / 512;
+    ensure!(
+        (1..=0xffff).contains(&steps),
+        "v9 manifest long_exit_delay_secs {} is not a delay a leaf can hold",
+        req.long_exit_delay_secs
+    );
+    Ok(())
+}
+
+/// The key of the long side of a v9 contract, which cannot leave before `ends_at`; `None` for older
+/// manifests, whose long side has no lock.
+pub(crate) fn locked_long_key(req: &DisputeRequest) -> Option<String> {
+    (req.manifest_version >= 9).then(|| {
+        crate::blind::short_and_long_pubkeys(&req.side, &req.user_pubkey_hex, &req.lp_pubkey_hex).1
+    })
+}
+
+/// v9: the long side's leaf is signed only from the end of the term on. The leaf's own time lock
+/// says the same; this keeps a signature from existing before that.
+pub(crate) fn check_term_over(req: &DisputeRequest, party_hex: &str, now: u64) -> Result<()> {
+    if locked_long_key(req).is_some_and(|long| long == party_hex) {
+        ensure!(
+            now >= req.ends_at,
+            "the long side is locked until {} (oracle time {now})",
+            req.ends_at
+        );
+    }
+    Ok(())
+}
+
+/// v9: an onchain leaf of the long side waits exactly as long as the manifest says, and one of the
+/// short side never longer than that.
+fn check_l1_leaf_lock(req: &DisputeRequest, script: &ScriptBuf, party_hex: &str) -> Result<()> {
+    let Some(long) = locked_long_key(req) else {
+        return Ok(());
+    };
+    let delay = crate::chain::leaf_delay(script)?;
+    let locked = SEQUENCE_TYPE_FLAG | (req.long_exit_delay_secs / 512) as u32;
+    if long == party_hex {
+        ensure!(
+            delay == locked,
+            "the long side's leaf waits {delay}, the manifest says {locked}"
+        );
+    } else {
+        ensure!(
+            delay & SEQUENCE_TYPE_FLAG != 0 && delay <= locked,
+            "the short side's leaf waits {delay}, longer than the long side's {locked}"
+        );
+    }
     Ok(())
 }
 
@@ -681,7 +770,7 @@ fn check_exit_allowed(req: &DisputeRequest, now: u64) -> Result<()> {
 
 pub(crate) fn verify_manifest_signatures(req: &DisputeRequest) -> Result<()> {
     ensure!(
-        matches!(req.manifest_version, 1..=8),
+        matches!(req.manifest_version, 1..=9),
         "unsupported manifest_version {}",
         req.manifest_version
     );
@@ -871,7 +960,10 @@ fn check_party(
     if req.manifest_version < 4 {
         return Ok(());
     }
-    let party = leaf_party_key(&dispute_script(req)?)?;
+    let script = dispute_script(req)?;
+    let party = leaf_party_key(&script)?;
+    check_l1_leaf_lock(req, &script, &hex::encode(party))?;
+    check_term_over(req, &hex::encode(party), now)?;
     let is = |key_hex: &str| key_hex.trim().eq_ignore_ascii_case(&hex::encode(party));
     if !is(&req.user_pubkey_hex) {
         ensure!(
@@ -1547,8 +1639,10 @@ pub fn evaluate_and_sign_dispute_locked(
             txid == existing.txid_hex
         };
         if !same_tx
-            && req.manifest_version >= 7
-            && req.oracle_fee_sats > 0
+            // v9: the leaves of the two sides wait for different times, so the transaction of one
+            // side has another sequence, and txid, than the other's with the same payouts
+            && ((req.manifest_version >= 7 && req.oracle_fee_sats > 0)
+                || (req.manifest_version >= 9 && crate::chain::check_broadcastable(req).is_ok()))
             && leaf_hash.to_string() != existing.leaf_hash_hex
         {
             // v7 Round-2 fallback: a fallback leaf pays a different k-subset of oracles, changing
@@ -2121,6 +2215,7 @@ mod tests {
             watchtower_bounty_script_hex: String::new(),
             watchtower_fee_script_hex: String::new(),
             watchtower_start_at: 0,
+            long_exit_delay_secs: 0,
             near_ark_expiry: false,
             lock_records: Vec::new(),
         };
@@ -2446,7 +2541,7 @@ mod tests {
         );
 
         let mut unknown = build_v2_req(72_000.0, &leaf_of([0, 2, 4]));
-        unknown.manifest_version = 9;
+        unknown.manifest_version = 10;
         let err =
             evaluate_and_sign_dispute(&oracle_sk(), &unknown, 72_000.0, 100, NOW).unwrap_err();
         assert!(
@@ -3298,6 +3393,22 @@ mod tests {
             change(&mut other);
             assert_ne!(compute_manifest_hash(&other), compute_manifest_hash(&req));
         }
+    }
+
+    /// Cross-language vector shared with p2pFiat (`manifest-v9.test.mjs`) and its watchtower.
+    #[test]
+    fn manifest_v9_hash_matches_cross_language_vector() {
+        let mut req = build_v8_req_base();
+        req.manifest_version = 9;
+        req.long_exit_delay_secs = 86_528;
+        assert_eq!(
+            hex::encode(compute_manifest_hash(&req)),
+            "d180cb451eaabc322f95de8408a55736b3c2a720fcb07de7f5c312b54eb9cdaa"
+        );
+        // both parties sign the lock
+        let hash = compute_manifest_hash(&req);
+        req.long_exit_delay_secs -= 512;
+        assert_ne!(compute_manifest_hash(&req), hash);
     }
 
     #[test]

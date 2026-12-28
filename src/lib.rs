@@ -18,3 +18,6 @@ pub mod social;
 pub mod storage;
 pub mod traffic;
 pub mod zaps;
+
+#[cfg(test)]
+mod v9_tests;
