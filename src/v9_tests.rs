@@ -7,7 +7,8 @@
 
 use crate::blind::tests::{make_slot_proof, sk, xhex};
 use crate::blind::{
-    compute_exit_request_hash, evaluate_and_lock_exit_request, test_lock_record, ExitRequest,
+    compute_exit_request_hash, evaluate_and_lock_exit_request, lock_holders, test_lock_record,
+    ExitRequest,
 };
 use crate::dispute::{
     compute_manifest_hash, evaluate_and_sign_dispute_locked, is_first_signature, DisputeRequest,
@@ -63,7 +64,8 @@ fn cases() -> Vec<Case> {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 2);
+    // user long and user short, without and with a fee for the Nostracles
+    assert_eq!(cases.len(), 4);
     cases
 }
 
@@ -176,6 +178,23 @@ fn only_the_short_gets_a_price_during_the_term() {
             &st,
         )
         .unwrap();
+    }
+}
+
+/// A Nostracle that colludes with the long can publish a lock for it, with the long's own signature.
+/// It counts for nothing during the term, so it cannot move or block the short's exit either.
+#[test]
+fn a_peers_early_lock_for_the_long_does_not_count() {
+    for c in cases() {
+        let holders = |r: &ExitRequest| {
+            let view = c.request("short_ark", &[]);
+            lock_holders(&view, &xhex(0x21), &[test_lock_record(r, 0x22)])
+        };
+        let first = c.ends_at.div_ceil(600) * 600;
+        assert!(holders(&c.exit(c.long, c.slot)).is_empty());
+        assert!(holders(&c.exit(c.long, first - 600)).is_empty());
+        assert_eq!(holders(&c.exit(c.long, first)).len(), 1);
+        assert_eq!(holders(&c.exit(c.short, c.slot)).len(), 1);
     }
 }
 
@@ -301,7 +320,15 @@ async fn both_offchain_transactions_carry_the_lock_of_their_leaf() {
             let e = refused(r);
             assert!(e.contains("lock time"), "{name}: {e}");
         }
-        // the short's have none
+        // the short's have none, also no relative one
+        let relative: fn(&mut Transaction) =
+            |tx| tx.input[0].sequence = Sequence::from_consensus((1 << 22) | 100);
+        let mut r = c.request("short_ark", &proofs);
+        r.raw_tx_hex = edit(&r.raw_tx_hex, relative);
+        assert!(refused(r).contains("relative lock"));
+        let mut r = c.request("short_ark", &proofs);
+        r.raw_ck_tx_hex = edit(&r.raw_ck_tx_hex, relative);
+        assert!(refused(r).contains("relative lock"));
         let mut r = c.request("short_ark", &proofs);
         r.raw_tx_hex = edit(&r.raw_tx_hex, |tx| {
             tx.lock_time = LockTime::from_consensus(c.ends_at as u32)

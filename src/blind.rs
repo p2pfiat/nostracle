@@ -1019,6 +1019,12 @@ pub fn lock_record_of(
         return None;
     }
     let slot = v.get("target_slot_epoch").and_then(|x| x.as_u64())?;
+    // v9: no honest Nostracle locks a slot for the long side during the term
+    if slot < req.ends_at
+        && crate::dispute::locked_long_key(req).is_some_and(|long| long == requester)
+    {
+        return None;
+    }
     let pk = XOnlyPublicKey::from_slice(&hex::decode(&requester).ok()?).ok()?;
     let sig = SchnorrSig::from_slice(&hex::decode(field("exit_request_sig_hex")?).ok()?).ok()?;
     let digest = compute_exit_request_hash(&manifest_hash, &requester, slot);

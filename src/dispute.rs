@@ -1641,9 +1641,10 @@ pub fn evaluate_and_sign_dispute_locked(
         if !same_tx
             // v9: the leaves of the two sides wait for different times, so the transaction of one
             // side has another sequence, and txid, than the other's with the same payouts
-            && ((req.manifest_version >= 7 && req.oracle_fee_sats > 0)
-                || (req.manifest_version >= 9 && crate::chain::check_broadcastable(req).is_ok()))
+            && ((req.manifest_version >= 7 && req.oracle_fee_sats > 0) || req.manifest_version >= 9)
             && leaf_hash.to_string() != existing.leaf_hash_hex
+            // the leaf's own sequence, no lock time, no dust: as for a first signature
+            && crate::chain::check_broadcastable(req).is_ok()
         {
             // v7 Round-2 fallback: a fallback leaf pays a different k-subset of oracles, changing
             // output[2..] scripts and txid, while preserving exact user & LP payouts.
@@ -1670,12 +1671,15 @@ pub fn evaluate_and_sign_dispute_locked(
                     let out = &tx.output[oracle_start + i];
                     out.script_pubkey == *s && out.value.to_sat() == *amt
                 })
-                && existing.user_payout_sats
-                    + existing.lp_payout_sats
-                    + req.bounty_sats
-                    + total_oracle_fees
-                    + req.miner_fee_sats
-                    == req.total_collateral_sats;
+                && [
+                    existing.lp_payout_sats,
+                    req.bounty_sats,
+                    total_oracle_fees,
+                    req.miner_fee_sats,
+                ]
+                .iter()
+                .try_fold(existing.user_payout_sats, |sum, x| sum.checked_add(*x))
+                    == Some(req.total_collateral_sats);
             if valid_fallback {
                 same_tx = true;
             }

@@ -297,6 +297,10 @@ pub fn check_ark_dispute(
         opens_at.is_none() || ck.input[0].sequence == Sequence::ENABLE_LOCKTIME_NO_RBF,
         "the checkpoint does not enable its lock time"
     );
+    ensure!(
+        !ck.input[0].sequence.is_relative_lock_time(),
+        "the checkpoint has a relative lock its leaf does not ask for"
+    );
     let outpoint = OutPoint::from_str(req.vtxo_outpoint.trim())
         .context("invalid vtxo_outpoint (expected txid:vout)")?;
     ensure!(
@@ -339,6 +343,10 @@ pub fn check_ark_dispute(
     ensure!(
         opens_at.is_none() || ark.input[0].sequence == Sequence::ENABLE_LOCKTIME_NO_RBF,
         "the Ark transaction does not enable its lock time"
+    );
+    ensure!(
+        !ark.input[0].sequence.is_relative_lock_time(),
+        "the Ark transaction has a relative lock its leaf does not ask for"
     );
     ensure!(
         ark.input[0].previous_output == OutPoint::new(ck.compute_txid(), 0),
