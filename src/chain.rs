@@ -28,6 +28,10 @@ const P2A_SCRIPT_HEX: &str = "51024e73";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_MAX_ATTEMPTS: usize = 3;
 const HTTP_RETRY_BACKOFFS_MS: [u64; 2] = [400, 1_200];
+/// Arkade must still sign when an offchain exit is finished. A blind exit is asked for up to one
+/// slot (10 minutes) before the oracles sign it, and then the party still has to submit it.
+const KEY_MARGIN_REQUEST_SECS: u64 = 2 * 3_600;
+const KEY_MARGIN_SIGN_SECS: u64 = 10 * 60;
 const ARK_INFO_CACHE_TTL: Duration = Duration::from_secs(600);
 const ARK_INFO_STALE_MAX_AGE: Duration = Duration::from_secs(86_400);
 /// BIP-68: the delay counts in units of 512 s.
@@ -184,6 +188,56 @@ pub struct ArkInfo {
     pub signer_pubkey: String,
     /// The leaf of every checkpoint output: `<delay> CSV DROP <forfeit key> CHECKSIG`.
     pub checkpoint_tapscript: String,
+    /// Keys it signed with before. It still does for contracts made with them, until a cutoff.
+    #[serde(default)]
+    pub deprecated_signers: Vec<DeprecatedSigner>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeprecatedSigner {
+    pub pubkey: String,
+    /// Unix seconds, a decimal string on the wire; 0 (or absent): no cutoff yet.
+    #[serde(default)]
+    pub cutoff_date: Option<serde_json::Value>,
+}
+
+impl DeprecatedSigner {
+    /// `Ok(None)`: no cutoff yet.
+    fn cutoff_secs(&self) -> Result<Option<u64>> {
+        let secs = match self.cutoff_date.as_ref() {
+            None | Some(serde_json::Value::Null) => 0,
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => 0,
+            Some(serde_json::Value::String(s)) => s
+                .trim()
+                .parse()
+                .context("Arkade gives an unreadable cutoff date for its former key")?,
+            Some(v) => v
+                .as_u64()
+                .context("Arkade gives an unreadable cutoff date for its former key")?,
+        };
+        Ok((secs > 0).then_some(secs))
+    }
+}
+
+/// What the Arkade lookup of a coin is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArkCheck {
+    /// Only whether the coin exists.
+    Exists,
+    /// An exit request (Phase 1): no transaction yet, so no checkpoint leaf.
+    Request,
+    /// The oracle signs the exit.
+    Sign,
+}
+
+fn x_only(key: &str) -> String {
+    let key = key.trim().to_lowercase();
+    if key.len() == 66 {
+        key[2..].to_string()
+    } else {
+        key
+    }
 }
 
 /// The dispute is about the manifest's Arkade server, and its checkpoint leaf is that server's own.
@@ -200,18 +254,45 @@ pub fn check_ark_info(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
 }
 
 /// The coin's Arkade server is the manifest's. A v6 exit request (Phase 1) has no transaction
-/// yet, so no checkpoint leaf: the leaf is checked when the exit is signed (Phase 2).
+/// yet, so no checkpoint leaf: the leaf is checked when the exit is signed (Phase 2). A contract
+/// made before the server changed its key names a former key of the server.
 pub fn check_ark_server(req: &DisputeRequest, info: &ArkInfo) -> Result<()> {
-    let signer = info.signer_pubkey.trim().to_lowercase();
-    let xonly = if signer.len() == 66 {
-        &signer[2..]
-    } else {
-        signer.as_str()
-    };
+    let key = x_only(&req.ark_server_pubkey_hex);
     ensure!(
-        xonly == req.ark_server_pubkey_hex.trim().to_lowercase(),
+        x_only(&info.signer_pubkey) == key
+            || info
+                .deprecated_signers
+                .iter()
+                .any(|s| x_only(&s.pubkey) == key),
         "this Arkade server is not the manifest's"
     );
+    Ok(())
+}
+
+/// Arkade still signs for the manifest's key, `margin` seconds after `now` too. Past the cutoff of a
+/// former key it refuses the exit, while an oracle that signed it signs nothing else for the coin:
+/// the exit onchain, which needs no signature of the server, would be blocked as well.
+pub fn check_ark_key_open(
+    req: &DisputeRequest,
+    info: &ArkInfo,
+    now: u64,
+    margin: u64,
+) -> Result<()> {
+    let key = x_only(&req.ark_server_pubkey_hex);
+    if x_only(&info.signer_pubkey) == key {
+        return Ok(());
+    }
+    let former = info
+        .deprecated_signers
+        .iter()
+        .find(|s| x_only(&s.pubkey) == key)
+        .context("this Arkade server is not the manifest's")?;
+    if let Some(cutoff) = former.cutoff_secs()? {
+        ensure!(
+            now + margin < cutoff,
+            "Arkade has a new key and signs for this contract only until {cutoff}: exit it onchain"
+        );
+    }
     Ok(())
 }
 
@@ -407,30 +488,30 @@ impl Chain {
     /// Refuses unless the coin of an offchain (v5/v6) dispute is an unspent Arkade coin with the
     /// manifest's amount and script. Without any server configured nothing is looked up.
     pub async fn check_ark(&self, req: &DisputeRequest) -> Result<()> {
-        let _ = self.check_ark_inner(req, true).await?;
+        let _ = self.check_ark_inner(req, ArkCheck::Sign).await?;
         Ok(())
     }
 
     /// Same server/coin checks as `check_ark`, without requiring `checkpoint_tapscript_hex`
     /// (Phase-1 exit requests have no transaction yet), returning `expires_at` unix seconds.
     pub async fn check_ark_expiry(&self, req: &DisputeRequest) -> Result<Option<u64>> {
-        self.check_ark_inner(req, false).await
+        self.check_ark_inner(req, ArkCheck::Request).await
     }
 
-    async fn check_ark_inner(
-        &self,
-        req: &DisputeRequest,
-        check_checkpoint: bool,
-    ) -> Result<Option<u64>> {
+    async fn check_ark_inner(&self, req: &DisputeRequest, check: ArkCheck) -> Result<Option<u64>> {
         if self.ark_urls.is_empty() {
             return Ok(None);
         }
         let op = OutPoint::from_str(req.vtxo_outpoint.trim()).context("invalid vtxo_outpoint")?;
-        let verify = |info: &ArkInfo| {
-            if check_checkpoint {
-                check_ark_info(req, info)
-            } else {
-                check_ark_server(req, info)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let verify = |info: &ArkInfo| match check {
+            ArkCheck::Exists => check_ark_server(req, info),
+            ArkCheck::Request => check_ark_key_open(req, info, now, KEY_MARGIN_REQUEST_SECS),
+            ArkCheck::Sign => {
+                check_ark_info(req, info)?;
+                check_ark_key_open(req, info, now, KEY_MARGIN_SIGN_SECS)
             }
         };
         let mut last = String::new();
@@ -556,7 +637,7 @@ impl Chain {
 
     /// Whether the coin of these terms exists, on Arkade or onchain, unspent and as they say.
     pub async fn check_coin(&self, req: &DisputeRequest) -> Result<()> {
-        match self.check_ark_expiry(req).await {
+        match self.check_ark_inner(req, ArkCheck::Exists).await {
             Ok(_) if !self.ark_urls.is_empty() => Ok(()),
             _ => self.check_l1_coin_exists(req).await,
         }
@@ -903,6 +984,7 @@ mod tests {
             checkpoint_tapscript:
                 "03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac"
                     .into(),
+            deprecated_signers: vec![],
         };
         let mut r = req(&tx());
         r.ark_server_pubkey_hex = info.signer_pubkey[2..].to_uppercase();
@@ -927,6 +1009,60 @@ mod tests {
             format!("{:#}", check_ark_server(&phase1, &info).unwrap_err())
                 .contains("not the manifest's")
         );
+    }
+
+    #[test]
+    fn a_former_key_of_the_server_counts_until_its_cutoff() {
+        // Arkade Mutinynet, read on 29 December 2026
+        let info: ArkInfo = serde_json::from_value(serde_json::json!({
+            "signerPubkey": "03301078808e4f7bc0dadfe29e34b1df8eaf0108ef06b1722274075ebc107a127a",
+            "checkpointTapscript": "03080040b27520dfcaec558c7e78cf3e38b898ba8a43cfb5727266bae32c5c5b3aeb32c558aa0bac",
+            "deprecatedSigners": [
+                {"pubkey": "03fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d", "cutoffDate": "1782000000"},
+                {"pubkey": "03f823b9b2febc81f4af967e77aed2f541cbd3397c6d8f5a72e32eb7b471af889a", "cutoffDate": "0"}
+            ]
+        }))
+        .unwrap();
+        let with = |key: &str| {
+            let mut r = req(&tx());
+            r.ark_server_pubkey_hex = key.into();
+            r.checkpoint_tapscript_hex = info.checkpoint_tapscript.clone();
+            r
+        };
+        let now = 1_798_500_000;
+        let active = with(&info.signer_pubkey[2..]);
+        let open = with("f823b9b2febc81f4af967e77aed2f541cbd3397c6d8f5a72e32eb7b471af889a");
+        let closed = with("fa73c6e4876ffb2dfc961d763cca9abc73d4b88efcb8f5e7ff92dc55e9aa553d");
+        for r in [&active, &open] {
+            check_ark_info(r, &info).unwrap();
+            check_ark_key_open(r, &info, now, KEY_MARGIN_REQUEST_SECS).unwrap();
+        }
+        // past the cutoff the server is still the manifest's, but it signs no more
+        check_ark_info(&closed, &info).unwrap();
+        let err = |r: &DisputeRequest, info: &ArkInfo, now, margin| {
+            format!(
+                "{:#}",
+                check_ark_key_open(r, info, now, margin).unwrap_err()
+            )
+        };
+        assert!(err(&closed, &info, now, 0).contains("exit it onchain"));
+        // a request needs more time left than the signature that follows it
+        let cutoff = 1_782_000_000;
+        let near = cutoff - 3_600;
+        assert!(err(&closed, &info, near, KEY_MARGIN_REQUEST_SECS).contains("exit it onchain"));
+        check_ark_key_open(&closed, &info, near, KEY_MARGIN_SIGN_SECS).unwrap();
+        assert!(err(&closed, &info, cutoff - 60, KEY_MARGIN_SIGN_SECS).contains("exit it onchain"));
+        // a key the server never had, and a date that cannot be read
+        let other = with(&"ab".repeat(32));
+        assert!(err(&other, &info, now, 0).contains("not the manifest's"));
+        assert!(check_ark_info(&other, &info).is_err());
+        let mut odd = info.clone();
+        odd.deprecated_signers[1].cutoff_date = Some("soon".into());
+        assert!(err(&open, &odd, now, 0).contains("unreadable"));
+        odd.deprecated_signers[1].cutoff_date = Some(serde_json::json!(now + 60));
+        assert!(err(&open, &odd, now, KEY_MARGIN_SIGN_SECS).contains("exit it onchain"));
+        odd.deprecated_signers[1].cutoff_date = None;
+        check_ark_key_open(&open, &odd, now, 0).unwrap();
     }
 
     #[test]
